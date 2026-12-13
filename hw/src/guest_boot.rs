@@ -21,7 +21,7 @@ use core::cell::Cell;
 use vgpu_core::types::WIN_2M;
 
 use crate::chip::{
-    AD102_GUEST_IDENTITY, GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GB20B_GUEST_IDENTITY,
+    AD102_GUEST_IDENTITY, GA102_GUEST_IDENTITY, GA104_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GB20B_GUEST_IDENTITY,
     GuestIdentityProfile, TU102_GUEST_IDENTITY,
 };
 use crate::tu102::{
@@ -399,6 +399,13 @@ impl GuestBar0Model {
         Self::new_with_identity(fb_bytes, GB202_GUEST_IDENTITY)
     }
 
+    /// Create a GA104 RTX 3070 Ti BAR0 model for a guest with `fb_bytes` of VRAM,
+    /// using the GA104 guest-visible identity.
+    #[must_use]
+    pub fn new_ga104(fb_bytes: u64) -> Self {
+        Self::new_with_identity(fb_bytes, GA104_GUEST_IDENTITY)
+    }
+
     /// Create a new GB20B DGX Spark (`0FB` unified sysmem) BAR0 model.
     #[must_use]
     pub fn new_gb20b() -> Self {
@@ -584,6 +591,17 @@ impl GuestBar0Model {
         match off {
             REG_PMC_BOOT_0 => Some(self.guest_id.bar0_pmc_boot_0),
             REG_PMC_BOOT_1 | REG_GB202_FBHUB_PCIE_FLUSH_LO | REG_GB202_FBHUB_PCIE_FLUSH_HI => Some(0),
+            // GA10x flush-sysmem shadow (GB202 keeps its own FBHUB0_PCIE regs).
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                Some(self.pfb_niso_flush_sysmem_lo)
+            }
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                Some(self.pfb_niso_flush_sysmem_hi)
+            }
             0x0000_0140 if self.is_turing() => Some(0), // NV_PMC_INTR_EN(0) (legacy PMC intr)
             REG_GSP_ENGINE => Some(0),
             REG_PFB_NISO_FLUSH_SYSMEM_ADDR => Some(self.pfb_niso_flush_sysmem_lo),
@@ -771,6 +789,20 @@ impl GuestBar0Model {
             }
             REG_VF_BAR2_BLOCK_LO => {
                 self.vf_bar2_block_lo = val & !3u32;
+                GuestTrapAction::None
+            }
+            // GA10x flush-sysmem shadow: the guest's write is absorbed here so the
+            // physical FBHUB is never repointed at guest address space.
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                self.pfb_niso_flush_sysmem_lo = val;
+                GuestTrapAction::None
+            }
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                self.pfb_niso_flush_sysmem_hi = val;
                 GuestTrapAction::None
             }
             REG_VF_BAR2_BLOCK_HI => {

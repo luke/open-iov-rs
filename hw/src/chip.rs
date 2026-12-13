@@ -36,6 +36,10 @@ use crate::ga102::{
     REG_PBUS_BAR0_WINDOW, REG_PMC_BOOT_0, REG_PMC_BOOT_42, REG_PRAMIN_BASE,
     REG_USABLE_FB_SIZE_IN_MB, REG_VF_DOORBELL, REG_WPR2_ADDR_HI, REG_WPR2_ADDR_LO, is_pri_error,
 };
+use crate::ga104::{
+    GA104_PMC_BOOT_0, GA104_PMC_BOOT_42, PCI_DEVICE_GA104_RTX3070TI,
+    PCI_SUBSYS_DEV_GA104_3070TI, PCI_SUBSYS_GA104_ASUS,
+};
 use crate::gb10::{
     FW_GB20B_BUNDLE_PATH, FW_GB20B_GSP_PATH, GB20B_BAR0_SIZE, GB20B_PMC_BOOT_0, GB20B_PMC_BOOT_42,
     PCI_DEVICE_GB20B,
@@ -501,6 +505,23 @@ pub const GA102_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
     bar0_pmc_boot_42: GA102_PMC_BOOT_42,
 };
 
+/// Validated GA104 RTX 3070 Ti guest-visible identity.
+///
+/// Measured on an ASUS GA104 RTX 3070 Ti (`0000:0a:00.0`, driver `590.48.01`,
+/// kernel `6.18.52`, 2026-12-11): `PMC_BOOT_0 = 0xb740_00a1`,
+/// `PMC_BOOT_42 = 0x174a_1000`, arch-impl `0x174`. Reported to the guest as the
+/// card's own subsystem ID rather than a host-derived guess, so a guest driver
+/// matches the same identity the silicon reports.
+pub const GA104_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
+    pci_vendor: PCI_VENDOR_NVIDIA,
+    pci_device: PCI_DEVICE_GA104_RTX3070TI,
+    pci_subsys_vendor: PCI_SUBSYS_GA104_ASUS,
+    pci_subsys_device: PCI_SUBSYS_DEV_GA104_3070TI,
+    pci_rev: PCI_REV_A1,
+    bar0_pmc_boot_0: GA104_PMC_BOOT_0,
+    bar0_pmc_boot_42: GA104_PMC_BOOT_42,
+};
+
 /// Validated GB202 RTX 5090 guest-visible identity.
 pub const GB202_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
     pci_vendor: PCI_VENDOR_NVIDIA,
@@ -960,6 +981,8 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
             GA102_REG_MAP,
             if input.pci_device == PCI_DEVICE_GA102 {
                 GA102_GUEST_IDENTITY
+            } else if input.pci_device == PCI_DEVICE_GA104_RTX3070TI {
+                GA104_GUEST_IDENTITY
             } else {
                 host_derived_guest_id(input.pci_device, b0.raw, b42.raw)
             },

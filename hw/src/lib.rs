@@ -11,6 +11,7 @@
 pub mod chip;
 pub mod fw;
 pub mod ga102;
+pub mod ga104;
 pub mod gb10;
 pub mod gb202;
 pub mod guest_boot;
