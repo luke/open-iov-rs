@@ -9,6 +9,18 @@ Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** leve
 
 ---
 
+### RTX 3080 Linux results
+
+Community test on `e04762d`, RTX 3080 10 GB (`10de:2206`), driver
+570.144 and Debian guest kernel 6.12.38. Two Linux guests each used
+a 4 GiB slice. Both passed 39 benchmark steps, including CUDA matrix
+multiplication and video encoding and decoding.
+
+A separate 16 MiB managed-memory test returned `cudaErrorIllegalAddress`
+at `cudaMemset`. The host logged `FAULT_PDE`. A later RPC timed out
+and the driver quarantined teardown. The test did not establish a causal
+link. The host rebooted before GPU reuse. The card remains experimental.
+
 ## Status Legend
 
 | Status | Meaning |
@@ -98,7 +110,7 @@ All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware
 | :---: | :--- | :---: | :---: |
 | `10de:2204` | GeForce RTX 3090 | Desktop | **Verified** |
 | `10de:2203` | GeForce RTX 3090 Ti | Desktop | Experimental (Untested) |
-| `10de:2206` | GeForce RTX 3080 (10 GB) | Desktop | Experimental (Untested) |
+| `10de:2206` | GeForce RTX 3080 (10 GB) | Desktop | Experimental ([Linux results](#rtx-3080-linux-results)) |
 | `10de:2207` | GeForce RTX 3070 Ti (GA102) | Desktop | Experimental (Untested) |
 | `10de:2208` | GeForce RTX 3080 Ti | Desktop | Experimental (Untested) |
 | `10de:220a` | GeForce RTX 3080 (12 GB) | Desktop | Experimental (Untested) |
