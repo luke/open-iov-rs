@@ -16,6 +16,8 @@ count, and assigned BAR0/BAR1 sizes from the kernel’s [PCI resource table](htt
 omits PCI addresses, BAR addresses, and IOMMU group paths from stdout. An
 unknown BAR size means its assigned range could not be read or decoded.
 
+The inventory approach follows [CUDA Compatibility](https://github.com/zachshallbetter/cuda-compatibility/blob/main/src/cuda_legacy_compat/inventory.py): collect host facts first and leave unavailable facts unknown. CUDA Compatibility queries `nvidia-smi`; this preflight uses Linux PCI sysfs so it can report PCI information without that utility.
+
 Compare the device ID with the [supported GPU matrix](SUPPORTED_GPUS.md).
 Meeting the Linux 6.13 version floor does not verify firmware availability,
 IOMMU isolation, or guest compatibility. An unknown group count means the
