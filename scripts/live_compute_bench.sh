@@ -135,13 +135,27 @@ CUDA_EOF
 )
 
 echo "=== Compiling /usr/local/bin/gpu_compute_bench inside vm1..vm4 ==="
+compile_pids=()
 for i in 1 2 3 4; do
   ssh -i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
     -p "$((2290 + i))" root@127.0.0.1 \
     "cat > /usr/local/bin/gpu_compute_bench.cu && nvcc -O3 -arch=sm_86 /usr/local/bin/gpu_compute_bench.cu -lcublas -o /usr/local/bin/gpu_compute_bench && sync" \
     <<< "$BENCH_SRC" &
+  compile_pids[$i]=$!
 done
-wait
+
+compile_failed=0
+for i in 1 2 3 4; do
+  if wait "${compile_pids[$i]}"; then
+    continue
+  else
+    printf 'Compile failed in vm%s (exit %s)\n' "$i" "$?" >&2
+    compile_failed=1
+  fi
+done
+if (( compile_failed )); then
+  exit 1
+fi
 
 run_tier() {
   local label="$1"
