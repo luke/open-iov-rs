@@ -27,7 +27,11 @@ So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU
   - **RTX 50-series / Blackwell (`GB20x`, 13 PCI IDs):** RTX 5080 / 5070 Ti / 5070, RTX PRO 6000 Blackwell, and 50xx Laptop GPUs
 - **Not supported yet (fail-closed):** Pre-Turing (Pascal/Volta), RTX 5060 / 5050 (`GB206`/`GB207`, post-`570.144`), and datacenter compute (`A100`/`H100`/`B200`)
 
-**How to try it & report back:**
+**For a read-only host inventory before loading the module, run
+`bash scripts/probe-gpu.sh`. See [GPU preflight](docs/GPU_PREFLIGHT.md) for what
+the report covers and how to share it.
+
+How to try it & report back:**
 1. Grab the prebuilt DKMS bundle from **[Release `v0.7.0-alpha.3`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.3)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
 2. Load, create a slice, boot a guest (`570.144` Linux or `572.83` Windows), and unload using `./scripts/vgpu-rs-ctl.sh`.
 3. **[Open a GitHub Issue](https://github.com/luke/open-iov-rs/issues)** (whether it worked or hit an error!) with:
