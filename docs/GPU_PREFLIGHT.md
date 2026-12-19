@@ -11,9 +11,10 @@ your card's address locally with `lspci -Dnn`.
 
 The script reads PCI sysfs attributes as your current user, with the GPU's
 normal driver still attached. It reports the kernel version, NVIDIA display
-device and subsystem IDs, PCI revision, driver, and the visible IOMMU group
-member count. It reads neither PCI register contents nor GPU memory, and
-omits PCI addresses and IOMMU group paths from stdout.
+device and subsystem IDs, PCI revision, driver, visible IOMMU group member
+count, and assigned BAR0/BAR1 sizes from the kernel’s [PCI resource table](https://docs.kernel.org/PCI/sysfs-pci.html). It reads neither PCI register contents nor GPU memory, and
+omits PCI addresses, BAR addresses, and IOMMU group paths from stdout. An
+unknown BAR size means its assigned range could not be read or decoded.
 
 Compare the device ID with the [supported GPU matrix](SUPPORTED_GPUS.md).
 Meeting the Linux 6.13 version floor does not verify firmware availability,

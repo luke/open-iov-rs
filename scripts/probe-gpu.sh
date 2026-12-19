@@ -23,6 +23,24 @@ else
   printf 'Kernel prerequisite: meets 6.13 version floor\n'
 fi
 
+# The resource table lists assigned ranges. Reading resource0/resource1
+# instead would access device memory, so use only the metadata table.
+print_bar_sizes() {
+  local table=$1 bar=0 start end flags size
+  [[ -r "$table" ]] || return 0
+  while read -r start end flags; do
+    size=unknown
+    if [[ $start =~ ^0x[0-7][[:xdigit:]]{15}$ && $end =~ ^0x[0-7][[:xdigit:]]{15}$ ]] &&
+      (( start != 0 && end >= start && end - start < 9223372036854775807 )); then
+      size=$((end - start + 1))
+    fi
+    printf '  BAR%s size (bytes): %s\n' "$bar" "$size"
+    bar=$((bar + 1))
+    [[ $bar -lt 2 ]] || break
+  done < "$table"
+  return 0
+}
+
 found=0
 for dev in "$root"/*; do
   [[ -d "$dev" && ( ! ${1:-} || ${dev##*/} == "$1" ) ]] || continue
@@ -63,6 +81,7 @@ for dev in "$root"/*; do
   else
     printf '  IOMMU group members: unknown\n'
   fi
+  print_bar_sizes "$dev/resource"
   found=$((found + 1))
 done
 if [[ $found == 0 ]]; then
