@@ -18,7 +18,8 @@ use core::ptr;
 use super::ce_ffi::{
     VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeScanOpsC, VgpuCeShadowReservationC,
     VgpuCeShadowRetireC, VgpuCeShadowStatsC, vgpu_ce_batch_carry_skip_v1,
-    vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_set_profile_v1,
+    vgpu_ce_batch_finish_v1, vgpu_ce_batch_dirty_lohi_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_late_v1, vgpu_ce_batch_set_skip_inert_v1,
+    vgpu_ce_batch_settle_tail_v1, vgpu_ce_batch_settle_v1, vgpu_ce_batch_virt_dst_v1, vgpu_ce_exact_resolve_v1, vgpu_ce_batch_set_profile_v1,
     vgpu_ce_batch_size_v1, vgpu_ce_batch_try_skip_dw_v1, vgpu_ce_precopy_monotonic_valid_v1,
     vgpu_ce_scan_pb_v1, vgpu_ce_shadow_abort_unpublished_v1,
     vgpu_ce_shadow_build_comp_pb_slot_v1, vgpu_ce_shadow_build_restore_pb_v1,
@@ -90,7 +91,7 @@ use super::{
     VgpuTokenMap, VgpuWprLayout, vgpu_allowlist_decide, vgpu_boot_booter_load,
     vgpu_boot_check_clean, vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs,
     vgpu_boot_state, vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout,
-    vgpu_page_span_count, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok, vgpu_tokenmap_init,
+    vgpu_guest_compression_kept, vgpu_guest_compression_set, vgpu_page_span_count, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok, vgpu_tokenmap_init,
     vgpu_tokenmap_insert, vgpu_tokenmap_lookup, vgpu_tokenmap_remove,
     vgpu_tokenmap_remove_by_host, vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice,
     vgpu_window_in_host_va_hole,
@@ -101,6 +102,9 @@ use vgpu_core::types::{
     FB_MAX_ADDR, Generation, HOST_VA_HOLE_END, HOST_VA_HOLE_START, OwnerKey, VmId, WIN_2M,
     WIN_2M_MASK,
 };
+
+/// `CeBatchState` storage in `u64`s, as the kernel module sizes it (`vgpu_ce_batch_size_v1`).
+const CE_BATCH_WORDS: usize = size_of::<vgpu_hw::mdev_ce::CeBatchState>().div_ceil(8);
 
 #[kani::proof]
 fn prove_range_ok_no_overflow() {
@@ -199,6 +203,27 @@ fn prove_sanitize_kind_bounded_and_null_safe() {
     assert!(k <= KIND_GENERIC);
     assert!(changed <= 1);
     assert!(unknown <= 1);
+}
+
+#[kani::proof]
+fn prove_guest_compression_changes_only_kind_and_tag() {
+    let on: bool = kani::any();
+    vgpu_guest_compression_set(on);
+    assert_eq!(vgpu_hw::compr::enabled(), on);
+    let idx: usize = kani::any();
+    let _ = vgpu_guest_compression_kept(idx);
+
+    let gpte: u64 = kani::any();
+    let hpte: u64 = kani::any();
+    let out = vgpu_hw::compr::restore_kind(on, gpte, hpte);
+    // Address, aperture and permission bits always come from the checked translation.
+    assert_eq!(out & 0x0f_ffff_ffff, hpte & 0x0f_ffff_ffff);
+    if out != hpte {
+        assert!(on);
+        assert_eq!(hpte & 7, 1); // only a valid leaf in this VM's video memory
+        assert!((0x08..=0x0e).contains(&(out >> 56)));
+        assert_eq!((out >> 36) & 0xf_ffff, 1); // never the guest's tag value
+    }
 }
 
 #[kani::proof]
@@ -1057,7 +1082,7 @@ fn prove_ce_monotonic_precopy_and_deferred_log() {
 #[kani::proof]
 #[kani::unwind(5)]
 fn prove_ce_batch_finish_ffi_contract() {
-    let mut storage = [0u64; 1024];
+    let mut storage = [0u64; CE_BATCH_WORDS];
     let regs = VgpuCeChanRegsC {
         carry_non_ce_skip: 0,
         subch_mask: 0x10,
@@ -1098,6 +1123,10 @@ fn prove_ce_batch_finish_ffi_contract() {
         src_depth: 0,
         src_layer: 0,
         src_origin: 0,
+        dst_origin_x: 0,
+        dst_origin_y: 0,
+        src_origin_x: 0,
+        src_origin_y: 0,
     };
     let mut sum = core::mem::MaybeUninit::<VgpuCeBatchSummaryC>::uninit();
     let mut dirty_out = [0u64; 2];
@@ -1429,7 +1458,7 @@ fn prove_ce_shadow_rebuild_gpe_and_comp_pb_v1() {
 #[kani::proof]
 #[kani::unwind(8)]
 fn prove_ce_shadow_final_gpe_abort_leaves_batch_unpublished() {
-    let mut storage = [0u64; 1024];
+    let mut storage = [0u64; CE_BATCH_WORDS];
     let mut res = VgpuCeShadowReservationC {
         res_id: 0,
         pb_start_dw: 0,
@@ -2101,7 +2130,7 @@ unsafe extern "C" fn kani_ce_stage_fill(
 
 #[kani::proof]
 fn prove_ce_batch_profile_and_carry_skip() {
-    let mut storage = [0u64; 1024];
+    let mut storage = [0u64; CE_BATCH_WORDS];
     assert!(vgpu_ce_batch_size_v1() <= storage.len() * 8);
     let mut regs = unsafe { MaybeUninit::<VgpuCeChanRegsC>::zeroed().assume_init() };
     let carry: u32 = kani::any();
@@ -2143,9 +2172,128 @@ fn prove_ce_batch_profile_and_carry_skip() {
     }
 }
 
+/// Mirror reader that finds nothing.
+unsafe extern "C" fn kani_ce_mirror_none(_ctx: *mut c_void, _level: u32, _dma: u64, _idx: u32, _out: *mut u64) -> i32 {
+    -1
+}
+
+fn kani_ce_ops() -> VgpuCeScanOpsC {
+    VgpuCeScanOpsC {
+        ctx: ptr::null_mut(),
+        pin_gpa: Some(kani_ce_pin_gpa),
+        wait_acquire_sem: Some(kani_ce_wait_acq),
+        walk_chan_va: Some(kani_ce_walk_va),
+        test_bloom: Some(kani_ce_test_bloom),
+        is_host_vram_zero: Some(kani_ce_vram_zero),
+        stage_precopy_sys: Some(kani_ce_stage_sys),
+        stage_precopy_va: Some(kani_ce_stage_va),
+        stage_precopy_fill: Some(kani_ce_stage_fill),
+    }
+}
+
+#[kani::proof]
+fn prove_ce_batch_new_exports_null_safe() {
+    let mut ops = kani_ce_ops();
+    let on: u32 = kani::any();
+    let mut w = 0u32;
+    let (mut lo, mut hi, mut cnt, mut flags) = (0u64, 0u64, 0u32, 0u32);
+    unsafe {
+        assert_eq!(vgpu_ce_batch_set_skip_inert_v1(ptr::null_mut(), on), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_batch_late_v1(ptr::null()), 0);
+        vgpu_ce_batch_settle_v1(ptr::null_mut(), &ops);
+        vgpu_ce_batch_settle_tail_v1(ptr::null_mut(), &ops);
+        ops.pin_gpa = None;
+        vgpu_ce_batch_settle_v1(ptr::null_mut(), &ops);
+        assert_eq!(vgpu_ce_batch_dirty_lohi_v1(ptr::null(), &mut w, 1), 0);
+        assert_eq!(
+            vgpu_ce_batch_virt_dst_v1(ptr::null(), &mut lo, &mut hi, 1, &mut cnt, &mut flags),
+            VGPU_ERR_INVAL
+        );
+    }
+}
+
+/// Fresh batch: every new report is empty, and settling it waits for nothing.
+macro_rules! kani_fresh_batch {
+    ($name:ident, |$st:ident| $body:block) => {
+        #[kani::proof]
+        #[kani::unwind(3)]
+        fn $name() {
+            let mut storage = [0u64; CE_BATCH_WORDS];
+            let regs = unsafe { MaybeUninit::<VgpuCeChanRegsC>::zeroed().assume_init() };
+            let $st = storage.as_mut_ptr().cast::<c_void>();
+            unsafe {
+                assert_eq!(
+                    vgpu_ce_batch_init_v1($st, &regs, 1, 0, 2 * WIN_2M, 4 * WIN_2M, ptr::null(), 0),
+                    VGPU_OK
+                );
+                $body
+            }
+        }
+    };
+}
+
+kani_fresh_batch!(prove_ce_batch_skip_inert_and_late, |st| {
+    let on: u32 = kani::any();
+    assert_eq!(vgpu_ce_batch_set_skip_inert_v1(st, on), VGPU_OK);
+    assert_eq!(vgpu_ce_batch_late_v1(st), 0);
+});
+
+kani_fresh_batch!(prove_ce_batch_reports_empty, |st| {
+    let (mut w, mut lo, mut hi, mut cnt, mut flags) = (7u32, 7u64, 7u64, 99u32, 99u32);
+    assert_eq!(vgpu_ce_batch_dirty_lohi_v1(st, ptr::null_mut(), 1), 0);
+    assert_eq!(vgpu_ce_batch_dirty_lohi_v1(st, &mut w, 1), 0);
+    assert_eq!(vgpu_ce_batch_virt_dst_v1(st, &mut lo, &mut hi, 1, &mut cnt, &mut flags), VGPU_OK);
+    assert_eq!((w, lo, hi, cnt, flags), (7, 7, 7, 0, 0));
+    assert_eq!(
+        vgpu_ce_batch_virt_dst_v1(st, &mut lo, &mut hi, 1, ptr::null_mut(), &mut flags),
+        VGPU_ERR_INVAL
+    );
+});
+
+kani_fresh_batch!(prove_ce_batch_settle_empty, |st| {
+    let ops = kani_ce_ops();
+    vgpu_ce_batch_settle_v1(st, ptr::null());
+    vgpu_ce_batch_settle_v1(st, &ops);
+    vgpu_ce_batch_settle_tail_v1(st, ptr::null());
+    vgpu_ce_batch_settle_tail_v1(st, &ops);
+});
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn prove_ce_exact_resolve_v1_fails_closed() {
+    let (lo, hi) = ([0x20_0000u64; 1], [0x20_1000u64; 1]);
+    let (mut elo, mut ehi) = ([0u64; 1], [0u64; 1]);
+    let mut cnt: u32 = 0;
+    let ctx = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            vgpu_ce_exact_resolve_v1(lo.as_ptr(), hi.as_ptr(), 1, 0x1000, 2 * WIN_2M, 4 * WIN_2M, None, ctx,
+                elo.as_mut_ptr(), ehi.as_mut_ptr(), 1, &mut cnt),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_ce_exact_resolve_v1(ptr::null(), hi.as_ptr(), 1, 0x1000, 2 * WIN_2M, 4 * WIN_2M,
+                Some(kani_ce_mirror_none), ctx, elo.as_mut_ptr(), ehi.as_mut_ptr(), 1, &mut cnt),
+            VGPU_ERR_INVAL
+        );
+        // Nothing asked: success with nothing found, and never more extents than `cap`.
+        assert_eq!(
+            vgpu_ce_exact_resolve_v1(lo.as_ptr(), hi.as_ptr(), 0, 0x1000, 2 * WIN_2M, 4 * WIN_2M,
+                Some(kani_ce_mirror_none), ctx, elo.as_mut_ptr(), ehi.as_mut_ptr(), 1, &mut cnt),
+            VGPU_OK
+        );
+        assert_eq!(cnt, 0);
+        // A mirror that cannot be read is never reported as resolved.
+        let rc = vgpu_ce_exact_resolve_v1(lo.as_ptr(), hi.as_ptr(), 1, 0x1000, 2 * WIN_2M, 4 * WIN_2M,
+            Some(kani_ce_mirror_none), ctx, elo.as_mut_ptr(), ehi.as_mut_ptr(), 1, &mut cnt);
+        assert!(rc != VGPU_OK);
+        assert!(cnt <= 1);
+    }
+}
+
 #[kani::proof]
 fn prove_ce_scan_pb_v1_abi_and_skip() {
-    let mut storage = [0u64; 1024];
+    let mut storage = [0u64; CE_BATCH_WORDS];
     let mut regs = unsafe { MaybeUninit::<VgpuCeChanRegsC>::zeroed().assume_init() };
     regs.carry_non_ce_skip = 1;
     let st_ptr = storage.as_mut_ptr().cast::<c_void>();

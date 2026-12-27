@@ -88,6 +88,7 @@ struct vgpu_rs_dev {
 	bool gsp_booted;
 	bool boot_in_progress;
 	bool boot_leaked;
+	u32 gr_rl;	/* cached GR runlist register base (preempt-complete poll) */
 
 	/* Cached physical GPU VBIOS PROM image (for guest PROM reads) */
 	u8 *vbios_rom;
@@ -130,6 +131,10 @@ struct vgpu_rs_dev {
 	void *fwsec_frts_va;
 	dma_addr_t fwsec_frts_dma;
 	u32 fwsec_frts_size;
+	/* Real GSP/SEC2 ucode version fuses, mirrored into every guest BAR0 model. */
+	u32 host_gsp_ucode_fuse[16];
+	u32 host_sec2_ucode_fuse[16];
+	bool host_ucode_fuse_valid;
 	struct vgpu_brom_params fwsec_frts_brom;
 
 	void *fwsec_sb_va;
@@ -242,7 +247,9 @@ u32 vgpu_rs_phys_read32(struct vgpu_rs_dev *d, u32 off);
 void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val);
 int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			 void *buf, size_t len, bool write);
+bool vgpu_rs_guest_compr_active(void);
 int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
+bool mdev_forward_post_event(struct vgpu_rs_dev *d, const u8 *rec, size_t rec_len);
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,
 			 u32 *out_rpc_result,
@@ -250,13 +257,18 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 size_t *out_reply_len);
 int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 			      u32 h_dev, u32 h_subdev);
+void vgpu_rs_bench_init(struct vgpu_rs_dev *d);
+void vgpu_rs_bench_exit(void);
 int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 			     u32 h_parent, u32 h_object);
+void vgpu_rs_host_poll_events(struct vgpu_rs_dev *d);
 bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_siblings_drained);
 
 /* VFIO-mdev lifecycle implemented in vgpu_rs_mdev.c */
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean);
+
+extern atomic_t vgpu_rs_boost_work_seen; /* a guest submitted work (perf_boost_auto) */
 
 #endif /* VGPU_RS_KMOD_H */

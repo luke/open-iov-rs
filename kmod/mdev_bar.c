@@ -5,6 +5,100 @@
 
 #include "vgpu_rs_mdev_internal.h"
 
+static unsigned int wait_ce_ramfc;
+module_param(wait_ce_ramfc, uint, 0644);
+MODULE_PARM_DESC(wait_ce_ramfc, "Copy waits on direct channels, where USERD GP_GET can lag by seconds: 0=USERD only (default), 1=also accept the position saved in RAMFC, 2=accept the batch's semaphore if seen to change, or the live PBDMA/RAMFC position once the channel is idle");
+
+/* Has the GPU fetched the ring up to put, and is the channel idle? Reads only.
+ * While a channel is loaded, its PBDMA (0x40000 + n * 0x800, same layout as RAMFC)
+ * has the current position; RAMFC is only written when the channel is switched out.
+ * The PBDMA is identified by the channel's ring address. */
+static bool mdev_chan_ran_past(struct vgpu_rs_mdev *m, u32 tok, u64 iaddr, bool isys,
+			       u32 put, u32 entries, int *pb)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	u32 base[2], get = ~0u, rl, cfg, st, i;
+
+	if (((tok >> 16) & 0x7fu) != 0u || !iaddr || !entries ||
+	    mdev_guest_mem_rw(m, iaddr + 0x48u, isys, base, 8, false) || !base[0])
+		return false;
+	for (i = 0; i < 18u; i++) {
+		u32 o = 0x40000u + (*pb >= 0 ? (u32)*pb : i) * 0x800u;
+
+		if (vgpu_rs_phys_read32(d, o + 0x48u) == base[0] &&
+		    vgpu_rs_phys_read32(d, o + 0x4cu) == base[1] &&
+		    (vgpu_rs_phys_read32(d, o + 0x120u) & 0x2fffu) == (0x2000u | (tok & 0xfffu))) {
+			get = vgpu_rs_phys_read32(d, o + 0x14u);
+			/* still this channel after the read? */
+			if (vgpu_rs_phys_read32(d, o + 0x48u) != base[0])
+				get = ~0u;
+			*pb = (int)((o - 0x40000u) / 0x800u);
+			break;
+		}
+		if (*pb >= 0) {
+			*pb = -1;
+			break;
+		}
+	}
+	if (get >= entries && mdev_guest_mem_rw(m, iaddr + 0x14u, isys, &get, 4, false))
+		return false;
+	if (get >= entries || (get + entries - put) % entries >= entries / 2u)
+		return false;
+	/* Fetched is not finished: wait for BUSY, PENDING, PBDMA_BUSY and ENG_BUSY to clear. */
+	rl = mdev_gr_rl_base(d);
+	if (!rl)
+		return false;
+	cfg = vgpu_rs_phys_read32(d, rl + 0x4u);
+	if (!(cfg & ~0xfu) || (cfg & ~0xfu) >= 0x01000000u || (tok & 0xffffu) >= (1u << (cfg & 0xfu)))
+		return false;
+	st = vgpu_rs_phys_read32(d, (cfg & ~0xfu) + (tok & 0xffffu) * 4u);
+	return (st >> 16) != 0xbadfu && (st & 0x2u) && !(st & 0xd08u);
+}
+
+static bool force_pt_resync;
+module_param(force_pt_resync, bool, 0644);
+MODULE_PARM_DESC(force_pt_resync, "Force a full guest page-table resync before every doorbell (debug; slow; default off)");
+
+/* Narrow, bounded MMIO trace for diagnosing guest GR runlist accesses. */
+#define GUEST_RUNLIST_MMIO_BASE  0x00c00000u
+#define GUEST_RUNLIST_MMIO_END   0x00c00300u
+#define GUEST_RUNLIST_TRACE_MAX  512
+static bool trace_guest_runlist_mmio;
+module_param(trace_guest_runlist_mmio, bool, 0644);
+MODULE_PARM_DESC(trace_guest_runlist_mmio, "Trace first 512 guest BAR0 accesses to GR runlist registers (debug; default off)");
+
+/* A GSP message that arrives while Windows is still handling the previous one sets an
+ * interrupt bit that Windows then clears with the old one. Hardware covers this twice:
+ * the falcon retrigger register, and a new MSI-X when a subtree with something pending
+ * is enabled again. Without them the message waits for the next unrelated interrupt. */
+static bool irq_rearm = true;
+module_param(irq_rearm, bool, 0644);
+MODULE_PARM_DESC(irq_rearm, "Raise a still-pending interrupt again when the guest re-arms it, as hardware does (default on; counters in irq_rearm_stats)");
+static atomic64_t ir_retrig = ATOMIC64_INIT(0), ir_retrig_pend = ATOMIC64_INIT(0), ir_top_pend = ATOMIC64_INIT(0);
+static int ir_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "retrigger_writes %lld\nretrigger_pending %lld\ntop_pending %lld\n",
+			 (long long)atomic64_read(&ir_retrig), (long long)atomic64_read(&ir_retrig_pend),
+			 (long long)atomic64_read(&ir_top_pend));
+}
+static const struct kernel_param_ops ir_stats_ops = { .get = ir_stats_get };
+module_param_cb(irq_rearm_stats, &ir_stats_ops, NULL, 0444);
+static atomic_t guest_runlist_trace_count = ATOMIC_INIT(0);
+
+static void mdev_trace_guest_runlist_mmio(struct vgpu_rs_mdev *m, bool write,
+                                           u32 off, u32 value, size_t count,
+                                           int model_handled, bool physical_read)
+{
+	if (!READ_ONCE(trace_guest_runlist_mmio) ||
+	    off < GUEST_RUNLIST_MMIO_BASE || off >= GUEST_RUNLIST_MMIO_END ||
+	    atomic_inc_return(&guest_runlist_trace_count) > GUEST_RUNLIST_TRACE_MAX)
+		return;
+
+	pr_info("vgpu_rs[vm%u]: BAR0_GR_RL_%s off=0x%06x size=%zu val=0x%08x model=%d phys=%d\n",
+		m->vm_id, write ? "WRITE" : "READ", off, count, value,
+		model_handled, physical_read);
+}
+
 /* -------------------------------------------------------------------------
  * PCI config space init & access (GA102 RTX 3090 10de:2204)
  * ------------------------------------------------------------------------- */
@@ -198,6 +292,10 @@ void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
 	size_t i;
 	bool is_v3 = mdev_is_v3(m);
 	bool is_zero_fb = mdev_is_zero_fb(m);
+
+	/* a write that can move or disable BAR0 ends the in-kernel interrupt-register device */
+	if (off >= 0 && off < 0x18 && off + (loff_t)len > 0x04)
+		mdev_intr_fast_drop(m, "config write");
 
 	if (off < 0 || off + len > VGPU_MDEV_CFG_SIZE)
 		return;
@@ -406,12 +504,18 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 		handled = vgpu_guest_bar0_read32(m->bar0_model, off, ktime_get_ns(), &val);
 		spin_unlock_irqrestore(&m->bar0_lock, flags);
 		if (handled == 1) {
+			if (mdev_irq_ring_reg(off))
+				mdev_irq_ring_note(m, 'R', off, val);
 			put_unaligned_le32(val, dst);
+			mdev_trace_guest_runlist_mmio(m, false, off, val, count, handled, false);
 			return;
 		}
 		if (phys_bar0_ro_safe(mdev_is_v3(m), off)) {
 			val = vgpu_rs_phys_read32(d, off);
 			put_unaligned_le32(val, dst);
+			mdev_trace_guest_runlist_mmio(m, false, off, val, count, handled, true);
+		} else {
+			mdev_trace_guest_runlist_mmio(m, false, off, val, count, handled, false);
 		}
 		return;
 	}
@@ -566,7 +670,9 @@ static int mdev_bind_doorbell_token(struct vgpu_rs_mdev *m, u32 guest_tok, u32 *
 	return tlk_rc;
 }
 
-static void mdev_dump_active_chans(struct vgpu_rs_mdev *m)
+void mdev_diag_hw_runlists(struct vgpu_rs_mdev *m);
+void mdev_dump_active_chans(struct vgpu_rs_mdev *m);
+void mdev_dump_active_chans(struct vgpu_rs_mdev *m)
 {
 	u32 ci;
 
@@ -584,7 +690,56 @@ static void mdev_dump_active_chans(struct vgpu_rs_mdev *m)
 	mutex_unlock(&m->chan_lock);
 }
 
-static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
+/* Where doorbell time goes: per wait kind, count / total / max / waits over 100 ms.
+ * Read from /sys/module/vgpu_rs/parameters/db_wait_stats, reset by writing to it. */
+enum { DBW_RESCAN, DBW_ACQ_SEM, DBW_RECONCILE, DBW_VAS_SYNC, DBW_WAIT_CE, DBW_CUT_POLL,
+       DBW_SHADOW_CE, DBW_TOTAL, DBW_N };
+static const char *const dbw_name[DBW_N] = { "rescan", "acq_sem", "reconcile", "vas_sync",
+	"wait_ce", "cut_poll", "shadow_ce", "total" };
+static atomic64_t dbw_cnt[DBW_N], dbw_ns[DBW_N], dbw_max[DBW_N], dbw_slow[DBW_N];
+
+static void dbw_add(int k, u64 t0)
+{
+	u64 dt = ktime_get_ns() - t0;
+	s64 old = atomic64_read(&dbw_max[k]);
+
+	atomic64_inc(&dbw_cnt[k]);
+	atomic64_add(dt, &dbw_ns[k]);
+	if (dt > 100ULL * NSEC_PER_MSEC)
+		atomic64_inc(&dbw_slow[k]);
+	while ((s64)dt > old && !atomic64_try_cmpxchg(&dbw_max[k], &old, (s64)dt))
+		;
+}
+
+static int dbw_get(char *buf, const struct kernel_param *kp)
+{
+	int k, n = 0;
+
+	for (k = 0; k < DBW_N; k++)
+		n += sysfs_emit_at(buf, n, "%s n=%lld total_ms=%lld max_ms=%lld over100ms=%lld\n",
+				   dbw_name[k], (long long)atomic64_read(&dbw_cnt[k]),
+				   (long long)atomic64_read(&dbw_ns[k]) / 1000000,
+				   (long long)atomic64_read(&dbw_max[k]) / 1000000,
+				   (long long)atomic64_read(&dbw_slow[k]));
+	return n;
+}
+
+static int dbw_set(const char *val, const struct kernel_param *kp)
+{
+	int k;
+
+	for (k = 0; k < DBW_N; k++) {
+		atomic64_set(&dbw_cnt[k], 0);
+		atomic64_set(&dbw_ns[k], 0);
+		atomic64_set(&dbw_max[k], 0);
+		atomic64_set(&dbw_slow[k], 0);
+	}
+	return 0;
+}
+static const struct kernel_param_ops dbw_ops = { .get = dbw_get, .set = dbw_set };
+module_param_cb(db_wait_stats, &dbw_ops, NULL, 0644);
+
+static void mdev_handle_legacy_doorbell_once(struct vgpu_rs_mdev *m, u32 host_tok)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	/* Fail-closed: safe starts false and becomes true ONLY when a live,
@@ -600,6 +755,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 	bool wait_userd_sys = false;
 	u32 wait_entries = 1024u;
 	u32 wait_put = 0;
+	u64 wait_iaddr = 0;
+	bool wait_inst_sys = false;
 	bool wait_sem_required = false;
 	bool wait_sem_valid = false;
 	u64 wait_sem_pa = 0;
@@ -618,12 +775,16 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 	LIST_HEAD(staged_pres);
 	u64 overlay_seq = 0ULL;
 	int db_try;
+	u32 rescans = 0u;
+	bool cut_dbg = false;	/* CUTDBG: this pass commits a SYNC_WAIT cut */
 
 	memset(&pre_ticket, 0, sizeof(pre_ticket));
 	memset(&ce_orig_regs, 0, sizeof(ce_orig_regs));
 	for (db_try = 0; db_try < 3; db_try++) {
 		struct vgpu_ce_retry_sem rsem;
 		u32 leg_rec_claims = 0u;
+		bool ce_stale = false;
+		bool ce_resync = false;	/* ce_stale came from a resync, not from unwritten data */
 
 		memset(&rsem, 0, sizeof(rsem));
 		mutex_lock(&m->chan_lock);
@@ -682,10 +843,17 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 									 &ce_unapplied_pt,
 									 db_try == 0 ? &rsem : NULL,
 									 &staged_pbs,
-									 &staged_pres);
+									 &staged_pres,
+									 rescans, &ce_stale);
 					atomic64_inc(&m->prof_ce_ops);
 					atomic64_add(ktime_get_ns() - ce_t0, &m->prof_ce_ns);
-					if (rsem.needed) {
+					ce_resync = ch->ce_resynced;
+					cut_dbg = ch->ce_cut_more;
+					if (cut_dbg)
+						pr_warn("vgpu_rs[vm%u]: CUTDBG tok=0x%x scan ok=%d stale=%d rsem=%d put %u->%u touched_pt=%d phys=%d pre_copied=%d unapplied=%d\n",
+							m->vm_id, host_tok, ce_ok, ce_stale, rsem.needed, ce_orig_gp_put,
+							ch->last_gp_put, ce_touched_pt, ce_did_phys, ce_pre_copied, ce_unapplied_pt);
+					if (rsem.needed || ce_stale) {
 						mdev_free_staged_pbs(&staged_pbs);
 						mdev_free_staged_pres(&staged_pres);
 						break;
@@ -709,6 +877,13 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 					bool committed = false;
 					u64 this_seq = ++m->submit_seq;
 
+					if (cut_dbg)
+						pr_warn("vgpu_rs[vm%u]: CUTDBG tok=0x%x safe: blocked=%d pre_copied=%d flush=%d reconcile=%u epoch=%llu/%llu lc=%u seq=%llu last=%llu -> %s\n",
+							m->vm_id, host_tok, vm_blocked, ce_pre_copied, m->mmu_flush_pending,
+							m->ce_reconcile_pending, ch->submit.mirror_epoch, m->mirror_epoch,
+							ch->submit.lifecycle, this_seq, ch->submit.last_committed_seq,
+							(ce_pre_copied || m->mmu_flush_pending || m->ce_reconcile_pending != 0u ||
+							 ch->submit.mirror_epoch < m->mirror_epoch) ? "pre-sync path" : "direct path");
 					if (ce_pre_copied ||
 					    m->mmu_flush_pending ||
 					    m->ce_reconcile_pending != 0u ||
@@ -747,12 +922,26 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 							pb_ok = mdev_commit_staged_pbs(m, ch, &staged_pbs);
 						else
 							mdev_free_staged_pbs(&staged_pbs);
+						if (cut_dbg)
+							pr_warn("vgpu_rs[vm%u]: CUTDBG tok=0x%x direct: pb_ok=%d\n", m->vm_id, host_tok, pb_ok);
 						if (pb_ok &&
 						    vgpu_chan_submit_commit_doorbell(&ch->submit, &tk) == 1u) {
+							if (cut_dbg)
+								pr_warn("vgpu_rs[vm%u]: CUTDBG tok=0x%x direct: RING (put=%u)\n", m->vm_id, host_tok, ch->last_gp_put);
 							if (ch->is_ce_chan || ch->is_phys_ce || ce_did_phys)
 								ch->ce_ever_rung = true;
 							atomic_set(&m->doorbell_seen, 1);
 							vgpu_rs_phys_write32(d, d->chip.reg_vf_doorbell, host_tok);
+							pr_info_ratelimited("vgpu_rs[vm%u]: DIAG direct RING htok=0x%x cid=%u gr=%u\n",
+									    m->vm_id, host_tok, ch->cid, ch->has_gr_obj);
+							if (ch->has_gr_obj) {
+								static atomic_t gr_ring_dumps = ATOMIC_INIT(0);
+
+								if (atomic_inc_return(&gr_ring_dumps) <= 2) {
+									udelay(200);
+									mdev_diag_hw_runlists(m);
+								}
+							}
 							committed = true;
 						} else {
 							if (have_ce_rollback) {
@@ -762,6 +951,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 							}
 							pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (Verus submit_commit rejected)\n",
 									    m->vm_id, host_tok);
+							if (cut_dbg)
+								pr_warn("vgpu_rs[vm%u]: CUTDBG tok=0x%x direct: commit REJECTED pb_ok=%d\n", m->vm_id, host_tok, pb_ok);
 						}
 					}
 					if (committed && (ce_touched_pt || ce_did_phys)) {
@@ -786,6 +977,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 						wait_userd_sys = ch->userd_is_sys;
 						wait_entries = ch->gp_entries ? ch->gp_entries : 1024u;
 						wait_put = ch->last_gp_put;
+						wait_iaddr = ch->inst_base;
+						wait_inst_sys = ch->inst_is_sys;
 						wait_sem_required = (ch->ce_sem_valid && ch->ce_sem_va != 0ULL);
 						if (wait_sem_required &&
 						    !mdev_chan_gmmu_walk(m, ch, ch->ce_sem_va,
@@ -801,12 +994,30 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		mutex_unlock(&m->chan_lock);
 
 		if (leg_rec_claims > 0u) {
+			u64 tw = ktime_get_ns();
+
 			mdev_finish_ce_reconcile(m, leg_rec_claims);
+			dbw_add(DBW_RECONCILE, tw);
+			continue;
+		}
+		if (ce_stale) {
+			u64 tw = ktime_get_ns();
+
+			rescans++;
+			db_try--; /* not one of the three real attempts */
+			/* After a resync the next pass starts at a new position: there is
+			 * no unwritten data to wait for. */
+			if (ce_resync && READ_ONCE(vgpu_resync_nowait))
+				cond_resched();
+			else
+				usleep_range(200, 400);
+			dbw_add(DBW_RESCAN, tw);
 			continue;
 		}
 		if (rsem.needed) {
 			u32 rtry, rmax = rsem.is_va_miss ? 1500u : 30u;
 			u32 mi;
+			u64 tw = ktime_get_ns();
 			for (rtry = 0; rtry < rmax && !fatal_signal_pending(current); rtry++) {
 				u32 sv = 0;
 				if (!mdev_guest_mem_rw(m, rsem.pa, rsem.is_sys, &sv, 4, false) &&
@@ -814,6 +1025,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 					break;
 				usleep_range(300, 600);
 			}
+			dbw_add(DBW_ACQ_SEM, tw);
 			if (rsem.miss_va_cnt > 0u) {
 				mutex_lock(&m->chan_lock);
 				for (ci = 0; ci < m->chan_hi_water; ci++) {
@@ -843,26 +1055,27 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			mutex_lock(&m->pt_lock);
 			list_for_each_entry_safe(sp, sp_tmp, &staged_pres, lnode) {
 				u64 g_lo = (sp->h_pa >= m->slice.base) ? (sp->h_pa - m->slice.base) : 0ULL;
-				u64 pg = g_lo & ~0xfffULL;
-				u64 last_pg = (g_lo + (sp->len ? sp->len - 1ULL : 0ULL)) & ~0xfffULL;
+
 				sp->owner_seq = overlay_seq;
 				sp->chan_idx = pre_sync_ci;
 				sp->chan_incarnation = pre_ticket.incarnation;
 				list_move_tail(&sp->lnode, &m->ce_pre_overlays);
-				while (pg <= last_pg) {
-					mdev_mark_pt_page_dirty(m, pg);
-					if (pg > last_pg - 0x1000ULL)
-						break;
-					pg += 0x1000ULL;
-				}
+				mdev_mark_pt_bytes_dirty(m, g_lo, sp->len);
 			}
 			mutex_unlock(&m->pt_lock);
 		}
-		if (READ_ONCE(m->ce_reconcile_pending) != 0u)
-			wait_event_timeout(m->reconcile_wq,
-					   READ_ONCE(m->ce_reconcile_pending) == 0u,
-					   msecs_to_jiffies(2000));
-		pre_rc = mdev_sync_all_vas(m);
+		{
+			u64 tw = ktime_get_ns();
+
+			if (READ_ONCE(m->ce_reconcile_pending) != 0u)
+				wait_event_timeout(m->reconcile_wq,
+						   READ_ONCE(m->ce_reconcile_pending) == 0u,
+						   msecs_to_jiffies(2000));
+			dbw_add(DBW_RECONCILE, tw);
+			tw = ktime_get_ns();
+			pre_rc = mdev_sync_all_vas(m);
+			dbw_add(DBW_VAS_SYNC, tw);
+		}
 
 		mutex_lock(&m->chan_lock);
 		if (pre_rc == 0 && m->mmu_flush_pending) {
@@ -896,8 +1109,14 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 				pb_ok = mdev_commit_staged_pbs(m, pch, &staged_pbs);
 			else
 				mdev_free_staged_pbs(&staged_pbs);
+			if (cut_dbg)
+				pr_warn("vgpu_rs[vm%u]: CUTDBG tok=0x%x pre-sync: pre_rc=%d own=%d can=%d blocked=%d flush=%d reconcile=%u pb_ok=%d\n",
+					m->vm_id, host_tok, pre_rc, owns_pending, canceled, vm_blocked,
+					m->mmu_flush_pending, m->ce_reconcile_pending, pb_ok);
 			if (pb_ok &&
 			    vgpu_chan_submit_commit_doorbell(&pch->submit, &pre_ticket) == 1u) {
+				if (cut_dbg)
+					pr_warn("vgpu_rs[vm%u]: CUTDBG tok=0x%x pre-sync: RING (put=%u)\n", m->vm_id, host_tok, pch->last_gp_put);
 				pch->pending_submit_seq = 0ULL;
 				pch->pending_submit_canceled = false;
 				if (pch->is_ce_chan || pch->is_phys_ce || wait_ce)
@@ -916,6 +1135,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 				}
 				atomic_set(&m->doorbell_seen, 1);
 				vgpu_rs_phys_write32(d, d->chip.reg_vf_doorbell, host_tok);
+				pr_info_ratelimited("vgpu_rs[vm%u]: DIAG legacy RING htok=0x%x ci=%u cid=%u gr=%u\n",
+						    m->vm_id, host_tok, pre_sync_ci, pch->cid, pch->has_gr_obj);
 				pre_committed = true;
 			} else {
 				/* Sole-owner rollback: dma_unmap sets pending_submit_canceled
@@ -988,21 +1209,60 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		bool sem_done = !wait_sem_required;
 		u32 tries;
 		u32 max_tries = wait_ce_unapplied_pt ? 2500u : 500u;
+		u64 tw_ce = ktime_get_ns();
+		u64 rf_ns = 0, gp_ns = 0, sem_ns = 0;
+		u32 how = READ_ONCE(wait_ce_ramfc);
+		bool sem_pending = false;
+		const char *via = "userd";
+		int pb = -1;
 
 		for (tries = 0; tries < max_tries && (!gp_done || !sem_done); tries++) {
 			if (!gp_done) {
 				u32 gp_get = 0;
 				if (!mdev_guest_mem_rw(m, wait_uaddr + 0x88u, wait_userd_sys, &gp_get, 4, false)) {
 					u32 ahead = (gp_get + wait_entries - wait_put) % wait_entries;
-					if (ahead < wait_entries / 2u)
+					if (ahead < wait_entries / 2u) {
 						gp_done = true;
+						gp_ns = ktime_get_ns() - tw_ce;
+					}
 				}
+			}
+			/* USERD GP_GET can lag; note when the GPU's saved position got there */
+			if (!gp_done && !rf_ns && wait_iaddr) {
+				u32 rf = ~0u;
+
+				if (!mdev_guest_mem_rw(m, wait_iaddr + 0x14u, wait_inst_sys, &rf, 4, false) &&
+				    rf < wait_entries &&
+				    (rf + wait_entries - wait_put) % wait_entries < wait_entries / 2u) {
+					rf_ns = max_t(u64, ktime_get_ns() - tw_ce, 1ULL);
+					if (how == 1u) {
+						gp_done = true;
+						via = "ramfc";
+					}
+				}
+			}
+			if (!gp_done && how == 2u &&
+			    mdev_chan_ran_past(m, host_tok, wait_iaddr, wait_inst_sys, wait_put, wait_entries, &pb)) {
+				gp_done = true;
+				gp_ns = ktime_get_ns() - tw_ce;
+				via = "pbdma";
 			}
 			if (!sem_done && wait_sem_valid) {
 				u32 sv = 0;
 				if (!mdev_guest_mem_rw(m, wait_sem_pa, wait_sem_sys, &sv, 4, false)) {
-					if ((s32)(sv - wait_sem_val) >= 0)
+					if ((s32)(sv - wait_sem_val) >= 0) {
 						sem_done = true;
+						sem_ns = ktime_get_ns() - tw_ce;
+						/* It is the last thing in the batch after its PT writes
+						 * (a later one clears batch_sem_valid). Seen to change
+						 * after the ring, so those writes are done. */
+						if (!gp_done && how == 2u && sem_pending) {
+							gp_done = true;
+							via = "sem";
+						}
+					} else {
+						sem_pending = true;
+					}
 				}
 			}
 			if (gp_done && sem_done)
@@ -1014,8 +1274,14 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			else
 				usleep_range(50, 100);
 		}
+		dbw_add(DBW_WAIT_CE, tw_ce);
+		if (ktime_get_ns() - tw_ce > 20ULL * NSEC_PER_MSEC)
+			pr_info_ratelimited("vgpu_rs[vm%u]: WAITCE tok=0x%x %llu ms put=%u/%u gp=%d@%lluus ramfc@%lluus sem req=%d valid=%d done=%d@%lluus unapplied=%d via=%s\n",
+					    m->vm_id, host_tok, (ktime_get_ns() - tw_ce) / 1000000ULL,
+					    wait_put, wait_entries, gp_done, gp_ns / 1000ULL, rf_ns / 1000ULL,
+					    wait_sem_required, wait_sem_valid, sem_done, sem_ns / 1000ULL,
+					    wait_ce_unapplied_pt, via);
 		{
-			u32 j;
 			bool fully_done = (gp_done && sem_done);
 			bool need_reconcile = false;
 			/* Wait for async CE DMA writes to flush to VRAM when no WFI semaphore
@@ -1038,16 +1304,12 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 				bool unapp = ch->ce_dirty_unapplied_pt || wait_ce_unapplied_pt;
 				u64 owned_ov = ch->ce_dirty_overlay_seq;
 				if (!fully_done) {
-					if (ch->ce_dirty_full) {
-						mdev_mark_pt_full_resync(m);
-					} else {
-						for (j = 0; j < ch->ce_dirty_cnt; j++)
-							mdev_mark_pt_page_dirty(m, ch->ce_dirty_pages[j]);
-					}
+					mdev_chan_mark_dirty_set(m, ch);
 					if (wait_sem_required && !wait_sem_valid) {
 						/* Unresolved semaphore VA: retain channel dirty armed rather
 						 * than weakening to a GP_GET-only queue entry (Astra R2 #9). */
 						ch->ce_dirty_full = true;
+						ch->ce_dirty_why |= BIT(VGPU_PT_FULL_CE_HELD);
 						ch->ce_dirty_unapplied_pt = unapp;
 						keep_dirty = true;
 					} else if (!mdev_push_pending_fence(m, wait_ci,
@@ -1058,8 +1320,10 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 									    wait_sem_sys, wait_sem_val,
 									    ch->ce_dirty_full,
 									    ch->ce_dirty_pages, ch->ce_dirty_cnt,
-									    owned_ov, unapp)) {
+									    owned_ov, unapp,
+									    ch->ce_dirty_exact ? mdev_chan_ex_live(m, ch) : NULL)) {
 						ch->ce_dirty_full = true;
+						ch->ce_dirty_why |= BIT(VGPU_PT_FULL_CE_HELD);
 						ch->ce_dirty_unapplied_pt = unapp;
 						keep_dirty = true;
 					}
@@ -1082,6 +1346,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 						ch->ce_sem_valid = false;
 						ch->ce_dirty_bar = false;
 						ch->ce_dirty_full = false;
+						ch->ce_dirty_exact = false;
+						ch->ce_dirty_why = 0u;
 						ch->ce_dirty_cnt = 0u;
 					}
 				}
@@ -1098,7 +1364,279 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 	(void)wait_ce_touched_pt;
 }
 
+/* A batch cut at a SYNC_WAIT entry (see mdev_translate_ce_gpfifo) leaves entries
+ * the guest has published but we have not committed, and the guest will not ring
+ * again for them. Wait until the GPU has fetched what was committed, as the
+ * SYNC_WAIT asks, then handle the rest. */
+static unsigned int gpget_watch_ms;
+module_param(gpget_watch_ms, uint, 0644);
+MODULE_PARM_DESC(gpget_watch_ms, "DIAG: after a cut wait gives up, sample USERD/RAMFC GP_GET for this many ms (0=off)");
+
+/* GPWATCH: dump USERD GP_GET/GP_PUT and the first 8 RAMFC words of the channel
+ * instance block (the GPU's saved channel state), unconditionally (rare path). */
+static void gpw_dump(struct vgpu_rs_mdev *m, u32 tok, const char *what,
+		     u64 uaddr, bool sys, u64 iaddr, bool isys)
+{
+	u32 ug = ~0u, up = ~0u, rf[8];
+	int i;
+
+	memset(rf, 0xff, sizeof(rf));
+	if (uaddr) {
+		(void)mdev_guest_mem_rw(m, uaddr + 0x88u, sys, &ug, 4, false);
+		(void)mdev_guest_mem_rw(m, uaddr + 0x8cu, sys, &up, 4, false);
+	}
+	if (iaddr)
+		for (i = 0; i < 8; i++)
+			(void)mdev_guest_mem_rw(m, iaddr + 4u * i, isys, &rf[i], 4, false);
+	pr_warn("vgpu_rs[vm%u]: GPWATCH tok=0x%x %s USERD get=%u put=%u inst=0x%llx sys=%d RAMFC %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		m->vm_id, tok, what, ug, up, iaddr, isys, rf[0], rf[1], rf[2], rf[3], rf[4], rf[5], rf[6], rf[7]);
+}
+
+static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
+{
+	u32 rounds;
+
+	for (rounds = 0; rounds < 64u; rounds++) {
+		u64 uaddr = 0ULL, tw, iaddr = 0ULL;
+		bool rf_done = false;
+		u32 put = 0u, entries = 0u, ci, tries;
+		bool sys = false, more = false, isys = false;
+
+		mdev_handle_legacy_doorbell_once(m, host_tok);
+
+		mutex_lock(&m->chan_lock);
+		for (ci = 0; ci < m->chan_hi_water; ci++) {
+			struct vgpu_guest_chan *ch = &m->chans[ci];
+
+			if (ch->active && ch->token_bound && ch->work_token == host_tok) {
+				more = ch->ce_cut_more;
+				ch->ce_cut_more = false;
+				uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
+				sys = ch->userd_is_sys;
+				iaddr = ch->inst_base;
+				isys = ch->inst_is_sys;
+				put = ch->last_gp_put;
+				entries = ch->gp_entries ? ch->gp_entries : 1024u;
+				break;
+			}
+		}
+		mutex_unlock(&m->chan_lock);
+		if (!more)
+			return;
+		/* Wait for the GPU to reach the committed end. Under load the prefix can
+		 * take far longer than 200 ms (the first try gave up there), so keep
+		 * waiting while GP_GET moves; give up after 500 ms without progress or
+		 * 10 s in all. */
+		tw = ktime_get_ns();
+		gpw_dump(m, host_tok, "start", uaddr, sys, iaddr, isys);
+		{
+			u32 last_get = ~0u, last_seen_put = put;
+			u64 t_prog = tw;
+
+			if (uaddr)
+				(void)mdev_guest_mem_rw(m, uaddr + 0x8cu, sys, &last_seen_put, 4, false);
+
+			for (tries = 0; uaddr && !fatal_signal_pending(current); tries++) {
+				u32 gp_get = 0u;
+				u64 now = ktime_get_ns();
+
+				if (!mdev_guest_mem_rw(m, uaddr + 0x88u, sys, &gp_get, 4, false)) {
+					u32 rf_get = ~0u;
+
+					if (gp_get == put)
+						break;
+					/* USERD GP_GET lags the GPU by up to seconds (GPWATCH,
+					 * 2026-12-22); the RAMFC copy in the instance block is the
+					 * GPU's own saved position. The GPU may run past the cut
+					 * (it reads the guest's GP_PUT), so accept anything in
+					 * [put, guest GP_PUT]. */
+					if (iaddr &&
+					    !mdev_guest_mem_rw(m, iaddr + 0x14u, isys, &rf_get, 4, false) &&
+					    rf_get < entries &&
+					    ((rf_get + entries - gp_get) % entries) >= ((put + entries - gp_get) % entries) &&
+					    ((rf_get + entries - gp_get) % entries) <= ((last_seen_put + entries - gp_get) % entries)) {
+						rf_done = true;
+						break;
+					}
+					if (gp_get != last_get) {
+						last_get = gp_get;
+						t_prog = now;
+					}
+				}
+				if (now - t_prog > 500ULL * NSEC_PER_MSEC ||
+				    now - tw > 10ULL * NSEC_PER_SEC)
+					break;
+				usleep_range(200, 300);
+			}
+		}
+		pr_warn("vgpu_rs[vm%u]: tok=0x%x prefix up to %u: waited %llu ms (%u polls), %s, scanning the rest\n",
+			m->vm_id, host_tok, put, (ktime_get_ns() - tw) / 1000000ULL, tries,
+			rf_done ? "GPU reached it (RAMFC)" : "gave up");
+		gpw_dump(m, host_tok, "giveup", uaddr, sys, iaddr, isys);
+		if (gpget_watch_ms) {
+			/* GPWATCH: keep sampling after giving up, log every change */
+			u32 g0 = 0u, f0 = 0u, g, f;
+			u64 t0 = ktime_get_ns();
+
+			(void)mdev_guest_mem_rw(m, uaddr + 0x88u, sys, &g0, 4, false);
+			if (iaddr)
+				(void)mdev_guest_mem_rw(m, iaddr + 0x14u, isys, &f0, 4, false);
+			while (ktime_get_ns() - t0 < (u64)gpget_watch_ms * NSEC_PER_MSEC) {
+				g = g0; f = f0;
+				(void)mdev_guest_mem_rw(m, uaddr + 0x88u, sys, &g, 4, false);
+				if (iaddr)
+					(void)mdev_guest_mem_rw(m, iaddr + 0x14u, isys, &f, 4, false);
+				if (g != g0 || f != f0) {
+					pr_warn("vgpu_rs[vm%u]: GPWATCH tok=0x%x +%llu ms USERD GP_GET %u->%u RAMFC[0x14] %u->%u (cut %u)\n",
+						m->vm_id, host_tok, (ktime_get_ns() - tw) / 1000000ULL, g0, g, f0, f, put);
+					g0 = g; f0 = f;
+				}
+				usleep_range(500, 1000);
+			}
+			gpw_dump(m, host_tok, "watch-end", uaddr, sys, iaddr, isys);
+		}
+		dbw_add(DBW_CUT_POLL, tw);
+	}
+}
+
+static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok);
+
+/* Posted doorbells. A doorbell on real hardware is a posted write; handling it
+ * inline keeps the ringing guest vCPU stuck for as long as we scan or wait (PROF
+ * max 0.1-0.6 s, once 30.85 s). With db_async the write hands the doorbell to a
+ * per-token work item and returns. Tokens run in parallel, as doorbells from
+ * different vCPUs did; one token's doorbells run in order. A single shared
+ * queue deadlocked (2026-12-21): a doorbell waiting on our shadow CE job blocked
+ * the other channel's doorbell that the job needed. */
+static bool db_async;
+module_param(db_async, bool, 0644);
+MODULE_PARM_DESC(db_async, "Handle guest doorbells in a work item instead of inside the trapped BAR write (experimental, default off)");
+
+static atomic64_t db_async_posted = ATOMIC64_INIT(0);
+static atomic64_t db_async_merged = ATOMIC64_INIT(0);
+static atomic64_t db_async_full = ATOMIC64_INIT(0);
+static atomic64_t db_async_max_q_ns = ATOMIC64_INIT(0);
+
+static int db_async_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "posted=%lld merged=%lld full=%lld max_handle_us=%lld\n",
+			  (long long)atomic64_read(&db_async_posted),
+			  (long long)atomic64_read(&db_async_merged),
+			  (long long)atomic64_read(&db_async_full),
+			  (long long)atomic64_read(&db_async_max_q_ns) / 1000);
+}
+static const struct kernel_param_ops db_async_stats_ops = { .get = db_async_stats_get };
+module_param_cb(db_async_stats, &db_async_stats_ops, NULL, 0444);
+
+static bool mdev_post_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
+{
+	struct vgpu_db_slot *sl = NULL, *fr = NULL;
+	unsigned long flags;
+	bool queue = false, posted = true;
+	u32 i;
+
+	if (!READ_ONCE(db_async) || READ_ONCE(m->rescan_work_stop))
+		return false;
+	spin_lock_irqsave(&m->db_q_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(m->db_slot); i++) {
+		struct vgpu_db_slot *x = &m->db_slot[i];
+
+		if (x->used && x->tok == guest_tok && x->off == off) {
+			sl = x;
+			break;
+		}
+		if (!fr && (!x->used || !x->busy))
+			fr = x;
+	}
+	if (sl && sl->busy) {
+		/* The running handler reads GP_PUT again when it loops. */
+		sl->again = true;
+		atomic64_inc(&db_async_merged);
+	} else {
+		if (!sl)
+			sl = fr;
+		if (sl) {
+			sl->used = true;
+			sl->tok = guest_tok;
+			sl->off = off;
+			sl->busy = true;
+			sl->again = false;
+			queue = true;
+			atomic64_inc(&db_async_posted);
+		} else {
+			posted = false;
+			atomic64_inc(&db_async_full);
+		}
+	}
+	spin_unlock_irqrestore(&m->db_q_lock, flags);
+	if (queue)
+		queue_work(system_unbound_wq, &sl->w);
+	return posted;
+}
+
+void mdev_db_work_fn(struct work_struct *work)
+{
+	struct vgpu_db_slot *sl = container_of(work, struct vgpu_db_slot, w);
+	struct vgpu_rs_mdev *m = sl->m;
+
+	for (;;) {
+		unsigned long flags;
+		u64 t0 = ktime_get_ns(), dt;
+		s64 old;
+		bool again;
+
+		if (!READ_ONCE(m->rescan_work_stop))
+			mdev_handle_doorbell(m, sl->off, sl->tok);
+		dt = ktime_get_ns() - t0;
+		old = atomic64_read(&db_async_max_q_ns);
+		while ((s64)dt > old && !atomic64_try_cmpxchg(&db_async_max_q_ns, &old, (s64)dt))
+			;
+		spin_lock_irqsave(&m->db_q_lock, flags);
+		again = sl->again && !READ_ONCE(m->rescan_work_stop);
+		sl->again = false;
+		if (!again)
+			sl->busy = false;
+		spin_unlock_irqrestore(&m->db_q_lock, flags);
+		if (!again)
+			return;
+	}
+}
+
+void mdev_db_cancel_all(struct vgpu_rs_mdev *m)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(m->db_slot); i++)
+		cancel_work_sync(&m->db_slot[i].w);
+	for (i = 0; i < ARRAY_SIZE(m->db_slot); i++) {
+		m->db_slot[i].busy = false;
+		m->db_slot[i].again = false;
+		m->db_slot[i].used = false;
+	}
+}
+
+static void mdev_handle_doorbell_inner(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok);
+static bool db_trace;
+module_param(db_trace, bool, 0644);
+MODULE_PARM_DESC(db_trace, "Log every guest doorbell with its handling time (debug)");
+
 static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
+{
+	u64 t0 = ktime_get_ns();
+
+	mdev_handle_doorbell_inner(m, off, guest_tok);
+	if (READ_ONCE(db_trace)) {
+		u32 htok = 0;
+
+		mutex_lock(&m->map_lock);
+		vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation, guest_tok, &htok);
+		mutex_unlock(&m->map_lock);
+		pr_info("vgpu_rs[vm%u]: TRACE db gtok=0x%x htok=0x%x took_us=%llu\n",
+			m->vm_id, guest_tok, htok, (ktime_get_ns() - t0) / 1000ULL);
+	}
+}
+
+static void mdev_handle_doorbell_inner(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 {
 	u32 host_tok = 0;
 	int tlk_rc;
@@ -1107,6 +1645,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 	/* Gate admission AND account this doorbell in active_doorbells BEFORE
 	 * preliminary BAR1/VAS sync so teardown cannot race hardware programming
 	 * after dropping chan_lock for root FREE (Astra R4 #4, R11 #10). */
+	mdev_lat_note(m, 'D', 0);
 	if (!mdev_doorbell_enter(m)) {
 		pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (admission closed / quarantined)\n",
 				    m->vm_id, guest_tok);
@@ -1125,6 +1664,10 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 				   READ_ONCE(m->ce_reconcile_pending) == 0u,
 				   msecs_to_jiffies(2000));
 	mdev_mark_bar1_mapped_pts_dirty(m);
+	/* DEBUG (force_pt_resync=1): re-read every mirrored guest PT page before each
+	 * doorbell, to test whether a stale mirror comes from missed change detection. */
+	if (READ_ONCE(force_pt_resync))
+		mdev_mark_pt_full_resync(m, BIT(VGPU_PT_FULL_DEBUG));
 
 	mutex_lock(&m->map_lock);
 	tlk_rc = vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
@@ -1145,8 +1688,20 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 	if (tlk_rc != VGPU_OK)
 		tlk_rc = mdev_bind_doorbell_token(m, guest_tok, &host_tok);
 
+	{
+		static atomic_t db_diag_n = ATOMIC_INIT(0);
+
+		if (atomic_inc_return(&db_diag_n) <= 400)
+			pr_info("vgpu_rs[vm%u]: DIAG doorbell off=0x%x gtok=0x%x tlk_rc=%d htok=0x%x shadow=%d\n",
+				m->vm_id, off, guest_tok, tlk_rc, host_tok,
+				(tlk_rc == VGPU_OK && mdev_is_shadow_token(m, host_tok)) ? 1 : 0);
+	}
+
 	if (tlk_rc == VGPU_OK && mdev_is_shadow_token(m, host_tok)) {
+		u64 tw = ktime_get_ns();
+
 		mdev_handle_shadow_ce_doorbell(m, host_tok, false, 0u, 0ULL, 0ULL);
+		dbw_add(DBW_SHADOW_CE, tw);
 	} else if (tlk_rc == VGPU_OK) {
 		u32 sib_toks[8];
 		bool sib_need_sync[8];
@@ -1231,6 +1786,10 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 	}
 	{
 		u64 db_dt_ns = ktime_get_ns() - db_t0;
+
+		dbw_add(DBW_TOTAL, db_t0);
+		if (!atomic_read(&vgpu_rs_boost_work_seen))
+			atomic_set(&vgpu_rs_boost_work_seen, 1);
 		atomic64_inc(&m->prof_db_ops);
 		atomic64_add(db_dt_ns, &m->prof_db_ns);
 		vgpu_db_lat_record(&m->prof_db_lat, db_dt_ns);
@@ -1239,8 +1798,83 @@ doorbell_out:
 	mdev_doorbell_exit(m);
 }
 
+
+/*
+ * frts_follow: a 62x guest driver moves its FRTS/WPR2 layout down after a failed boot (registry
+ * counter RmGspBootInitialShift) and then checks WPR2_ADDR_LO against the offset it asked FWSEC
+ * for. The guest loads FWSEC into the GSP falcon by DMA from its own RAM; the data image carries
+ * the FRTS command { READ_VBIOS_DESC {1, 24, 0, 0, 2}, FRTS_REGION_DESC {1, 20, offset4K, 0x100,
+ * 2} }. Read it when the guest starts the falcon and hand offset4K to the BAR0 model, which
+ * reports WPR2 there. Nothing found or frts_follow=0: the model keeps "VRAM - 2 MiB" as before.
+ */
+static bool frts_follow = true;
+module_param(frts_follow, bool, 0644);
+MODULE_PARM_DESC(frts_follow, "report guest WPR2 at the FRTS offset the guest requested (default 1)");
+
+static void mdev_fwsec_note(struct vgpu_rs_mdev *m, u32 off, u32 val)
+{
+	static const u32 pat[] = { 1, 24, 0, 0, 0, 2, 1, 20 };
+	u32 *buf, len, i, k, off4k = 0;
+
+	switch (off) {
+	case 0x00110110u: /* DMATRFBASE: source address >> 8 */
+		m->fwsec_trfbase = val;
+		return;
+	case 0x0011011cu: /* DMATRFFBOFFS */
+		m->fwsec_trffboffs = val;
+		return;
+	case 0x00110118u: /* DMATRFCMD: bit 4 = code (IMEM); clear = data (DMEM) */
+		if (val & 0x10u)
+			return;
+		if (m->fwsec_dmem_gpa != ((u64)m->fwsec_trfbase << 8)) {
+			m->fwsec_dmem_gpa = (u64)m->fwsec_trfbase << 8;
+			m->fwsec_dmem_len = 0;
+		}
+		if (m->fwsec_trffboffs < 0x10000u && m->fwsec_trffboffs + 0x100u > m->fwsec_dmem_len)
+			m->fwsec_dmem_len = m->fwsec_trffboffs + 0x100u;
+		return;
+	case 0x00110100u: /* CPUCTL */
+		break;
+	default:
+		return;
+	}
+	if (!(val & 0x2u)) /* STARTCPU */
+		return;
+	len = m->fwsec_dmem_len;
+	if (READ_ONCE(frts_follow) && m->fwsec_dmem_gpa && len >= 0x100u && len <= 0x10000u) {
+		buf = kvmalloc(len, GFP_KERNEL);
+		if (buf && !vfio_dma_rw(&m->vdev, m->fwsec_dmem_gpa, buf, len, false)) {
+			for (i = 0; i + 11 <= len / 4 && !off4k; i++) {
+				for (k = 0; k < ARRAY_SIZE(pat); k++)
+					if (le32_to_cpu(buf[i + k]) != pat[k])
+						break;
+				if (k == ARRAY_SIZE(pat) && le32_to_cpu(buf[i + 9]) == 0x100u &&
+				    le32_to_cpu(buf[i + 10]) == 2u)
+					off4k = le32_to_cpu(buf[i + 8]);
+			}
+		}
+		kvfree(buf);
+	}
+	if (off4k) {
+		unsigned long flags;
+
+		pr_info("vgpu_rs[vm%u]: guest FWSEC-FRTS asks for region at 0x%llx (dmem gpa=0x%llx len=0x%x)\n",
+			m->vm_id, (u64)off4k << 12, m->fwsec_dmem_gpa, len);
+		spin_lock_irqsave(&m->bar0_lock, flags);
+		vgpu_guest_bar0_set_frts_request(m->bar0_model, off4k);
+		spin_unlock_irqrestore(&m->bar0_lock, flags);
+	}
+	m->fwsec_dmem_gpa = 0;
+	m->fwsec_dmem_len = 0;
+}
 void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t count)
 {
+	if (src && count) {
+		u32 value = 0;
+		memcpy(&value, src, min_t(size_t, count, sizeof(value)));
+		mdev_trace_guest_runlist_mmio(m, true, off, value, count, 0, false);
+	}
+
 	/* 1. MSI-X table */
 	{
 		u32 msix_tbl_off = mdev_is_zero_fb(m) ? VGPU_MDEV_MSIX_TBL_OFF_GB20B : VGPU_MDEV_MSIX_TBL_OFF;
@@ -1292,6 +1926,9 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			mdev_doorbell_exit(m);
 		}
 	}
+	/* 3b. FWSEC-FRTS: follow the region the guest asked for (see mdev_fwsec_note) */
+	if (count == 4 && (off & ~0x3fu) == 0x00110100u)
+		mdev_fwsec_note(m, off, get_unaligned_le32(src));
 	/* 4. Pure-Rust GA102/GB202 GuestBar0Model */
 	if (count == 4 && (off & 3u) == 0) {
 		struct vgpu_guest_trap_action act;
@@ -1301,6 +1938,8 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 
 		memset(&act, 0, sizeof(act));
 		spin_lock_irqsave(&m->bar0_lock, flags);
+		if (mdev_irq_ring_reg(off))
+			mdev_irq_ring_note(m, 'W', off, val);
 		vgpu_guest_bar0_write32(m->bar0_model, off, val, &act);
 		if (act.kind == VGPU_TRAP_BOOTER_LOADED) {
 			m->pending_gb202_cot = false;
@@ -1319,6 +1958,23 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		switch (act.kind) {
 		case VGPU_TRAP_RAISE_MSIX0:
 			mdev_inject_irq(m, 0);
+			break;
+		case VGPU_TRAP_GSP_IRQ_RETRIGGER:
+			atomic64_inc(&ir_retrig);
+			if (!act.arg_u32)
+				break;
+			atomic64_inc(&ir_retrig_pend);
+			if (!READ_ONCE(irq_rearm))
+				break;
+			spin_lock_irqsave(&m->bar0_lock, flags);
+			vgpu_guest_bar0_raise_gsp_irq(m->bar0_model);
+			spin_unlock_irqrestore(&m->bar0_lock, flags);
+			mdev_inject_irq(m, 0);
+			break;
+		case VGPU_TRAP_TOP_IRQ_REARM:
+			atomic64_inc(&ir_top_pend);
+			if (READ_ONCE(irq_rearm))
+				mdev_inject_irq(m, 0);
 			break;
 		case VGPU_TRAP_BOOTER_LOADED:
 			pr_info("vgpu_rs[vm%u]: guest Booter Load -> rmargs_gpa=0x%llx\n",
@@ -1355,7 +2011,8 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			}
 			break;
 		case VGPU_TRAP_DOORBELL:
-			mdev_handle_doorbell(m, off, act.arg_u32);
+			if (!mdev_post_doorbell(m, off, act.arg_u32))
+				mdev_handle_doorbell(m, off, act.arg_u32);
 			break;
 		default:
 			break;
@@ -1366,6 +2023,54 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 /* Translate a BAR1 or BAR3 (BAR2) guest MMIO read/write through its GMMU v2
  * page table, selecting flat mode vs page-table walk from one atomic bar_root_lock
  * state snapshot (Astra #21 & R8/R9 #3). */
+/* bar_xlate_cache: guest byte-wise memsets into BAR3 (~53k single-byte
+ * writes per program start, 2026-12-21) each paid a full guest GMMU walk. Cache the last
+ * page translation per BAR, valid while bar_tlb_gen / bar_root_epoch / root are unchanged
+ * (the same rule the hardware TLB follows). Default off for A/B. */
+static bool bar_xlate_cache;
+module_param(bar_xlate_cache, bool, 0644);
+MODULE_PARM_DESC(bar_xlate_cache, "Cache the last BAR1/BAR3 page translation (default off)");
+static atomic64_t bar_xc_hit = ATOMIC64_INIT(0), bar_xc_miss = ATOMIC64_INIT(0);
+static int bar_xc_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "hit %lld miss %lld\n", (long long)atomic64_read(&bar_xc_hit),
+			  (long long)atomic64_read(&bar_xc_miss));
+}
+static int bar_xc_stats_set(const char *val, const struct kernel_param *kp)
+{
+	atomic64_set(&bar_xc_hit, 0);
+	atomic64_set(&bar_xc_miss, 0);
+	return 0;
+}
+static const struct kernel_param_ops bar_xc_stats_ops = { .get = bar_xc_stats_get, .set = bar_xc_stats_set };
+module_param_cb(bar_xlate_stats, &bar_xc_stats_ops, NULL, 0644);
+
+static atomic64_t g_ap_ops[2], g_ap_ns[2];
+static int ap_stats_get(char *buf, const struct kernel_param *kp)
+{
+	int i, n = 0;
+
+	for (i = 0; i < 2; i++) {
+		long long o = atomic64_read(&g_ap_ops[i]), t = atomic64_read(&g_ap_ns[i]);
+
+		n += sysfs_emit_at(buf, n, "%s ops %lld total_ms %lld avg_ns %lld\n", i ? "bar1" : "bar3",
+				   o, t / 1000000LL, o ? t / o : 0LL);
+	}
+	return n;
+}
+static int ap_stats_set(const char *val, const struct kernel_param *kp)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		atomic64_set(&g_ap_ops[i], 0);
+		atomic64_set(&g_ap_ns[i], 0);
+	}
+	return 0;
+}
+static const struct kernel_param_ops ap_stats_ops = { .get = ap_stats_get, .set = ap_stats_set };
+module_param_cb(bar_ap_stats, &ap_stats_ops, NULL, 0644);
+
 void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				 void *buf, size_t count, bool write,
 				 atomic64_t *ops_cnt, atomic64_t *ns_cnt)
@@ -1405,15 +2110,52 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				}
 				break;
 			}
-			wrc = mdev_gmmu_v2_walk_once_ex(m, root_pd3e, cur, true, gen,
-							&pa, &is_sys, &gen_changed, &is_msg_kind);
-			if (gen_changed)
-				continue;
-			spin_lock_irqsave(&m->bar_root_lock, rflags);
-			epoch_same = (m->bar_root_epoch == snap_epoch);
-			spin_unlock_irqrestore(&m->bar_root_lock, rflags);
-			if (!epoch_same)
-				continue;
+			{
+				bool use_xc = READ_ONCE(bar_xlate_cache), hit = false;
+				int bi = is_bar1 ? 1 : 0;
+
+				if (use_xc) {
+					spin_lock_irqsave(&m->bar_root_lock, rflags);
+					if (m->bar_xc[bi].valid && m->bar_xc[bi].page == (cur >> 12) &&
+					    m->bar_xc[bi].gen == gen && m->bar_xc[bi].epoch == snap_epoch &&
+					    m->bar_xc[bi].root == root_pd3e &&
+					    m->bar_root_epoch == snap_epoch &&
+					    (u32)atomic_read(&m->bar_tlb_gen) == gen) {
+						pa = m->bar_xc[bi].pa_page + (cur & 0xfffu);
+						is_sys = m->bar_xc[bi].is_sys;
+						is_msg_kind = m->bar_xc[bi].is_msg;
+						hit = true;
+					}
+					spin_unlock_irqrestore(&m->bar_root_lock, rflags);
+				}
+				if (hit) {
+					wrc = 0;
+					atomic64_inc(&bar_xc_hit);
+				} else {
+					wrc = mdev_gmmu_v2_walk_once_ex(m, root_pd3e, cur, true, gen,
+									&pa, &is_sys, &gen_changed, &is_msg_kind);
+					if (gen_changed)
+						continue;
+					spin_lock_irqsave(&m->bar_root_lock, rflags);
+					epoch_same = (m->bar_root_epoch == snap_epoch);
+					if (epoch_same && use_xc && wrc == 0 &&
+					    (u32)atomic_read(&m->bar_tlb_gen) == gen) {
+						m->bar_xc[bi].valid = true;
+						m->bar_xc[bi].page = cur >> 12;
+						m->bar_xc[bi].pa_page = pa & ~0xfffULL;
+						m->bar_xc[bi].is_sys = is_sys;
+						m->bar_xc[bi].is_msg = is_msg_kind;
+						m->bar_xc[bi].gen = gen;
+						m->bar_xc[bi].epoch = snap_epoch;
+						m->bar_xc[bi].root = root_pd3e;
+					}
+					spin_unlock_irqrestore(&m->bar_root_lock, rflags);
+					if (use_xc)
+						atomic64_inc(&bar_xc_miss);
+					if (!epoch_same)
+						continue;
+				}
+			}
 			if (wrc == 0) {
 				if (is_bar1 && mdev_is_v3(m) && is_sys && is_msg_kind) {
 					/* Hopper/Blackwell BLACKWELL_USERMODE_A (pBar1VF) maps
@@ -1445,4 +2187,6 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 	}
 	atomic64_inc(ops_cnt);
 	atomic64_add(ktime_get_ns() - t0, ns_cnt);
+	atomic64_inc(&g_ap_ops[is_bar1 ? 1 : 0]);
+	atomic64_add(ktime_get_ns() - t0, &g_ap_ns[is_bar1 ? 1 : 0]);
 }

@@ -641,3 +641,33 @@ fn guest_bar0_raise_nonstall_mask_routes_gr0_and_ce_vectors() {
     let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_CLR_BASE, 0x0000_0081);
     assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
 }
+
+/// A second GSP message lands between the guest's `IRQSCLR` and its `LEAF` clear: the leaf bit
+/// is lost, and only the falcon retrigger or the top-level re-enable can bring it back.
+#[test]
+fn guest_bar0_rearms_a_message_that_raced_with_the_acknowledge() {
+    use vgpu_hw::guest_boot::{
+        GuestBar0Model, GuestTrapAction, REG_CPU_INTR_LEAF_BASE, REG_CPU_INTR_LEAF_EN_SET_BASE,
+        REG_CPU_INTR_TOP_EN_SET_BASE, REG_GSP_INTR_RETRIGGER, REG_GSP_IRQSCLR,
+    };
+    let (leaf4, bit) = (REG_CPU_INTR_LEAF_BASE + 16, 1u32 << 27);
+    let mut m = GuestBar0Model::new(4u64 << 30);
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE + 16, bit);
+
+    // Nothing pending: neither path may raise anything.
+    assert_eq!(m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 4), GuestTrapAction::None);
+    let retrig = |m: &mut GuestBar0Model| m.mmio_write32(REG_GSP_INTR_RETRIGGER, 1);
+    assert_eq!(retrig(&mut m), GuestTrapAction::GspIrqRetrigger { pending: false });
+
+    let _ = m.raise_gsp_event_irq();
+    let _ = m.mmio_write32(REG_GSP_IRQSCLR, 1 << 6);
+    let _ = m.raise_gsp_event_irq(); // second message
+    let _ = m.mmio_write32(leaf4, bit); // clears both
+    assert_eq!(m.mmio_read32(leaf4, 0) & bit, 0);
+    assert_eq!(retrig(&mut m), GuestTrapAction::GspIrqRetrigger { pending: true });
+
+    // Still latched in the leaf when the guest enables the subtree again.
+    let _ = m.raise_gsp_event_irq();
+    assert_eq!(m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 1), GuestTrapAction::None);
+    assert_eq!(m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 4), GuestTrapAction::TopIrqRearm);
+}

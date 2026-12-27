@@ -20,6 +20,7 @@
  * real RTX 3090 VRAM inside `[slice.base .. slice.base + slice.size)`.
  */
 
+#include <kvm/iodev.h>
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -82,6 +83,11 @@
 #define VGPU_GB202_BAR1_TRAP_SUFFIX     (8ULL << 20)
 #define VGPU_MDEV_BAR3_SIZE             (32ULL << 20)
 #define VGPU_MDEV_MAX_CHANS             256u
+#define VGPU_BAR1_COPIES                32u
+#define VGPU_BAR1_WRITTEN               16u
+#define VGPU_CE_SEG_TRACE               32u
+#define VGPU_CE_RESCANS_REFUSED         100u /* ~30 ms before a refusal is final */
+#define VGPU_CE_RESCANS_BEHIND_GPU      5000u /* ~1.5 s while the GPU still runs committed work */
 #define VGPU_FBHEAP_MAX_SLICES          16u
 #define VGPU_MDEV_CFG_SIZE         4096u
 #define VGPU_MDEV_MAX_IRQS         32u
@@ -109,6 +115,12 @@
 #define GSPRM_MSGQ_FLAGS_SWAP_RX   1u
 #define GSPRM_RECORD_PAYLOAD_OFF   0x50u
 
+/* Guest driver generation (struct vgpu_rs_mdev.guest_abi) */
+#define VGPU_GUEST_ABI_570         0u /* 570..61x: queue arguments at offset 0 */
+#define VGPU_GUEST_ABI_62X         1u /* 620+: "GSP " header, queue arguments at +16 */
+/* Bytes of a 62x GSP_ARGUMENTS_CACHED the parser needs: header (16) + queue arguments (64) */
+#define GSPRM_ARGS_62X_PREFIX      0x50u
+
 #define RPC_FN_SET_GUEST_SYS_INFO  1u
 #define RPC_FN_ALLOC_MEMORY        4u
 #define RPC_FN_FREE                10u
@@ -124,6 +136,11 @@
 #define RPC_FN_UNSET_PAGE_DIR      79u
 #define RPC_FN_GSP_RM_ALLOC        103u
 #define RPC_EVT_GSP_INIT_DONE      0x1001u
+#define RPC_EVT_POST_EVENT         0x1003u
+
+/* Per-VM queue of GSP POST_EVENT payloads waiting for the VM's own thread. */
+#define VGPU_EVQ_LEN               64u
+#define VGPU_EVQ_REC_MAX           285u /* POST_EVENT_FIXED + POST_EVENT_MAX_DATA */
 
 struct gsprm_libos_region {
 	u64 id8;
@@ -162,6 +179,41 @@ struct vgpu_mdev_type_desc {
 	struct mdev_type mtype;
 	u64 vram_bytes;
 	u32 max_instances;
+};
+
+/* Why a full guest page-table resync was requested. Used as bit numbers in
+ * pt_full_why / ce_dirty_why and as indexes in the pt_sync_stats parameter. */
+enum vgpu_pt_full_reason {
+	VGPU_PT_FULL_RESET = 0,	/* VM open, reset or BAR1 revoke */
+	VGPU_PT_FULL_CE_VIRT,	/* copy to a virtual address not resolved to pages */
+	VGPU_PT_FULL_CE_LIST,	/* a per-batch dirty-page or miss list overflowed */
+	VGPU_PT_FULL_CE_HELD,	/* copy not confirmed done, or fence queue full */
+	VGPU_PT_FULL_FENCE,	/* a pending fence carried "full", overflowed or went stale */
+	VGPU_PT_FULL_PAGE_LIST,	/* the per-VM dirty-page list overflowed */
+	VGPU_PT_FULL_ERROR,	/* a mirror walk or sync failed */
+	VGPU_PT_FULL_DEBUG,	/* force_pt_resync / walk_va */
+	VGPU_PT_FULL_CHECK,	/* pt_exact=2 re-reads everything to verify the exact set */
+	VGPU_PT_FULL_NR
+};
+
+/* Why a batch could not use its exact destination set. Order matches
+ * pt_exact_fb_name[] in mdev_mmu.c. */
+enum vgpu_pt_exact_fb {
+	VGPU_EXACT_FB_RANGES = 0, /* too many separate destination ranges */
+	VGPU_EXACT_FB_SIZE,	/* destination size unknown */
+	VGPU_EXACT_FB_PAGES,	/* physical destination page list overflowed */
+	VGPU_EXACT_FB_V3,	/* GMMU v3 is not supported */
+	VGPU_EXACT_FB_ROOT,	/* channel root is not the mirror we expect */
+	VGPU_EXACT_FB_TLB,	/* mirror changed since the last TLB flush */
+	VGPU_EXACT_FB_ABSENT,	/* part of a range is unmapped in the mirror */
+	VGPU_EXACT_FB_FOREIGN,	/* range goes through a table we do not own */
+	VGPU_EXACT_FB_TOO_BIG,	/* ranges cover too many pages */
+	VGPU_EXACT_FB_EXTENTS,	/* too many separate extents */
+	VGPU_EXACT_FB_REMAPPED,	/* mirror changed while the copy was running */
+	VGPU_EXACT_FB_BUSY,	/* an earlier batch on the channel is still tracked */
+	VGPU_EXACT_FB_PENDING,	/* per-VM extent list overflowed */
+	VGPU_EXACT_FB_LEGACY,	/* channel without a host-owned ring */
+	VGPU_EXACT_FB_NR
 };
 
 struct vgpu_rs_mdev {
@@ -205,6 +257,24 @@ struct vgpu_rs_mdev {
 	bool reset_quarantined;
 	wait_queue_head_t reset_wq;
 	u64 pending_rmargs_gpa;
+	/* intr_fast: in-kernel KVM MMIO device for the guest's BAR0 page 0xb81000 */
+	struct vgpu_fast_dev {
+		struct kvm_io_device dev;
+		struct vgpu_rs_mdev *m;
+		u64 gpa;
+		u32 off;	/* BAR0 offset of the page */
+		bool reg;
+	} fast[3];		/* 0: 0xb81000 interrupt page; 1,2: doorbell pages (db_fast) */
+	struct kvm *fast_kvm;
+	/* db_fast: stands in for QEMU's big lock, which used to serialise every trapped access */
+	struct mutex io_serial;
+	bool fast_reg;		/* fast[0] registered */
+	u8 fast_tries;
+	/* guest FWSEC load on the GSP falcon: last DMATRFBASE, and the data (DMEM) image */
+	u32 fwsec_trfbase;
+	u32 fwsec_trffboffs;
+	u64 fwsec_dmem_gpa;
+	u32 fwsec_dmem_len;
 	bool pending_gb202_cot;
 	bool queue_linked;
 	u64 *q_ptes;
@@ -219,6 +289,9 @@ struct vgpu_rs_mdev {
 	u32 q_cmd_rp;
 	u32 q_stat_wp;
 	u32 q_stat_seq;
+	/* Wire format the guest driver speaks (VGPU_GUEST_ABI_*), decided from its
+	 * start-up block each time it boots. Nothing but the parser reads it yet. */
+	u8 guest_abi;
 
 	/* Guest BAR1/BAR2 PDE3[0] latched from UPDATE_BAR_PDE (fn 70) */
 	u64 bar1_pd3e;
@@ -228,16 +301,48 @@ struct vgpu_rs_mdev {
 	u64 bar1_pd0_cache[VGPU_MDEV_BAR1_MAX_PD0_SLOTS * 2u];
 	u64 bar1_pt_hash[VGPU_MDEV_BAR1_MAX_PD0_SLOTS * 2u];
 	DECLARE_BITMAP(bar1_pt_bloom, 65536);
+	/* Copies of the guest's BAR1 page tables in VRAM (bar1_cache). Keys and copies
+	 * under pt_lock, the list of pages written since the last sync under bar1_sync_lock. */
+	u8 *bar1_copy; /* VGPU_BAR1_COPIES pages, may be NULL */
+	/* Last segments of every direct channel, across batches; logged when one is
+	 * refused (chan_lock). VGPU_CE_SEG_TRACE per channel, may be NULL. */
+	struct vgpu_ce_seg_trace {
+		u64 va;
+		u32 batch, ring, dw, gpe1, reps;
+		u32 skip_in, skip_out; /* words owed to a run from an earlier segment */
+		u32 first, last;
+		bool read;
+	} *ce_seg_trace;
+	u32 ce_seg_trace_cnt[VGPU_MDEV_MAX_CHANS];
+	u32 ce_seg_batch;
+	struct {
+		u64 pa;
+		u32 len; /* 0 = empty */
+	} bar1_copy_key[VGPU_BAR1_COPIES];
+	u64 bar1_written[VGPU_BAR1_WRITTEN];
+	u32 bar1_written_cnt;
+	bool bar1_written_any; /* unknown page or list full: drop every copy */
+	bool bar1_exact_mark;  /* a write since the last sync could concern BAR1 (bar1_mark) */
 	DECLARE_BITMAP(bar1_4k_bloom, 65536);
 	u64 bar1_2m_pa[VGPU_MDEV_BAR1_MAX_PD0_SLOTS];
 	u64 bar1_new_2m_pa[VGPU_MDEV_BAR1_MAX_PD0_SLOTS]; /* scratch under pt_lock (off stack) */
 	u32 bar1_2m_cnt;
+	/* pt_lock: one bit per guest VRAM page; refines bar1_4k_bloom, which repeats
+	 * every 256 MiB. NULL (no memory) means only the bloom is known. */
+	unsigned long *bar1_4k_exact;
+	u64 bar1_4k_exact_bits;
 	bool bar1_has_mapped_vram;
 	bool bar1_has_pt_overlap; /* pt_lock writer / acquire-release reader: skips pt_list scan on doorbell when false */
 	bool bar1_revoked;
 	bool bar1_pd3e_from_base; /* bar_root_lock: true iff bar1_pd3e was latched from slice.size - 2 MiB */
 	spinlock_t bar_root_lock;  /* atomic BAR1/BAR2 root + revocation + epoch (Astra R9 #3) */
 	u32 bar_root_epoch;
+	/* One-entry BAR1/BAR3 page translation cache (bar_xlate_cache), under bar_root_lock. */
+	struct {
+		bool valid, is_sys, is_msg;
+		u32 gen, epoch;
+		u64 root, page, pa_page;
+	} bar_xc[2];
 	u32 xp_cya1;
 	bool xp_cya1_init;
 	spinlock_t bar1_sync_lock;
@@ -269,12 +374,47 @@ struct vgpu_rs_mdev {
 	void *hmap;
 	void *tmap;
 	u32 root_clients[256];
+	u32 root_guest[256];	/* guest client handle parallel to root_clients[] (host), for POST_EVENT host->guest translation */
 	u32 root_client_count;
+	/* Captured NV01_EVENT_KERNEL_CALLBACK (class 0x78) event objects (guest handles),
+	 * so the module can synthesize a preempt-complete POST_EVENT 139 to them when GSP
+	 * fails to (Windows WDDM scheduler dependency). */
+	u32 ev_cb_client[16];
+	u32 ev_cb_obj[16];
+	u32 ev_cb_n;
+	atomic_t synth_req; /* debug: this VM's thread should post a synthetic event 139 */
+	/* Events for this guest (ev_lock). Any thread may add one while it holds
+	 * g_nonstall_lock; only this VM's thread removes them and writes q_stat_*.
+	 * Lock order: d->rpc_lock -> g_nonstall_lock -> ev_lock (leaf). Never take
+	 * chan_lock under rpc_lock: dma_unmap holds chan_lock while it sends RPCs. */
+	spinlock_t ev_lock;
+	u32 evq_head;
+	u32 evq_cnt;
+	struct {
+		u16 len;
+		u8 data[VGPU_EVQ_REC_MAX];
+	} evq[VGPU_EVQ_LEN];
+	/* Distinct pRunlistPreemptEvent pointers this guest driver registered (ev_lock).
+	 * See mdev_preempt_ev_add() for when one is forgotten. */
+	struct {
+		u64 ptr;	/* 0 = free slot */
+		u64 stamp;	/* preempt_ev_stamp of the last request that used it */
+		bool waiting;	/* no completion since that request */
+	} preempt_ev[64];
+	u64 preempt_ev_stamp;
+	u64 preempt_ev_new;	/* VM thread only: pointer the current request added, or 0 */
 	bool teardown_quarantined;
 	struct vgpu_release_fsm *rel_fsm;
 	struct vgpu_fence_queue *fence_q;
 	u64 fence_overlay_seq[16]; /* exact overlay owner_seq per fence_q slot (Astra R6 #8) */
 	bool fence_unapplied_pt[16]; /* unapplied-PT obligation per fence_q slot (Astra PR4 R4) */
+	/* chan_lock: pages of a tracked copy whose fence is pending (allocated on first
+	 * use, freed with the mdev). Only valid while fence_exact_valid is set. */
+	struct vgpu_ce_exact *fence_exact[16];
+	bool fence_exact_valid[16];
+	/* chan_lock: pt_exact state of channels without a host-owned ring, by channel
+	 * index. Only valid while the channel's ce_dirty_exact is set. */
+	struct vgpu_ce_exact *ex_direct[VGPU_MDEV_MAX_CHANS];
 	bool rpc_alloc_inflight;   /* pin_lock-protected: active RPC_FN_GSP_RM_ALLOC (Astra R7/R8 #10) */
 	bool rpc_alloc_canceled;   /* pin_lock-protected: canceled by overlapping unmap before submit */
 	bool rpc_alloc_submitted;  /* pin_lock-protected: ALLOC currently in host_raw_rpc */
@@ -358,6 +498,7 @@ struct vgpu_rs_mdev {
 		u32 guest_token;
 		u32 work_token;
 		bool token_bound;
+		bool tok_rl0_stable;	/* runlist-0 token re-queried once and unchanged */
 		u64 gp_offset;
 		u64 gp_pb_ext_base; /* Hopper/Blackwell 57-bit PB upper VA bits [56:40] */
 		u32 gp_entries;
@@ -371,6 +512,10 @@ struct vgpu_rs_mdev {
 		bool userd_is_sys;
 		u32 last_gp_put;
 		u32 carry_non_ce_skip;
+		/* CARRYDBG: the last segment that started a run spilling past its end */
+		u64 co_va;
+		u32 co_batch, co_ring, co_dw, co_skip, co_words[16];
+		u32 co_gpe1, co_next_n, co_next_gpe1[8], co_next_dw[8], co_next_first[8];
 		u32 ce_src_pm;
 		u32 ce_dst_pm;
 		u32 ce_in_hi;
@@ -406,6 +551,10 @@ struct vgpu_rs_mdev {
 		u32 ce_src_depth;
 		u32 ce_src_layer;
 		u32 ce_src_origin;
+		u32 ce_dst_origin_x;
+		u32 ce_dst_origin_y;
+		u32 ce_src_origin_x;
+		u32 ce_src_origin_y;
 		bool is_ce_chan;
 		bool has_gr_obj;
 		bool is_nvdec_chan;
@@ -421,6 +570,18 @@ struct vgpu_rs_mdev {
 		u64 pending_submit_seq;
 		bool pending_submit_canceled; /* set by dma_unmap; owner retains lock until rollback (Astra R4 #10) */
 		bool rescan_requested; /* latched if a second doorbell arrives during pending_submit_seq (Astra PR4 R2 #9) */
+		/* A segment behind a SYNC_WAIT entry can be written by GPU work earlier in
+		 * the same batch. ce_cut_put: end the next batch at that entry so the work
+		 * before it is committed first; ce_cut_more: entries after the cut wait. */
+		u32 ce_cut_put;
+		bool ce_cut_valid;
+		bool ce_cut_more;
+		/* The last scan ended in a resync (ALREADY RUN / GR PARSE RESYNC): the
+		 * position moved and nothing has to settle before the next pass. */
+		bool ce_resynced;
+	/* Stale rescans behind a busy GPU: last GP_GET seen, when it last moved, when we started. */
+	u32 stale_last_get;
+	u64 stale_prog_ns, stale_t0_ns;
 		bool ce_ever_rung;
 		bool ce_guard_rejected;
 		bool ce_sem_valid;
@@ -428,6 +589,8 @@ struct vgpu_rs_mdev {
 		u32 ce_sem_val;
 		bool ce_dirty_bar;
 		bool ce_dirty_full;
+		bool ce_dirty_exact; /* shadow->ex_live holds the pages; ce_dirty_full wins */
+		u32 ce_dirty_why; /* BIT(VGPU_PT_FULL_*) while ce_dirty_full */
 		u32 ce_dirty_cnt;
 		u64 ce_dirty_pages[32];
 		bool guest_pdb_valid;
@@ -442,6 +605,7 @@ struct vgpu_rs_mdev {
 		dma_addr_t hw_inst_dma;
 		size_t hw_inst_sz;
 		dma_addr_t hw_ramfc_dma; /* optional distinct 0FB coherent RAMFC buffer owned by this channel */
+		dma_addr_t bounce_dma[2]; /* contiguous copies of guest descriptors (method buffer), freed with the channel */
 		struct vgpu_chan_submit_state submit;
 		struct {
 			u64 lo;
@@ -472,13 +636,23 @@ struct vgpu_rs_mdev {
 		u32 hp;
 		u32 ho;
 		u32 eng_type;
-	} tsgs[128];
+	} tsgs[VGPU_MDEV_MAX_CHANS];
 	u32 tu102_preempt_hc[128]; /* chan_lock scratch for mdev_sync_all_vas Turing TSG preempts */
 	u32 tu102_preempt_hp[128];
 	u32 emul_golden_hc;
 	u32 emul_golden_ho;
 	struct work_struct shadow_rescan_work;
 	bool rescan_work_stop;
+	/* Posted doorbells (db_async): the trapped BAR write only hands the doorbell
+	 * to a per-token work item, so the guest vCPU does not wait while we scan.
+	 * Different tokens run in parallel (as different vCPUs did), one token in order. */
+	spinlock_t db_q_lock;
+	struct vgpu_db_slot {
+		struct work_struct w;
+		struct vgpu_rs_mdev *m;
+		u32 off, tok;
+		bool used, busy, again;
+	} db_slot[32];
 
 	/* Tracked SET_PAGE_DIRECTORY VAS roots (UVM / user VASes populated after SET_PAGE_DIR) */
 	struct {
@@ -505,7 +679,10 @@ struct vgpu_rs_mdev {
 	struct list_head pt_list;
 	struct list_head ce_pre_overlays; /* host-exclusive monotonic PT overlays during pre-sync (Astra R4 #8) */
 	u32 pt_node_count;
-	atomic_t pt_vram_dirty;
+	atomic_t pt_vram_dirty; /* 0 or VGPU_PT_DIRTY_*; anything nonzero needs a walk */
+	u64 cd_seq;             /* pt_lock: bumped by each walk, see mdev_mark_parents_locked() */
+	bool walk_overlay;      /* pt_lock: the current walk used a ce_pre_overlay */
+	bool cd_global;         /* pt_lock: a dirty table has more parents than recorded */
 	bool has_sys_pt;
 	bool pt_any_changed;
 	u64 pt_mirror_gen;
@@ -513,7 +690,13 @@ struct vgpu_rs_mdev {
 	u64 vas_rec_seq;    /* pt_lock: per-walk dedup sequence for recording root->vas_nodes[] */
 	struct vgpu_pt_node *vas_rec_root;
 	bool vas_rec_ok;
+	bool pt_acq_unusable; /* pt_lock: the last node lookup failed on the guest's address, not on our side */
 	DECLARE_BITMAP(pt_page_bloom, 65536);
+	/* One bit per VRAM page of the slice holding a mirrored table (pt_hit_map); bits
+	 * may be stale, never missing. NULL until first needed. Under pt_lock. */
+	unsigned long *pt_page_map;
+	u64 mark_seq;                       /* pt_lock: number of the current marking pass */
+	u64 pt_page_map_bits;
 	u64 *shadow_pd0_cpu;                      /* pt_lock: shared 256-slot PD0 for all VM shadow channels */
 	dma_addr_t shadow_pd0_dma;
 	struct vgpu_contig_entry *shadow_pd0_qnode; /* pre-allocated quarantine wrapper for shadow_pd0_cpu */
@@ -523,16 +706,36 @@ struct vgpu_rs_mdev {
 	spinlock_t dirty_pt_lock;
 	u64 dirty_pt_pages[512];
 	u64 drain_pt_pages[512]; /* scratch buffer under pt_lock (keeps kernel stack tiny) */
+	u32 dirty_pt_lohi[512];  /* written byte range per page: lo | hi << 16 */
+	u32 drain_pt_lohi[512];
 	u32 dirty_pt_cnt;
 	bool pt_full_resync;
-	u64 ce_batch_dirty_pages[32]; /* scratch under chan_lock (keeps kernel stack <1024B) */
-	u64 ce_batch_miss_vas[16];
+	u32 pt_full_why;  /* dirty_pt_lock: BIT(VGPU_PT_FULL_*) collected since the last drain */
+	bool pt_walk_full; /* pt_lock: the last drain was a full resync (statistics only) */
+	/* pt_exact: guest VRAM extents written by copies since the last drain */
+	u64 pt_exact_lo[512];	/* dirty_pt_lock */
+	u64 pt_exact_hi[512];
+	u32 pt_exact_cnt;
+	bool pt_check_resync;	/* dirty_pt_lock: re-read all tables and verify the set */
+	u64 drain_exact_lo[512]; /* scratch under pt_lock */
+	u64 drain_exact_hi[512];
+	u64 pt_priv_gen;	/* pt_lock: bumped when shadow channels' private directories change */
+	u64 pt_flushed_gen;	/* chan_lock: mdev_pt_hw_gen() covered by the last TLB flush */
+	u64 ce_batch_dirty_pages[256]; /* scratch under chan_lock (keeps kernel stack <1024B) */
+	u32 ce_gpe_buf[512][2]; /* ring entries of the batch being scanned, under chan_lock */
+	u32 ce_batch_dirty_lohi[256];  /* written byte range per dirty page: lo | hi << 16 */
+	u64 ce_batch_miss_vas[64];
 
 	/* Unified direct-mapped software VA->PA TLB for BAR1, BAR3, and CE GPFIFO/PB walks */
 	spinlock_t va_tlb_lock;
 	atomic_t va_tlb_gen;
 	atomic_t bar_tlb_gen;
 	DECLARE_BITMAP(bar_pt_bloom, 65536);
+	unsigned long *bar_pt_exact; /* direct_lazy check: one bit per VRAM page ever read as a BAR table */
+	u64 dl_seq;                  /* direct_lazy check: id of the running linked-table check (pt_lock) */
+	unsigned long dl_ptmap_last; /* jiffies of the last address-space report */
+	bool dl_ptmap_force;         /* direct_lazy check: a leaf onto a table page was just mirrored */
+	u32 dl_self;                 /* direct_lazy check: sampling counter of the self-test */
 	struct {
 		u64 pd3e;
 		u64 va_pg;
@@ -554,7 +757,10 @@ struct vgpu_rs_mdev {
 	u32 rpc_alloc_guest_hc;                  /* protected by pin_lock: guest root of active ALLOC */
 	u64 rpc_alloc_host_inst_dma[2];          /* protected by pin_lock: 0FB coherent inst/ramfc buffers of active ALLOC */
 	u32 rpc_alloc_host_inst_cnt;
-	u64 rpc_free_host_dmas[VGPU_MDEV_MAX_CHANS * 2]; /* protected by chan_lock: scratch for channel FREE reclaim */
+	u64 rpc_alloc_bounce_dma[2];             /* protected by pin_lock: bounce buffers of active ALLOC */
+	u32 rpc_alloc_bounce_cnt;
+	u32 rpc_tsg_hc, rpc_tsg_ho;              /* RPC thread only: group of the PROMOTE_FAULT_METHOD_BUFFERS being handled */
+	u64 rpc_free_host_dmas[VGPU_MDEV_MAX_CHANS * 4]; /* protected by chan_lock: scratch for channel FREE reclaim */
 	struct vgpu_db_lat_hist prof_db_lat;
 	u64 prof_shadow_copied_bytes;
 	u64 prof_shadow_stalls;
@@ -621,6 +827,7 @@ struct vgpu_contig_entry {
 	void *cpu;
 	dma_addr_t dma;
 	size_t size;
+	u32 tsg_hc, tsg_ho;	/* channel group it belongs to (fault method buffers), else 0 */
 };
 
 struct vgpu_pin_entry {
@@ -641,6 +848,7 @@ struct vgpu_meta_pin_entry {
 	u32 refcnt;
 };
 
+extern uint pt_partial; /* mdev_mmu.c */
 struct vgpu_pt_node;
 
 struct vgpu_vas_fast_entry {
@@ -661,16 +869,38 @@ struct vgpu_pt_node {
 	dma_addr_t dma;
 	void *gcopy;      /* cached host RAM copy of guest VRAM PT (zero PRAMIN reads when clean) */
 	bool gcopy_valid;
+	bool gcopy_seen;  /* gcopy holds some earlier read of this table (pt_exact=2) */
+	u8 exact_chk;     /* VGPU_EXACT_CHK_* verdict pending for the next read */
 	bool dirty;
+	bool dr_part;   /* dirty only in [dr_lo, dr_hi) of the table (pt_partial) */
+	u16 dr_lo, dr_hi;
 	bool child_dirty;
 	bool has_sys_desc;
 	bool multi_parent;
+	/* Every directory node that ever linked this one (pt_lock). Never shrinks, so
+	 * it can only cover too much. parents_ovf: the list is incomplete. */
+	struct vgpu_pt_node **parents;
+	u32 nr_parents;
+	u32 cap_parents;
+	bool parents_ovf;
+	u64 cd_seq;       /* == mdev cd_seq: ancestors already marked since the last walk */
+	bool cd_exact;    /* child_dirty without the "mark every directory" fallback */
+	bool root_ok;     /* VRAM root: cpu[] holds a completed walk (vas_root_skip) */
+	bool alias_chk;   /* vas_skip=2: dirty only because of a bar1_4k_bloom alias */
+	bool vs_skip;     /* vas_skip=2: this walk would have stopped at this node... */
+	bool vs_unreached; /* ...or above it */
 	s32 reserved_slot; /* >= 0: slot index owned by GSP-RM via 0x90f10106 */
 	bool hash_valid;
 	u64 last_hash;
 	u64 hdma_min; /* pt_lock: sound bounding box of live SYS leaf host DMAs in cpu[] */
 	u64 hdma_max;
 	u64 vas_seen_seq;
+	u64 mark_seq;     /* == mdev mark_seq: already found by the current marking pass */
+	u64 dl_seq;       /* == mdev dl_seq: dl_res holds this check's verdict */
+	u8 dl_res;        /* 0 not in use, 1 in use, 2 cannot tell */
+	bool dl_relink;   /* direct_lazy: linked again in this walk; its children count as new links */
+	bool dl_wr;       /* direct_lazy: written since the last walk (was dirty when this walk came to it) */
+	u16 dl_wr_lo, dl_wr_hi; /* ... in these bytes of the table */
 	/* Per-VAS root fast-verify table list (root PD4/PD3 nodes only, pt_lock) */
 	struct vgpu_vas_fast_entry *vas_nodes;
 	u32 vas_node_cnt;
@@ -708,6 +938,13 @@ struct vgpu_ce_staged_pre {
 };
 
 #define VGPU_PT_MAX_NODES 131072u
+#define VGPU_VAS_ACQUIRE_UNUSABLE 1 /* pt_acquire result, see ffi/src/mmu_ffi.rs */
+#define VGPU_PT_MAX_PARENTS 256u
+
+/* pt_vram_dirty values. All writers outside mdev_mark_bar1_mapped_pts_dirty use 1. */
+#define VGPU_PT_DIRTY_WRITE 1	/* recorded write, RPC, retry, ... */
+#define VGPU_PT_DIRTY_ALIAS 2	/* only tables that share a bloom bit with a BAR1 page */
+#define VGPU_PT_DIRTY_BAR1  3	/* only tables the guest CPU can write through BAR1 */
 
 enum vgpu_singleton_state {
 	VGPU_SGL_UNCLAIMED = 0,
@@ -729,6 +966,15 @@ struct vgpu_singleton_slot {
 
 /* Defined in mdev_vfio.c */
 void mdev_inject_irq(struct vgpu_rs_mdev *m, u32 vector);
+void mdev_irq_ring_note(struct vgpu_rs_mdev *m, char kind, u32 off, u32 val);
+void mdev_lat_note(struct vgpu_rs_mdev *m, char kind, u32 off);
+void mdev_intr_fast_drop(struct vgpu_rs_mdev *m, const char *why);
+void mdev_irq_ring_dump(struct vgpu_rs_mdev *m);
+static inline bool mdev_irq_ring_reg(u32 off)
+{
+	return (off >= 0xb81000u && off < 0xb81700u) || off == 0x110004u ||
+	       off == 0x110008u || off == 0x1103e8u;
+}
 bool mdev_hw_admitted_locked(struct vgpu_rs_mdev *m);
 int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 			   bool *out_in_2m_run, bool record_alloc);
@@ -747,6 +993,9 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma);
 void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_sz);
 void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma);
+u32 mdev_chan_take_bounce(struct vgpu_guest_chan *ch, u64 *dmas, u32 cnt, u32 cap);
+void mdev_note_bounce_owned(u32 n);
+u32 mdev_take_tsg_bounce(struct vgpu_rs_mdev *m, u32 hc, u32 ho, u64 *dmas, u32 cnt, u32 cap);
 void mdev_msix_flush_pending(struct vgpu_rs_mdev *m);
 bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session);
 bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m);
@@ -754,9 +1003,58 @@ bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m);
 /* Defined in mdev_mmu.c */
 struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 						 u64 guest_pa, bool guest_sys, u8 level);
+/* A dirty page may carry the written byte range in bits 44..63 (8-byte units: first
+ * word in 44..52, last word in 53..61, valid in 62), so it survives the page lists.
+ * No range = whole page. Decode with mdev_mark_pt_page_dirty(). */
+#define VGPU_PG_ADDR_MASK 0x00000fffffffffffULL
+#define VGPU_PG_HAS_RANGE BIT_ULL(62)
+u64 mdev_pg_with_range(u64 pg, u32 lohi);
+void mdev_mark_pt_bytes_dirty(struct vgpu_rs_mdev *m, u64 gpa, u64 len);
 void mdev_mark_pt_page_dirty(struct vgpu_rs_mdev *m, u64 pg);
-void mdev_mark_pt_full_resync(struct vgpu_rs_mdev *m);
-bool mdev_propagate_child_dirty(struct vgpu_pt_node *node);
+void mdev_mark_pt_page_range_dirty(struct vgpu_rs_mdev *m, u64 pg, u32 lo, u32 hi);
+void mdev_mark_pt_full_resync(struct vgpu_rs_mdev *m, u32 why);
+extern unsigned int pt_exact;
+void mdev_mark_pt_exact(struct vgpu_rs_mdev *m, const struct vgpu_ce_exact *ex);
+void mdev_chan_mark_dirty_set(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch);
+void mdev_exact_resolve(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
+			struct vgpu_ce_exact *ex);
+void mdev_exact_note_batch(struct vgpu_rs_mdev *m, const struct vgpu_ce_exact *ex);
+extern bool vgpu_resync_nowait;
+extern unsigned int vgpu_direct_lazy;
+enum { DLX_UNK_OVF, DLX_UNK_DEPTH, DLX_UNK_SYS, DLX_UNK_READ, DLX_UNK_CAP, DLX_READS,
+       DLX_RELINK, DLX_RELINK_DIFF, DLX_SELF_OK, DLX_SELF_MISS, DLX_SELF_MISS_OV,
+       DLX_PTMAP_WR, DLX_PTMAP_RUNS, DLX_PTMAP_EVER, DLX_PTMAP_LIVE_UNK, DLX_PTMAP_HITS, DLX_PTMAP_CHANS, DLX_PTMAP_ELIG,
+       DLX_RELINK_WR, DLX_RELINK_WR_DIFF, DLX_N };
+extern atomic64_t vgpu_dlx[DLX_N];
+#define VGPU_BAR_EXACT_BITS (1UL << 21) /* 8 GiB of VRAM in 4 KiB pages */
+int mdev_bar_pt_extents_hit(struct vgpu_rs_mdev *m, const u64 *lo, const u64 *hi, u32 cnt);
+void mdev_bar_exact_reset(struct vgpu_rs_mdev *m);
+void mdev_dl_ptmap_report(struct vgpu_rs_mdev *m);
+bool mdev_direct_lazy_eligible(const struct vgpu_guest_chan *ch);
+static inline void mdev_bar_exact_set(struct vgpu_rs_mdev *m, u64 pa)
+{
+	unsigned long *map = READ_ONCE(m->bar_pt_exact);
+
+	if (map && (pa >> 12) < VGPU_BAR_EXACT_BITS)
+		set_bit((unsigned long)(pa >> 12), map);
+}
+int mdev_pt_extents_hit_table(struct vgpu_rs_mdev *m, const u64 *lo, const u64 *hi, u32 cnt);
+void mdev_exact_count_fallback(enum vgpu_pt_exact_fb why);
+const struct vgpu_ce_exact *mdev_chan_ex_live(struct vgpu_rs_mdev *m, const struct vgpu_guest_chan *ch);
+void mdev_exact_free_all(struct vgpu_rs_mdev *m);
+/* The batch lists' limits before pt_exact existed; still used when it is off. */
+#define VGPU_CE_OLD_DIRTY_PAGES 32u
+#define VGPU_CE_OLD_MISS_VAS    16u
+
+/* Changes whenever a table walked by the GPU may have changed. Both parts only
+ * grow, so an equal sum means neither moved. */
+static inline u64 mdev_pt_hw_gen(const struct vgpu_rs_mdev *m)
+{
+	return READ_ONCE(m->pt_mirror_gen) + READ_ONCE(m->pt_priv_gen);
+}
+bool mdev_propagate_child_dirty(struct vgpu_rs_mdev *m, struct vgpu_pt_node *node);
+void mdev_pt_free_parents(struct vgpu_pt_node *pt);
+bool mdev_pt_read_clean_copy(struct vgpu_rs_mdev *m, u64 guest_pa, u8 *dst, size_t len);
 const u64 *mdev_pt_find_cpu_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level);
 struct vgpu_pt_node *mdev_pt_find_node_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level);
 int mdev_pt_sync_shared_shadow_root_locked(struct vgpu_rs_mdev *m,
@@ -776,6 +1074,7 @@ int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok);
 int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			       u64 va, u64 *out_pa, bool *out_sys);
 void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch, u64 va);
+int mdev_pb_vram_read(struct vgpu_rs_mdev *m, u64 pa, void *buf, size_t len);
 int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			     void *buf, size_t len, bool write);
 int mdev_gmmu_v2_walk_once(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
@@ -789,6 +1088,8 @@ int mdev_bar_gmmu_walk(struct vgpu_rs_mdev *m, bool is_bar2, u64 va,
 u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m);
 void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d);
 void vgpu_hw_bar1_init(struct vgpu_rs_dev *d);
+int mdev_comptag_window_check(struct vgpu_rs_mdev *m);
+int mdev_clear_comptags(struct vgpu_rs_mdev *m);
 bool mdev_revoke_bar1_hw(struct vgpu_rs_mdev *m);
 void mdev_mark_bar1_mapped_pts_dirty(struct vgpu_rs_mdev *m);
 int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m);
@@ -811,7 +1112,8 @@ bool mdev_push_pending_fence(struct vgpu_rs_mdev *m, u32 chan_idx,
 				    bool sem_valid, u64 sem_pa, bool sem_sys,
 				    u32 sem_val, bool dirty_full,
 				    const u64 *pages, u32 page_cnt,
-				    u64 overlay_seq, bool unapplied_pt);
+				    u64 overlay_seq, bool unapplied_pt,
+			     const struct vgpu_ce_exact *ex);
 void mdev_shadow_clear_hw_maps(struct vgpu_ce_shadow_chan *sc);
 void mdev_note_unresolved_shadow_stats_locked(struct vgpu_rs_mdev *m);
 void mdev_detach_chan_shadow_locked(struct vgpu_rs_mdev *m,
@@ -853,7 +1155,8 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				     bool *out_pre_copied, bool *out_unapplied_pt,
 				     struct vgpu_ce_retry_sem *retry_sem,
 				     struct list_head *out_staged_pbs,
-				     struct list_head *out_staged_pres);
+				     struct list_head *out_staged_pres,
+			      u32 rescans, bool *out_stale);
 void mdev_reap_all_shadows(struct vgpu_rs_mdev *m);
 void mdev_finish_ce_reconcile(struct vgpu_rs_mdev *m, u32 pending_claims);
 bool mdev_is_shadow_token(struct vgpu_rs_mdev *m, u32 host_tok);
@@ -861,6 +1164,8 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					   bool pinned_target, u32 target_ci,
 					   u64 target_incarnation, u64 target_gen);
 void mdev_shadow_rescan_work_fn(struct work_struct *work);
+void mdev_db_work_fn(struct work_struct *work);
+void mdev_db_cancel_all(struct vgpu_rs_mdev *m);
 
 /* Defined in mdev_rpc.c */
 extern struct mutex g_singleton_lock;
@@ -887,6 +1192,7 @@ struct vgpu_golden_buf {
 };
 extern struct vgpu_golden_buf g_golden_bufs[3];
 bool guest_free_all_root_clients(struct vgpu_rs_mdev *m);
+void mdev_events_clear(struct vgpu_rs_mdev *m);
 void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m);
 int vgpu_rs_gsp_thread(void *data);
 
@@ -920,8 +1226,38 @@ static inline void mdev_bar1_mark_dirty(struct vgpu_rs_mdev *m)
 	unsigned long flags;
 
 	spin_lock_irqsave(&m->bar1_sync_lock, flags);
+	m->bar1_written_any = true;
+	m->bar1_exact_mark = true;
 	(void)vgpu_bar1_sync_mark_dirty(&m->bar1_sync);
 	spin_unlock_irqrestore(&m->bar1_sync_lock, flags);
+}
+
+/* As above when the only change is a finished write to guest VRAM page `pg`. */
+static inline void __mdev_bar1_mark_page_dirty(struct vgpu_rs_mdev *m, u64 pg, bool exact)
+{
+	unsigned long flags;
+	u32 i;
+
+	spin_lock_irqsave(&m->bar1_sync_lock, flags);
+	for (i = 0; i < m->bar1_written_cnt; i++) {
+		if (m->bar1_written[i] == pg)
+			break;
+	}
+	if (i == ARRAY_SIZE(m->bar1_written)) {
+		m->bar1_written_any = true;
+	} else if (i == m->bar1_written_cnt) {
+		m->bar1_written[i] = pg;
+		m->bar1_written_cnt = i + 1u;
+	}
+	if (exact)
+		m->bar1_exact_mark = true;
+	(void)vgpu_bar1_sync_mark_dirty(&m->bar1_sync);
+	spin_unlock_irqrestore(&m->bar1_sync_lock, flags);
+}
+
+static inline void mdev_bar1_mark_page_dirty(struct vgpu_rs_mdev *m, u64 pg)
+{
+	__mdev_bar1_mark_page_dirty(m, pg, true);
 }
 
 static inline bool mdev_bar1_needs_sync(struct vgpu_rs_mdev *m)
@@ -1187,5 +1523,7 @@ static inline void mdev_ramin_mem_invalidate_pdbs(void *cpu, size_t sz,
 
 int mdev_ramin_vram_update_pdbs(struct vgpu_rs_mdev *m, u64 inst_base,
 				const u32 new_pdb[2], bool invalidate);
+
+u32 mdev_gr_rl_base(struct vgpu_rs_dev *d);
 
 #endif /* _VGPU_RS_MDEV_INTERNAL_H_ */

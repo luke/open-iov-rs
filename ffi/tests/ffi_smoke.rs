@@ -497,7 +497,9 @@ fn ce_shadow_addr_domain_flags_persist_across_ffi_batches() {
         stage_precopy_fill: Some(stage_fill_cb),
     };
 
-    let mut storage = [0u64; 1024];
+    // Sized by the library, as the module does: a fixed 8 KiB was outgrown and the
+    // state overwrote the pushbuffer below it.
+    let mut storage = std::vec![0u64; vgpu_ce_batch_size_v1().div_ceil(8)];
     let mut init_regs = VgpuCeChanRegsC {
         carry_non_ce_skip: 0,
         subch_mask: 1 << 4,
@@ -538,6 +540,10 @@ fn ce_shadow_addr_domain_flags_persist_across_ffi_batches() {
         src_depth: 0,
         src_layer: 0,
         src_origin: 0,
+        dst_origin_x: 0,
+        dst_origin_y: 0,
+        src_origin_x: 0,
+        src_origin_y: 0,
     };
     let slice_base = 0x0620_0000u64;
     let slice_size = 0x8000_0000u64;
@@ -1071,6 +1077,10 @@ fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
         src_depth: 0,
         src_layer: 0,
         src_origin: 0,
+        dst_origin_x: 0,
+        dst_origin_y: 0,
+        src_origin_x: 0,
+        src_origin_y: 0,
     };
     unsafe {
         assert_eq!(
@@ -1429,4 +1439,54 @@ fn ffi_fbheap_avail_slices_respects_fragmentation_and_quarantine() {
         assert_eq!(vgpu_fbheap_avail_slices_v1(h, eight_gib), 0);
         assert_eq!(vgpu_fbheap_avail_slices_v1(h, four_gib), 2);
     }
+}
+
+#[test]
+fn ffi_gsp_args_parse_detects_62x_and_leaves_570_alone() {
+    use vgpu_ffi::{
+        VGPU_ERR_BAD_PROTOCOL, VGPU_GSP_ARGS_LAYOUT_62X, VGPU_GSP_ARGS_LAYOUT_570,
+        VgpuGspArgs62xC, vgpu_gsp_args_parse_v1,
+    };
+
+    // First 0x50 bytes a 621.47 guest handed over.
+    let words: [u32; 20] = [
+        0x2050_5347, 0x0000_00c8, 0x0000_0002, 0, 0, 0, 0x1002_a000, 1, 0x1000, 0, 0x0004_1000, 0,
+        0x18, 0x1000, 0x0001_0000, 4, 0xc, 0xc1, 0, 0,
+    ];
+    let mut raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut out = VgpuGspArgs62xC { pad: 0xdead, ..Default::default() };
+
+    let rc = unsafe { vgpu_gsp_args_parse_v1(raw.as_ptr(), raw.len(), &raw mut out) };
+    assert_eq!(rc, VGPU_GSP_ARGS_LAYOUT_62X);
+    assert_eq!(out.shared_mem_pa, 0x1_1002_a000);
+    assert_eq!(out.args_flags, 2);
+    assert_eq!((out.args_size, out.pte_count), (0xc8, 0xc1));
+    assert_eq!((out.cmd_queue_off, out.cmd_queue_size, out.cmd_msg_count), (0x1000, 0x4_0000, 63));
+    assert_eq!((out.stat_queue_off, out.stat_queue_size, out.stat_msg_count), (0x4_1000, 0x8_0000, 127));
+    assert_eq!((out.entry_off, out.elem_hdr_size, out.elem_size_min, out.elem_size_max), (0x1000, 0x18, 0x1000, 0x1_0000));
+    assert_eq!((out.hdr_align, out.elem_align, out.reject_reason, out.pad), (4, 12, 0, 0));
+
+    // Magic present, PTE count out of range: refused, reason reported, nothing else filled.
+    raw[0x44..0x48].copy_from_slice(&2000u32.to_le_bytes());
+    let rc = unsafe { vgpu_gsp_args_parse_v1(raw.as_ptr(), raw.len(), &raw mut out) };
+    assert_eq!(rc, VGPU_ERR_BAD_PROTOCOL);
+    assert_eq!(out, VgpuGspArgs62xC { reject_reason: 6, ..Default::default() });
+
+    // Magic present but the buffer stops short.
+    let rc = unsafe { vgpu_gsp_args_parse_v1(raw.as_ptr(), 0x4f, &raw mut out) };
+    assert_eq!(rc, VGPU_ERR_INVAL);
+    assert_eq!(out.reject_reason, 1);
+
+    // A 570 block (page-aligned address first): not 62x, out zeroed.
+    let mut b570 = [0u8; 48];
+    b570[0..8].copy_from_slice(&0x1_2345_6000u64.to_le_bytes());
+    b570[8..12].copy_from_slice(&0x81u32.to_le_bytes());
+    out.pad = 7;
+    let rc = unsafe { vgpu_gsp_args_parse_v1(b570.as_ptr(), b570.len(), &raw mut out) };
+    assert_eq!(rc, VGPU_GSP_ARGS_LAYOUT_570);
+    assert_eq!(out, VgpuGspArgs62xC::default());
+
+    // Null pointers fail closed.
+    assert_eq!(unsafe { vgpu_gsp_args_parse_v1(ptr::null(), 0, &raw mut out) }, VGPU_ERR_INVAL);
+    assert_eq!(unsafe { vgpu_gsp_args_parse_v1(raw.as_ptr(), raw.len(), ptr::null_mut()) }, VGPU_ERR_INVAL);
 }

@@ -325,6 +325,7 @@ impl HostBootFsm {
     ///   `NV_THERM_I2CS_SCRATCH == 0xff` (FSP secure boot complete), and GSP
     ///   `RISCV_CPUCTL` either target-mask-locked to FSP (`0xbadf41xx`) or
     ///   inactive (`ACTIVE_STAT == 0`).
+    #[allow(clippy::too_many_lines)]
     pub fn check_clean_board<M: Mmio>(&mut self, mmio: &M) -> Result<u32, HwError> {
         if self.state != HostBootState::Unchecked {
             return Err(HwError::InvalidParam);
@@ -367,8 +368,19 @@ impl HostBootFsm {
                     return Err(HwError::DirtyBoard);
                 }
 
-                let riscv_ctl = read_mmio_checked(mmio, REG_GSP_RISCV_CPUCTL)?;
-                if (riscv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
+                // On a cold AD10x board (verified on AD107 / RTX 4060) the GSP
+                // RISC-V registers are PLM read-locked out of reset and read as a
+                // PRI error (`0xbadf5620`). NVIDIA RM treats such reads as "locked",
+                // not as a fault (`kflcnIsRiscvSelected_GA102`). WPR2 is already
+                // verified clear above, so GSP-RM cannot be running: accept the
+                // locked read as "not active" on Ada only. GA102 keeps the strict check.
+                let riscv_ctl = mmio.read32(REG_GSP_RISCV_CPUCTL);
+                if is_pri_error(riscv_ctl) {
+                    if self.profile != SupportedProfile::Ad102Rtx4090 {
+                        self.state = HostBootState::Faulted;
+                        return Err(HwError::PriError);
+                    }
+                } else if (riscv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
                     self.state = HostBootState::Faulted;
                     return Err(HwError::DirtyBoard);
                 }

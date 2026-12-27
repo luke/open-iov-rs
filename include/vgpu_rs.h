@@ -138,6 +138,8 @@ bool vgpu_slice_ok(uint64_t base, uint64_t size);
 bool vgpu_window_in_host_va_hole(uint64_t va_2m);
 bool vgpu_vid_leaf_in_slice(uint64_t slice_base, uint64_t slice_size, uint64_t hpte);
 
+void vgpu_guest_compression_set(bool on);
+uint64_t vgpu_guest_compression_kept(size_t size_idx);
 int32_t vgpu_vid_leaf_build(
     uint64_t  slice_base,
     uint64_t  slice_size,
@@ -602,6 +604,8 @@ int32_t vgpu_rm_free_object(
 #define VGPU_TRAP_BOOTER_UNLOADED 5u
 #define VGPU_TRAP_GSP_QUEUE_KICK  6u
 #define VGPU_TRAP_GB202_COT_BOOT  7u
+#define VGPU_TRAP_GSP_IRQ_RETRIGGER 8u
+#define VGPU_TRAP_TOP_IRQ_REARM   9u
 
 struct vgpu_guest_bar0;
 struct vgpu_handlemap;
@@ -617,12 +621,15 @@ struct vgpu_guest_trap_action {
 size_t  vgpu_guest_bar0_storage_size(void);
 int32_t vgpu_guest_bar0_init_profile(struct vgpu_guest_bar0 *storage, uint64_t fb_bytes, uint32_t profile_id);
 int32_t vgpu_guest_bar0_init_chip_v1(struct vgpu_guest_bar0 *storage, uint64_t fb_bytes, const struct vgpu_chip_info_v1 *chip);
+int32_t vgpu_guest_bar0_set_ucode_fuses(struct vgpu_guest_bar0 *g, const uint32_t *gsp, const uint32_t *sec2);
 int32_t vgpu_guest_bar0_mark_gb202_halted(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_reset(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_read32(const struct vgpu_guest_bar0 *g, uint32_t off, uint64_t now_ns, uint32_t *out_val);
 int32_t vgpu_guest_bar0_write32(struct vgpu_guest_bar0 *g, uint32_t off, uint32_t val, struct vgpu_guest_trap_action *out_action);
 int32_t vgpu_guest_bar0_mark_queue_ready(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_raise_gsp_irq(struct vgpu_guest_bar0 *g);
+
+int32_t vgpu_guest_bar0_set_frts_request(struct vgpu_guest_bar0 *g, uint32_t offset_4k);
 int32_t vgpu_guest_bar0_raise_nonstall(struct vgpu_guest_bar0 *g, uint32_t leaf0_mask, uint32_t leaf1_mask);
 uint32_t vgpu_guest_bar0_window(const struct vgpu_guest_bar0 *g);
 
@@ -1006,6 +1013,10 @@ struct vgpu_ce_chan_regs {
     uint32_t src_depth;
     uint32_t src_layer;
     uint32_t src_origin;
+    uint32_t dst_origin_x;
+    uint32_t dst_origin_y;
+    uint32_t src_origin_x;
+    uint32_t src_origin_y;
 };
 
 typedef int32_t  (*vgpu_ce_pin_gpa_fn)(void *ctx, uint64_t gpa, uint64_t *out_hdma);
@@ -1029,6 +1040,10 @@ struct vgpu_ce_scan_ops {
     vgpu_ce_stage_fill_fn stage_precopy_fill;
 };
 
+/* vgpu_ce_batch_summary.dirty_full_why bits (nonzero iff batch_dirty_full). */
+#define VGPU_CE_DIRTY_FULL_VIRT (1u << 0) /* virtual copy destination not resolved to pages */
+#define VGPU_CE_DIRTY_FULL_LIST (1u << 1) /* dirty-page / miss-VA list overflow: exact set lost */
+
 struct vgpu_ce_batch_summary {
     struct vgpu_ce_chan_regs regs;
     uint32_t batch_sem_valid;
@@ -1046,7 +1061,7 @@ struct vgpu_ce_batch_summary {
     uint32_t dirty_cnt;
     uint32_t miss_va_cnt;
     uint32_t fail_reason;
-    uint32_t _pad;
+    uint32_t dirty_full_why; /* VGPU_CE_DIRTY_FULL_* */
     uint64_t fail_word0;
     uint64_t fail_word1;
 };
@@ -1056,10 +1071,29 @@ uint32_t vgpu_ce_precopy_monotonic_valid_v1(const uint8_t *old_data, const uint8
 size_t   vgpu_ce_batch_size_v1(void);
 int32_t  vgpu_ce_batch_init_v1(struct vgpu_ce_batch_state *storage, const struct vgpu_ce_chan_regs *regs, uint32_t is_ce_chan, uint32_t fence_pending, uint64_t slice_base, uint64_t slice_size, const uint64_t *insts, uint32_t inst_cnt);
 int32_t  vgpu_ce_batch_set_profile_v1(struct vgpu_ce_batch_state *storage, uint32_t profile_id);
+int32_t  vgpu_ce_batch_set_skip_inert_v1(struct vgpu_ce_batch_state *storage, uint32_t on);
+uint32_t vgpu_ce_batch_late_v1(const struct vgpu_ce_batch_state *storage);
 uint32_t vgpu_ce_batch_carry_skip_v1(const struct vgpu_ce_batch_state *storage);
 uint32_t vgpu_ce_batch_try_skip_dw_v1(struct vgpu_ce_batch_state *storage, uint32_t dw);
+void     vgpu_ce_batch_settle_v1(struct vgpu_ce_batch_state *storage, const struct vgpu_ce_scan_ops *ops);
+void     vgpu_ce_batch_settle_tail_v1(struct vgpu_ce_batch_state *storage, const struct vgpu_ce_scan_ops *ops);
 int32_t  vgpu_ce_scan_pb_v1(struct vgpu_ce_batch_state *storage, const struct vgpu_ce_scan_ops *ops, uint32_t *pb, uint32_t dw, uint32_t *out_dirty);
+/* Exact destinations of virtual copies (hw/src/ce_exact.rs) */
+#define VGPU_CE_EXACT_MAX_RANGES   64u
+#define VGPU_CE_EXACT_RANGES_LOST  (1u << 0) /* too many separate ranges */
+#define VGPU_CE_EXACT_SIZE_UNKNOWN (1u << 1) /* a destination footprint could not be computed */
+#define VGPU_CE_EXACT_PAGES_LOST   (1u << 2) /* physical destination page list overflowed */
+#define VGPU_CE_EXACT_LATE_REMAP   (1u << 3) /* virtual copy after a page-table write the mirror had not seen */
+#define VGPU_CE_RESOLVE_OK       0
+#define VGPU_CE_RESOLVE_ABSENT   1
+#define VGPU_CE_RESOLVE_FOREIGN  2
+#define VGPU_CE_RESOLVE_TOO_BIG  3
+#define VGPU_CE_RESOLVE_OVERFLOW 4
+typedef int32_t (*vgpu_ce_mirror_entry_fn)(void *ctx, uint32_t level, uint64_t dma, uint32_t idx, uint64_t *out);
+int32_t  vgpu_ce_batch_virt_dst_v1(const struct vgpu_ce_batch_state *storage, uint64_t *out_lo, uint64_t *out_hi, uint32_t cap, uint32_t *out_cnt, uint32_t *out_flags);
+int32_t  vgpu_ce_exact_resolve_v1(const uint64_t *lo, const uint64_t *hi, uint32_t n, uint64_t root_dma, uint64_t slice_base, uint64_t slice_size, vgpu_ce_mirror_entry_fn entry, void *ctx, uint64_t *ext_lo, uint64_t *ext_hi, uint32_t ext_cap, uint32_t *io_cnt);
 int32_t  vgpu_ce_batch_finish_v1(const struct vgpu_ce_batch_state *storage, struct vgpu_ce_batch_summary *out_summary, uint64_t *out_dirty_pages, uint32_t dirty_cap, uint64_t *out_miss_vas, uint32_t miss_cap);
+uint32_t vgpu_ce_batch_dirty_lohi_v1(const struct vgpu_ce_batch_state *storage, uint32_t *out, uint32_t cap);
 
 /* -------------------------------------------------------------------------
  * Phase 5 C-TCB shrink exports: Verus-backed GSP-RM RPC Mediator
@@ -1204,6 +1238,37 @@ uint32_t vgpu_profile_is_tracked_alloc_v1(uint32_t profile_id, uint32_t hcls);
 #define VGPU_ALLOC_KIND_ROOT         5u
 #define VGPU_ALLOC_KIND_CHANNEL      6u
 uint32_t vgpu_profile_alloc_kind_v1(uint32_t profile_id, uint32_t hcls);
+
+/* Guest start-up block (GSP_ARGUMENTS_CACHED) generation detect + 62x queue arguments.
+ * Mirrors VgpuGspArgs62xC in ffi/src/rpc_ffi.rs (96 bytes, no implicit padding). */
+#define VGPU_GSP_ARGS_MAGIC       0x20505347u /* "GSP " */
+#define VGPU_GSP_ARGS_LAYOUT_570  0
+#define VGPU_GSP_ARGS_LAYOUT_62X  1
+struct vgpu_gsp_args_62x {
+    uint64_t args_flags;      /* GSP_ARGUMENTS_CACHED.flags */
+    uint64_t mq_flags;        /* MESSAGE_QUEUE_INIT_ARGUMENTS.flags (0 once validated) */
+    uint64_t shared_mem_pa;
+    uint64_t cmd_queue_off;
+    uint64_t stat_queue_off;
+    uint32_t args_size;       /* GSP_ARGUMENTS_CACHED.size */
+    uint32_t pte_count;
+    uint32_t cmd_queue_size;
+    uint32_t stat_queue_size;
+    uint32_t entry_off;       /* first element inside each queue */
+    uint32_t cmd_msg_count;
+    uint32_t stat_msg_count;
+    uint32_t elem_hdr_size;   /* 0x18 */
+    uint32_t elem_size_min;   /* slot size, 0x1000 */
+    uint32_t elem_size_max;   /* largest message */
+    uint32_t hdr_align;
+    uint32_t elem_align;
+    uint32_t reject_reason;   /* 0 ok; 1 short, 2 size, 3 encrypted, 4 mq flags, 5 address,
+                               * 6 PTE count, 7 element framing, 8 geometry */
+    uint32_t pad;
+};
+/* Returns VGPU_GSP_ARGS_LAYOUT_570 (no magic; out zeroed), VGPU_GSP_ARGS_LAYOUT_62X
+ * (magic, validated, out filled) or < 0 (magic present, block refused; see reject_reason). */
+int32_t vgpu_gsp_args_parse_v1(const uint8_t *raw, size_t raw_len, struct vgpu_gsp_args_62x *out);
 
 /* PR #4: Host-owned immutable physical-CE shadow command ring FFI */
 #define VGPU_CE_SHADOW_DEFAULT_PB_DW  262144u

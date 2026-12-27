@@ -5,6 +5,10 @@
 
 #include "vgpu_rs_mdev_internal.h"
 
+static int gl_timed_raw_rpc(struct vgpu_rs_dev *d, u32 function, const void *req, size_t req_len,
+			    u32 *res, void *rsp, size_t cap, size_t *rlen);
+static void gl_time_cb(int which, u64 t0);
+
 static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stopped);
 static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh);
 
@@ -50,9 +54,17 @@ static int guest_q_rw(struct vgpu_rs_mdev *m, u64 q_off, void *buf,
 	return 0;
 }
 
-static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
-				    u32 rpc_result, u32 rpc_seq,
-				    const void *payload, size_t payload_len)
+/* Only the VM's own GSP proxy thread may call this: it owns rpc_frame_buf and
+ * q_stat_*. It can take chan_lock and sleep, so never call it under d->rpc_lock.
+ * @max_tries: how often to check for queue space, with 0.5-1 ms in between. */
+static bool rpc_post_trace;
+module_param(rpc_post_trace, bool, 0644);
+MODULE_PARM_DESC(rpc_post_trace, "Log every message posted to the guest (replies and events; debug)");
+
+static int guest_post_status_record_tries(struct vgpu_rs_mdev *m, u32 function,
+					  u32 rpc_result, u32 rpc_seq,
+					  const void *payload, size_t payload_len,
+					  u32 max_tries)
 {
 	size_t total_len = 0;
 	u32 elem_count, i;
@@ -60,6 +72,13 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 
 	if (!READ_ONCE(m->queue_linked) || !m->rpc_frame_buf)
 		return -ENODEV;
+	if (READ_ONCE(rpc_post_trace)) {
+		u32 w[3] = { 0, 0, 0 };
+
+		memcpy(w, payload, min_t(size_t, payload_len, sizeof(w)));
+		pr_info("vgpu_rs[vm%u]: TRACE post fn=0x%x res=0x%x seq=%u len=%zu w=%08x %08x %08x\n",
+			m->vm_id, function, rpc_result, rpc_seq, payload_len, w[0], w[1], w[2]);
+	}
 
 	/* Keep status delivery independent of BAR1 programming on error/quarantine paths;
 	 * on normal success replies, put optional BAR1 sync behind hardware admission (Astra R8 #4, R11 #10). */
@@ -102,7 +121,7 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 		u32 tries;
 		bool has_space = false;
 
-		for (tries = 0; tries < 2000u && !kthread_should_stop() &&
+		for (tries = 0; tries < max_tries && !kthread_should_stop() &&
 				READ_ONCE(m->queue_linked) &&
 				READ_ONCE(m->reset_req_gen) <= READ_ONCE(m->reset_done_gen);
 		     tries++) {
@@ -121,11 +140,13 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 				has_space = true;
 				break;
 			}
-			usleep_range(500, 1000);
+			if (tries + 1u < max_tries)
+				usleep_range(500, 1000);
 		}
 		if (!has_space) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: status queue full (need=%u mc=%u)\n",
-					    m->vm_id, elem_count, m->q_stat_mc);
+			if (max_tries > 1u)
+				pr_warn_ratelimited("vgpu_rs[vm%u]: status queue full (need=%u mc=%u)\n",
+						    m->vm_id, elem_count, m->q_stat_mc);
 			return -ENOSPC;
 		}
 	}
@@ -162,6 +183,140 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 	}
 	mdev_inject_irq(m, 0);
 	return 0;
+}
+
+static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
+				    u32 rpc_result, u32 rpc_seq,
+				    const void *payload, size_t payload_len)
+{
+	return guest_post_status_record_tries(m, function, rpc_result, rpc_seq,
+					      payload, payload_len, 2000u);
+}
+
+/* Post queued events to the guest. Only for the VM's own thread. An event that
+ * does not fit in the guest's queue stays here for the next pass. */
+static void mdev_events_drain(struct vgpu_rs_mdev *m)
+{
+	unsigned long flags;
+	u32 n, head;
+	bool have;
+	int rc;
+
+	for (n = 0; n < VGPU_EVQ_LEN; n++) {
+		spin_lock_irqsave(&m->ev_lock, flags);
+		have = m->evq_cnt != 0u;
+		head = m->evq_head;
+		spin_unlock_irqrestore(&m->ev_lock, flags);
+		if (!have)
+			return;
+		/* Producers only write free slots, so this one is stable unlocked. */
+		rc = guest_post_status_record_tries(m, RPC_EVT_POST_EVENT, 0, 0,
+						    m->evq[head].data, m->evq[head].len, 1u);
+		if (rc == -ENOSPC)
+			return;
+		if (rc)
+			pr_warn_ratelimited("vgpu_rs[vm%u]: event post failed rc=%d, event lost\n",
+					    m->vm_id, rc);
+		spin_lock_irqsave(&m->ev_lock, flags);
+		m->evq_head = (head + 1u) % VGPU_EVQ_LEN;
+		m->evq_cnt--;
+		spin_unlock_irqrestore(&m->ev_lock, flags);
+	}
+}
+
+/* Forget everything queued for the guest driver that is going away. Call from the
+ * VM's own thread, or after that thread has stopped. */
+void mdev_events_clear(struct vgpu_rs_mdev *m)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->ev_lock, flags);
+	m->evq_head = 0;
+	m->evq_cnt = 0;
+	memset(m->preempt_ev, 0, sizeof(m->preempt_ev));
+	spin_unlock_irqrestore(&m->ev_lock, flags);
+}
+
+/* Preempt-completion pointers (notifiers 138/139).
+ *
+ * GSP sends a completion to every registered client of every VM, so one request can
+ * give this guest several events with the same pointer, and other VMs' pointers too.
+ * A pointer therefore stays valid after a delivery. It is forgotten only when
+ *  - the request that introduced it failed (before the guest sees the failure), or
+ *  - the guest driver goes away: unload, reload, reset, close (mdev_events_clear()), or
+ *  - all slots are used: then the oldest one that already completed is replaced.
+ * The guest never gets a pointer that its current driver did not register.
+ *
+ * Returns true if @ptr was not in the set yet. */
+static bool mdev_preempt_ev_add(struct vgpu_rs_mdev *m, u64 ptr)
+{
+	u32 i, free = U32_MAX, done = U32_MAX, oldest = 0, slot = U32_MAX;
+	bool added = false, lost = false;
+	unsigned long flags;
+
+	if (!ptr)
+		return false;
+	spin_lock_irqsave(&m->ev_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(m->preempt_ev); i++) {
+		if (m->preempt_ev[i].ptr == ptr) {
+			slot = i;
+			break;
+		}
+		if (!m->preempt_ev[i].ptr) {
+			free = i;
+			continue;
+		}
+		if (!m->preempt_ev[i].waiting &&
+		    (done == U32_MAX || m->preempt_ev[i].stamp < m->preempt_ev[done].stamp))
+			done = i;
+		if (m->preempt_ev[i].stamp < m->preempt_ev[oldest].stamp)
+			oldest = i;
+	}
+	if (slot == U32_MAX) {
+		added = true;
+		slot = free != U32_MAX ? free : done;
+		if (slot == U32_MAX) {
+			slot = oldest;
+			lost = true;
+		}
+	}
+	m->preempt_ev[slot].ptr = ptr;
+	m->preempt_ev[slot].stamp = ++m->preempt_ev_stamp;
+	m->preempt_ev[slot].waiting = true;
+	spin_unlock_irqrestore(&m->ev_lock, flags);
+	if (lost)
+		pr_warn_ratelimited("vgpu_rs[vm%u]: too many outstanding preempt events, oldest forgotten\n",
+				    m->vm_id);
+	return added;
+}
+
+static void mdev_preempt_ev_forget(struct vgpu_rs_mdev *m, u64 ptr)
+{
+	unsigned long flags;
+	u32 i;
+
+	spin_lock_irqsave(&m->ev_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(m->preempt_ev); i++) {
+		if (m->preempt_ev[i].ptr == ptr) {
+			memset(&m->preempt_ev[i], 0, sizeof(m->preempt_ev[i]));
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&m->ev_lock, flags);
+}
+
+/* True if this guest registered @ptr. Caller holds ev_lock. */
+static bool mdev_preempt_ev_match_locked(struct vgpu_rs_mdev *m, u64 ptr)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(m->preempt_ev); i++) {
+		if (m->preempt_ev[i].ptr == ptr) {
+			m->preempt_ev[i].waiting = false;
+			return true;
+		}
+	}
+	return false;
 }
 
 bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
@@ -340,7 +495,7 @@ static bool guest_has_root_slot(struct vgpu_rs_mdev *m)
 	return has;
 }
 
-static bool guest_track_root_client(struct vgpu_rs_mdev *m, u32 host_client)
+static bool guest_track_root_client(struct vgpu_rs_mdev *m, u32 host_client, u32 guest_client)
 {
 	u32 i;
 	s32 empty_slot = -1;
@@ -356,6 +511,7 @@ static bool guest_track_root_client(struct vgpu_rs_mdev *m, u32 host_client)
 	}
 	for (i = 0; i < ARRAY_SIZE(m->root_clients); i++) {
 		if (m->root_clients[i] == host_client) {
+			m->root_guest[i] = guest_client;
 			ok = true;
 			break;
 		}
@@ -364,6 +520,7 @@ static bool guest_track_root_client(struct vgpu_rs_mdev *m, u32 host_client)
 	}
 	if (!ok && empty_slot >= 0) {
 		m->root_clients[empty_slot] = host_client;
+		m->root_guest[empty_slot] = guest_client;
 		if ((u32)(empty_slot + 1) > m->root_client_count)
 			m->root_client_count = (u32)(empty_slot + 1);
 		ok = true;
@@ -372,9 +529,79 @@ static bool guest_track_root_client(struct vgpu_rs_mdev *m, u32 host_client)
 	return ok;
 }
 
+/* Reverse of the root-client map: host client handle -> guest client handle.
+ * Returns 0 if this mdev does not own that host client. Used to redirect GSP
+ * POST_EVENT notifications (addressed with the host client) back to the guest. */
+static u32 mdev_host_root_to_guest(struct vgpu_rs_mdev *m, u32 host_client)
+{
+	u32 i, cnt, g = 0;
+
+	/* Lockless: this runs from the non-stall poll under g_nonstall_lock (atomic),
+	 * so it must not take chan_lock. root_clients[]/root_guest[] are aligned u32s;
+	 * a racy read at worst misses a just-added entry (retried on the next event). */
+	if (!host_client)
+		return 0;
+	cnt = min_t(u32, READ_ONCE(m->root_client_count), (u32)ARRAY_SIZE(m->root_clients));
+	for (i = 0; i < cnt; i++) {
+		if (READ_ONCE(m->root_clients[i]) == host_client) {
+			g = READ_ONCE(m->root_guest[i]);
+			break;
+		}
+	}
+	return g;
+}
+
 /* -------------------------------------------------------------------------
  * Guest queue chain parser (LibOS -> RMARGS -> MESSAGE_QUEUE_INIT_ARGUMENTS)
  * ------------------------------------------------------------------------- */
+
+static bool rmargs_dump;
+module_param(rmargs_dump, bool, 0644);
+MODULE_PARM_DESC(rmargs_dump, "Log 256 bytes of the guest's GSP_ARGUMENTS_CACHED and the queue arguments read from it when a guest driver boots (default 0)");
+
+static bool guest_62x = true;
+module_param(guest_62x, bool, 0644);
+MODULE_PARM_DESC(guest_62x, "Recognise a 62x guest driver by the \"GSP \" magic in its start-up block and parse it in the 62x layout (default 1). 0 = ignore the magic and treat every guest as the 570 layout, as before");
+
+/* 62x guest (620.85.02 / 621.47): the block starts with a 16-byte "GSP " header and the
+ * queue arguments moved to +16. Step 1 only: decode, validate, record the generation and
+ * log. The 62x queue transport (v2 status header, pointers in BAR0 registers
+ * 0x110c00/04/80/84, 0x18 element header, no checksum) is not implemented, so the queues
+ * are deliberately left unlinked and no q_* field is touched. */
+static int guest_parse_args_62x(struct vgpu_rs_mdev *m, u64 gsp_args_gpa)
+{
+	struct vgpu_gsp_args_62x a;
+	u8 raw[GSPRM_ARGS_62X_PREFIX];
+	int rc;
+
+	rc = vfio_dma_rw(&m->vdev, gsp_args_gpa, raw, sizeof(raw), false);
+	if (rc) {
+		pr_err("vgpu_rs[vm%u]: 62x GSP args read failed gpa=0x%llx rc=%d\n",
+		       m->vm_id, gsp_args_gpa, rc);
+		return rc;
+	}
+
+	memset(&a, 0, sizeof(a));
+	rc = vgpu_gsp_args_parse_v1(raw, sizeof(raw), &a);
+	if (rc != VGPU_GSP_ARGS_LAYOUT_62X) {
+		pr_err("vgpu_rs[vm%u]: 62x GSP args refused rc=%d reason=%u (1 short, 2 size, 3 encrypted, 4 mq flags, 5 address, 6 ptes, 7 element, 8 geometry)\n",
+		       m->vm_id, rc, a.reject_reason);
+		return rc < 0 ? rc : -EINVAL;
+	}
+
+	WRITE_ONCE(m->guest_abi, VGPU_GUEST_ABI_62X);
+	pr_info("vgpu_rs[vm%u]: 62x guest detected: args size=0x%x flags=0x%llx mq_flags=0x%llx pa=0x%llx ptes=%u\n",
+		m->vm_id, a.args_size, (u64)a.args_flags, (u64)a.mq_flags,
+		(u64)a.shared_mem_pa, a.pte_count);
+	pr_info("vgpu_rs[vm%u]: 62x queues: cmd off=0x%llx size=0x%x slots=%u, stat off=0x%llx size=0x%x slots=%u, entry_off=0x%x elem hdr=0x%x min=0x%x max=0x%x align hdr=%u elem=%u\n",
+		m->vm_id, (u64)a.cmd_queue_off, a.cmd_queue_size, a.cmd_msg_count,
+		(u64)a.stat_queue_off, a.stat_queue_size, a.stat_msg_count,
+		a.entry_off, a.elem_hdr_size, a.elem_size_min, a.elem_size_max,
+		a.hdr_align, a.elem_align);
+	pr_warn("vgpu_rs[vm%u]: 62x queue transport is not implemented yet; guest queues NOT linked\n",
+		m->vm_id);
+	return -EOPNOTSUPP;
+}
 
 static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, bool is_gb202_cot)
 {
@@ -439,9 +666,39 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 		return -ENOENT;
 	}
 
+	if (READ_ONCE(rmargs_dump)) {
+		u8 *raw = kzalloc(256, GFP_KERNEL);
+
+		/* What a guest driver of another generation hands over (62x: "GSP " magic,
+		 * queue arguments at +16/+24). Log only; nothing below changes. */
+		if (raw && !vfio_dma_rw(&m->vdev, gsp_args_gpa, raw, 256, false)) {
+			pr_info("vgpu_rs[vm%u]: RMARGS dump gpa=0x%llx (libos args at 0x%llx)\n",
+				m->vm_id, gsp_args_gpa, rmargs_gpa);
+			print_hex_dump(KERN_INFO, "vgpu_rs rmargs: ", DUMP_PREFIX_OFFSET, 16, 4,
+				       raw, 256, false);
+		} else {
+			pr_info("vgpu_rs[vm%u]: RMARGS dump read failed gpa=0x%llx\n",
+				m->vm_id, gsp_args_gpa);
+		}
+		kfree(raw);
+	}
 	rc = vfio_dma_rw(&m->vdev, gsp_args_gpa, &mq, sizeof(mq), false);
-	if (rc)
+	if (rc) {
+		if (READ_ONCE(rmargs_dump))
+			pr_info("vgpu_rs[vm%u]: MQ args read failed rc=%d\n", m->vm_id, rc);
 		return rc;
+	}
+	if (READ_ONCE(rmargs_dump))
+		pr_info("vgpu_rs[vm%u]: MQ args as 570 layout: pa=0x%llx ptes=%u cmd_off=0x%llx stat_off=0x%llx\n",
+			m->vm_id, (u64)mq.shared_mem_pa, (u32)mq.pte_count,
+			(u64)mq.cmd_queue_off, (u64)mq.stat_queue_off);
+
+	/* Generation switch: the first word of a 62x block is the "GSP " magic. A 570 block
+	 * starts with a page-aligned address, whose low 12 bits are zero, so it never matches.
+	 * With guest_62x=0 the magic is ignored and everything below runs as before. */
+	WRITE_ONCE(m->guest_abi, VGPU_GUEST_ABI_570);
+	if (READ_ONCE(guest_62x) && lower_32_bits(mq.shared_mem_pa) == VGPU_GSP_ARGS_MAGIC)
+		return guest_parse_args_62x(m, gsp_args_gpa);
 
 	if (!mq.shared_mem_pa || !mq.pte_count || mq.pte_count > 1024u) {
 		pr_err("vgpu_rs[vm%u]: invalid MQ args pa=0x%llx ptes=%u\n",
@@ -743,16 +1000,36 @@ static void mdev_query_and_bind_token(struct vgpu_rs_mdev *m, struct vgpu_guest_
 	mdev_query_and_bind_token_force(m, ch, host_hc, false);
 }
 
+/* A bound token on runlist 0 was re-queried after every TSG/channel schedule of
+ * any program. On AD107 the GR runlist is 0, so every GR channel cost one GSP RPC
+ * per schedule, under chan_lock: ~23 ms per schedule and ~0.7 s of blocked
+ * doorbells when a program starts (2026-12-21). A real token never changes, so
+ * with tokq_rl0_stable a bound runlist-0 token is re-queried until one query
+ * returns it unchanged, then left alone. Unbound channels are always queried. */
+static bool tokq_rl0_stable;
+module_param(tokq_rl0_stable, bool, 0644);
+MODULE_PARM_DESC(tokq_rl0_stable, "Stop re-querying a bound runlist-0 work token once a query returned it unchanged (default off)");
+
 void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m)
 {
 	bool is_v3 = mdev_is_v3(m);
 	u32 k;
 	for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
-		u32 rl = is_v3 ? ((m->chans[k].work_token >> 16) & 0x7fu)
-			       : (m->chans[k].work_token >> 16);
-		if (m->chans[k].active && (!m->chans[k].token_bound || rl == 0u)) {
-			u32 hhc = mdev_remap_handle_in(m, m->chans[k].hc);
-			mdev_query_and_bind_token_force(m, &m->chans[k], hhc, true);
+		struct vgpu_guest_chan *ch = &m->chans[k];
+		u32 rl = is_v3 ? ((ch->work_token >> 16) & 0x7fu)
+			       : (ch->work_token >> 16);
+
+		if (!ch->active || (ch->token_bound && rl != 0u))
+			continue;
+		if (ch->token_bound && ch->tok_rl0_stable && READ_ONCE(tokq_rl0_stable))
+			continue;
+		{
+			u32 hhc = mdev_remap_handle_in(m, ch->hc);
+			bool was_bound = ch->token_bound;
+			u32 old_tok = ch->work_token;
+
+			mdev_query_and_bind_token_force(m, ch, hhc, true);
+			ch->tok_rl0_stable = was_bound && ch->token_bound && ch->work_token == old_tok;
 		}
 	}
 }
@@ -803,10 +1080,42 @@ static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh)
 	return gh;
 }
 
+static bool rpc_trace;
+module_param(rpc_trace, bool, 0644);
+/* Bytes emitted from payload+20 for fn=76 control requests. The 24-byte
+ * R570 control header means a value of 192 captures the full 184-byte
+ * 0x90f10106 parameter structure, including all page-level descriptors.
+ * Keep the default bounded to avoid unexpectedly large trace logs.
+ */
+static unsigned int rpc_trace_ctrl_bytes = 48;
+module_param(rpc_trace_ctrl_bytes, uint, 0644);
+MODULE_PARM_DESC(rpc_trace, "Log every guest GSP RPC request and reply (debug; default off)");
+
+static bool rl_watch;
+module_param(rl_watch, bool, 0644);
+MODULE_PARM_DESC(rl_watch, "After each guest RPC, log GR runlist/CHRAM state when it changes (debug, read-only; default off)");
+void mdev_rl_watch(struct vgpu_rs_mdev *m, u32 fn, u32 what);
+
+static bool force_tsg_submit;
+module_param(force_tsg_submit, bool, 0644);
+MODULE_PARM_DESC(force_tsg_submit, "Clear bSkipSubmit on guest NVA06C GPFIFO_SCHEDULE so GSP submits the runlist (debug; default off)");
+
+static inline u32 rpc_trace_w(const uint8_t *p, size_t len, size_t off)
+{
+	return (p && len >= off + 4u) ? get_unaligned_le32(p + off) : 0u;
+}
+
 static void mdev_rpc_post_reply_cb(void *vctx, uint32_t fn_num, uint32_t rpc_res,
 				   uint32_t rpc_seq, const uint8_t *payload, size_t len)
 {
 	struct vgpu_rs_mdev *m = vctx;
+
+	if (READ_ONCE(rpc_trace))
+		pr_info("vgpu_rs[vm%u]: TRACE rsp fn=%u seq=%u res=0x%x len=%zu w=%08x %08x %08x %08x %08x\n",
+			m->vm_id, fn_num, rpc_seq, rpc_res, len,
+			rpc_trace_w(payload, len, 0), rpc_trace_w(payload, len, 4),
+			rpc_trace_w(payload, len, 8), rpc_trace_w(payload, len, 12),
+			rpc_trace_w(payload, len, 16));
 
 	if (rpc_res == 0x56u ||
 	    (fn_num == RPC_FN_GSP_RM_CONTROL && len >= 16u &&
@@ -841,6 +1150,12 @@ static void mdev_rpc_post_reply_cb(void *vctx, uint32_t fn_num, uint32_t rpc_res
 			mutex_unlock(&m->chan_lock);
 		}
 	}
+	/* Events GSP sent before this reply go first, as on real hardware. */
+	mdev_events_drain(m);
+	/* The guest may free the KEVENT once it sees the failure, so forget it first. */
+	if (m->preempt_ev_new && (rpc_res != 0u || len < 16u ||
+				  get_unaligned_le32(payload + 12u) != 0u))
+		mdev_preempt_ev_forget(m, m->preempt_ev_new);
 	guest_post_status_record(m, fn_num, rpc_res, rpc_seq, payload, len);
 }
 
@@ -903,7 +1218,7 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		}
 		mutex_unlock(&m->pin_lock);
 	}
-	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
+	rc = gl_timed_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
 	if (rc != VGPU_OK) {
 		if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY) {
 			mutex_lock(&m->pin_lock);
@@ -1113,7 +1428,10 @@ static uint32_t mdev_rpc_alloc_root_commit_cb(void *vctx, uint32_t guest_hc, uin
 	mutex_lock(&m->map_lock);
 	hrc = vgpu_handlemap_insert(m->hmap, m->vm_id, m->generation, guest_hc, host_hc, hcls);
 	mutex_unlock(&m->map_lock);
-	if (hrc != VGPU_OK || !guest_track_root_client(m, host_hc)) {
+	if (READ_ONCE(rpc_trace))
+		pr_info("vgpu_rs[vm%u]: TRACE root client guest=0x%08x -> host=0x%08x class=0x%x rc=%d\n",
+			m->vm_id, guest_hc, host_hc, hcls, hrc);
+	if (hrc != VGPU_OK || !guest_track_root_client(m, host_hc, guest_hc)) {
 		int frc;
 
 		pr_err("vgpu_rs[vm%u]: HandleMap/root tracking full for 0x%x — freeing\n",
@@ -1393,6 +1711,8 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			 * there is zero unguarded handoff gap (Astra R7 #10). */
 			u64 tx_host_dmas[2] = { 0, 0 };
 			u32 tx_host_cnt = 0;
+			u64 tx_bounce[2] = { 0, 0 };
+			u32 tx_bounce_cnt = 0;
 
 			mutex_lock(&m->pin_lock);
 			alloc_cnt = min_t(u32, m->rpc_alloc_pin_cnt,
@@ -1407,6 +1727,10 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			for (ri = 0; ri < tx_host_cnt; ri++)
 				tx_host_dmas[ri] = m->rpc_alloc_host_inst_dma[ri];
 			m->rpc_alloc_host_inst_cnt = 0u;
+			tx_bounce_cnt = min_t(u32, m->rpc_alloc_bounce_cnt, ARRAY_SIZE(tx_bounce));
+			for (ri = 0; ri < tx_bounce_cnt; ri++)
+				tx_bounce[ri] = m->rpc_alloc_bounce_dma[ri];
+			m->rpc_alloc_bounce_cnt = 0u;
 			mutex_unlock(&m->pin_lock);
 
 			void *host_inst_cpu = NULL;
@@ -1435,6 +1759,9 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			ch->hw_inst_dma = (dma_addr_t)info->host_inst_dma;
 			ch->hw_inst_sz = host_inst_sz;
 			ch->hw_ramfc_dma = (dma_addr_t)host_ramfc_dma;
+			for (ri = 0; ri < tx_bounce_cnt; ri++)
+				ch->bounce_dma[ri] = (dma_addr_t)tx_bounce[ri];
+			mdev_note_bounce_owned(tx_bounce_cnt);
 			if (ch->shadow) {
 				ch->shadow->owner_vm_gen = m->generation;
 				ch->shadow->owner_root = info->hc;
@@ -1837,11 +2164,13 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 
 			memset(nd->cpu, 0, 4096);
 			nd->gcopy_valid = false;
-			nd->dirty = true;
+			nd->dirty = true; nd->dr_part = false;
 			nd->child_dirty = true;
+			nd->cd_exact = true;
+			nd->alias_chk = false;
 			nd->hash_valid = false;
 			nd->reserved_slot = -1;
-			mdev_propagate_child_dirty(nd);
+			mdev_propagate_child_dirty(m, nd);
 			levels[k].pa = (u64)nd->dma;
 			levels[k].ap = 4u; /* GMMU_APERTURE_SYS_COH */
 		}
@@ -2139,18 +2468,24 @@ static void mdev_rpc_sync_vas_cb(void *vctx, uint32_t mark_bar1_pts_dirty)
 {
 	struct vgpu_rs_mdev *m = vctx;
 
+	u64 t0 = ktime_get_ns();
+
 	if (mark_bar1_pts_dirty)
 		mdev_mark_bar1_mapped_pts_dirty(m);
 	mdev_sync_all_vas(m);
+	gl_time_cb(0, t0);
 }
 
 static void mdev_rpc_query_unbound_cb(void *vctx)
 {
 	struct vgpu_rs_mdev *m = vctx;
 
+	u64 t0 = ktime_get_ns();
+
 	mutex_lock(&m->chan_lock);
 	mdev_query_all_unbound_tokens(m);
 	mutex_unlock(&m->chan_lock);
+	gl_time_cb(1, t0);
 }
 
 static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
@@ -2303,6 +2638,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)m->chans[k].hw_inst_dma;
 				if (m->chans[k].hw_ramfc_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
 					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)m->chans[k].hw_ramfc_dma;
+				freed_host_cnt = mdev_chan_take_bounce(&m->chans[k], m->rpc_free_host_dmas, freed_host_cnt, ARRAY_SIZE(m->rpc_free_host_dmas));
 				m->chans[k].hw_inst_cpu = NULL;
 				m->chans[k].hw_inst_dma = 0;
 				m->chans[k].hw_inst_sz = 0;
@@ -2318,6 +2654,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			if (m->tsgs[k].active && m->tsgs[k].hc == hr)
 				m->tsgs[k].active = false;
 		}
+		freed_host_cnt = mdev_take_tsg_bounce(m, hr, 0u, m->rpc_free_host_dmas, freed_host_cnt, ARRAY_SIZE(m->rpc_free_host_dmas));
 		for (k = 0; k < ARRAY_SIZE(m->set_pd3); k++) {
 			if (m->set_pd3[k].active && m->set_pd3[k].hc == hr)
 				m->set_pd3[k].active = false;
@@ -2372,8 +2709,10 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 		mutex_lock(&m->chan_lock);
 		for (k = 0; k < ARRAY_SIZE(m->tsgs); k++) {
 			if (m->tsgs[k].active && m->tsgs[k].hc == hr &&
-			    (m->tsgs[k].ho == ho || m->tsgs[k].hp == ho))
+			    (m->tsgs[k].ho == ho || m->tsgs[k].hp == ho)) {
 				m->tsgs[k].active = false;
+				freed_host_cnt = mdev_take_tsg_bounce(m, hr, m->tsgs[k].ho, m->rpc_free_host_dmas, freed_host_cnt, ARRAY_SIZE(m->rpc_free_host_dmas));
+			}
 		}
 		for (k = 0; k < ARRAY_SIZE(m->set_pd3); k++) {
 			if (m->set_pd3[k].active && m->set_pd3[k].hc == hr &&
@@ -2421,6 +2760,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)ch->hw_inst_dma;
 				if (ch->hw_ramfc_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
 					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)ch->hw_ramfc_dma;
+				freed_host_cnt = mdev_chan_take_bounce(ch, m->rpc_free_host_dmas, freed_host_cnt, ARRAY_SIZE(m->rpc_free_host_dmas));
 				ch->hw_inst_cpu = NULL;
 				ch->hw_inst_dma = 0;
 				ch->hw_inst_sz = 0;
@@ -2505,6 +2845,8 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 		return -EIO;
 	}
 	if (m->pt_any_changed || m->mmu_flush_pending) {
+		u64 hw_gen = mdev_pt_hw_gen(m);
+
 		if (mdev_flush_phys_mmu(m->parent) != 0) {
 			m->mmu_flush_pending = true;
 			m->teardown_quarantined = true;
@@ -2514,6 +2856,7 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 			return -EIO;
 		}
 		m->mmu_flush_pending = false;
+		m->pt_flushed_gen = hw_gen;
 	}
 	mutex_unlock(&m->chan_lock);
 	*out_slot = slot_idx;
@@ -2757,6 +3100,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			m->rpc_alloc_max_gpa = 0ULL;
 			m->rpc_alloc_is_mem = track_alloc_mem;
 			m->rpc_alloc_host_inst_cnt = 0u;
+			m->rpc_alloc_bounce_cnt = 0u;
 			m->rpc_alloc_tx_id++;
 			m->rpc_alloc_guest_hc = (payload_len >= 4u) ? get_unaligned_le32(payload + 0u) : 0u;
 			m->rpc_alloc_hp = (payload_len >= 8u) ? get_unaligned_le32(payload + 4u) : 0u;
@@ -2775,11 +3119,111 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			return;
 		}
 	}
+	if (READ_ONCE(force_tsg_submit) && fn == RPC_FN_GSP_RM_CONTROL && payload_len >= 26u &&
+	    !mdev_is_zero_fb(m) && get_unaligned_le32(payload + 8u) == 0xa06c0101u &&
+	    payload[24] && payload[25]) {
+		payload[25] = 0;
+		pr_info("vgpu_rs[vm%u]: TSG schedule ho=0x%x: cleared bSkipSubmit\n",
+			m->vm_id, get_unaligned_le32(payload + 4u));
+	}
+	/* Remember the KEVENT pointer before the RPC is sent, so that the completion
+	 * (notifier 138/139) is only delivered to the guest that asked for it. */
+	m->preempt_ev_new = 0;
+	if (fn == RPC_FN_GSP_RM_CONTROL && payload_len >= 24u + 24u &&
+	    get_unaligned_le32(payload + 8u) == 0x2080110bu) {
+		u64 ptr = get_unaligned_le64(payload + 24u + 16u);
+
+		if (mdev_preempt_ev_add(m, ptr))
+			m->preempt_ev_new = ptr;
+	}
+	/* DIAG: which guest channels Windows disables/rewinds to preempt (guest handles). */
+	if (READ_ONCE(rpc_trace) && fn == RPC_FN_GSP_RM_CONTROL &&
+	    payload_len >= 24u + 536u && get_unaligned_le32(payload + 8u) == 0x2080110bu) {
+		const u8 *dp = (const u8 *)payload + 24u;
+		u32 dn = min_t(u32, get_unaligned_le32(dp + 4u), 64u), di;
+
+		for (di = 0; di < dn; di++)
+			pr_info("vgpu_rs[vm%u]: TRACE DISABLE_CHANNELS %u/%u hc=0x%x ho=0x%x dis=%u only_sched=%u rewind=%u\n",
+				m->vm_id, di + 1u, dn, get_unaligned_le32(dp + 24u + di * 4u),
+				get_unaligned_le32(dp + 280u + di * 4u), dp[0], dp[8], dp[9]);
+	}
+	if (READ_ONCE(rpc_trace))
+		pr_info("vgpu_rs[vm%u]: TRACE req fn=%u seq=%u len=%u w=%08x %08x %08x %08x %08x\n",
+			m->vm_id, fn, rpc_seq, (unsigned int)payload_len,
+			rpc_trace_w(payload, payload_len, 0), rpc_trace_w(payload, payload_len, 4),
+			rpc_trace_w(payload, payload_len, 8), rpc_trace_w(payload, payload_len, 12),
+			rpc_trace_w(payload, payload_len, 16));
+	if (READ_ONCE(rpc_trace) && fn == 76u && payload_len >= 24u &&
+	    READ_ONCE(rpc_trace_ctrl_bytes) != 0u)
+		print_hex_dump(KERN_INFO, "vgpu_rs TRACE ctrlparams: ", DUMP_PREFIX_OFFSET, 16, 1,
+			       payload + 20,
+			       min_t(size_t, payload_len - 20u,
+				     min_t(unsigned int, READ_ONCE(rpc_trace_ctrl_bytes), 256u)),
+			       false);
+	if (READ_ONCE(rpc_trace) && fn == 4u)
+		print_hex_dump(KERN_INFO, "vgpu_rs TRACE allocmem: ", DUMP_PREFIX_OFFSET, 16, 4,
+			       payload, min_t(size_t, payload_len, 128u), false);
+	/* Targeted capture for the RE agent: NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION
+	 * (0x20800301). payload = [hClient, hObject, cmd, ...hdr..., params]. Dump the
+	 * cmd target + the raw params tail so event index (139) and action are visible. */
+	if (READ_ONCE(rpc_trace) && fn == RPC_FN_GSP_RM_CONTROL && payload_len >= 24u &&
+	    get_unaligned_le32(payload + 8u) == 0x20800301u) {
+		pr_info("vgpu_rs[vm%u]: TRACE SET_NOTIFICATION hClient=0x%08x hObject=0x%08x cmd=0x20800301\n",
+			m->vm_id, get_unaligned_le32(payload + 0u), get_unaligned_le32(payload + 4u));
+		print_hex_dump(KERN_INFO, "vgpu_rs TRACE setnotif params: ", DUMP_PREFIX_OFFSET, 16, 4,
+			       payload + 16u, min_t(size_t, payload_len - 16u, 48u), false);
+	}
+	/* Event allocations carry NV0005_ALLOC_PARAMETERS after the 32-byte
+	 * rpc_gsp_rm_alloc header. The normal five-word TRACE line stops before
+	 * paramsSize/notifyIndex, which is needed to distinguish a regular event
+	 * from a per-engine nonstall registration. Keep this dump behind rpc_trace
+	 * and limit it to the kernel-callback class to avoid noisy alloc traces. */
+	if (READ_ONCE(rpc_trace) && fn == RPC_FN_GSP_RM_ALLOC && payload_len >= 32u &&
+	    get_unaligned_le32(payload + 12u) == 0x78u) {
+		u32 params_size = get_unaligned_le32(payload + 20u);
+		size_t params_avail = payload_len - 32u;
+
+		pr_info("vgpu_rs[vm%u]: TRACE eventalloc obj=0x%08x paramsSize=%u available=%zu\n",
+			m->vm_id, get_unaligned_le32(payload + 8u), params_size,
+			params_avail);
+		if (params_size <= params_avail && params_size != 0u)
+			print_hex_dump(KERN_INFO, "vgpu_rs TRACE eventalloc params: ",
+				       DUMP_PREFIX_OFFSET, 16, 4, payload + 32u,
+				       params_size, false);
+	}
+	/* Capture NV01_EVENT_KERNEL_CALLBACK (class 0x78) event objects (guest handles)
+	 * so we can synthesize a preempt-complete POST_EVENT 139 to them if GSP never does. */
+	if (fn == RPC_FN_GSP_RM_ALLOC && payload_len >= 16u &&
+	    get_unaligned_le32(payload + 12u) == 0x78u) {
+		u32 gcl = get_unaligned_le32(payload + 0u);
+		u32 gob = get_unaligned_le32(payload + 8u);
+		u32 k;
+		bool have = false;
+
+		mutex_lock(&m->chan_lock);
+		for (k = 0; k < m->ev_cb_n && k < ARRAY_SIZE(m->ev_cb_obj); k++)
+			if (m->ev_cb_obj[k] == gob && m->ev_cb_client[k] == gcl)
+				have = true;
+		if (!have && m->ev_cb_n < ARRAY_SIZE(m->ev_cb_obj)) {
+			m->ev_cb_client[m->ev_cb_n] = gcl;
+			m->ev_cb_obj[m->ev_cb_n] = gob;
+			m->ev_cb_n++;
+		}
+		mutex_unlock(&m->chan_lock);
+		if (READ_ONCE(rpc_trace))
+			pr_info("vgpu_rs[vm%u]: EVENT_CB captured client=0x%08x obj=0x%08x (n=%u)\n",
+				m->vm_id, gcl, gob, m->ev_cb_n);
+	}
 	(void)vgpu_mdev_handle_rpc_v2(&cfg, &ops, mdev_rpc_update_bar_pde_checked_cb,
 				      m->rpc_inst_snap, ARRAY_SIZE(m->rpc_inst_snap),
 				      fn, rpc_seq, payload, payload_len,
 				      m->rpc_tx_host_buf, VGPU_RX_BUF_SIZE,
 				      m->rpc_rsp_buf, VGPU_RX_BUF_SIZE - 0x100u);
+	if (READ_ONCE(rl_watch))
+		mdev_rl_watch(m, fn, fn == RPC_FN_GSP_RM_CONTROL && payload_len >= 12u ?
+				     get_unaligned_le32(payload + 8u) :
+				     (fn == RPC_FN_GSP_RM_ALLOC && payload_len >= 16u ?
+				      get_unaligned_le32(payload + 12u) : 0u));
 	if (track_free) {
 		mutex_lock(&m->pin_lock);
 		m->rpc_free_inflight = false;
@@ -2853,6 +3297,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		}
 
 		u64 rb_host_dmas[2] = { 0, 0 };
+		u64 rb_bounce[2] = { 0, 0 };
+		u32 rb_bounce_cnt = 0;
 		u32 rb_host_cnt = 0, rbi;
 
 		mutex_lock(&m->pin_lock);
@@ -2871,6 +3317,10 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		}
 		/* Roll back uncommitted 0FB host-owned inst/ramfc coherent buffers when
 		 * the ALLOC was never submitted or definitively rejected by firmware. */
+		if (!m->rpc_alloc_submitted || m->rpc_alloc_definitely_rejected)
+			for (rbi = 0; rbi < m->rpc_alloc_bounce_cnt; rbi++)
+				rb_bounce[rb_bounce_cnt++] = m->rpc_alloc_bounce_dma[rbi];
+		m->rpc_alloc_bounce_cnt = 0u;
 		if (m->rpc_alloc_host_inst_cnt > 0u &&
 		    (!m->rpc_alloc_submitted || m->rpc_alloc_definitely_rejected)) {
 			rb_host_cnt = min_t(u32, m->rpc_alloc_host_inst_cnt,
@@ -2885,6 +3335,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		mutex_unlock(&m->pin_lock);
 		for (rbi = 0; rbi < rb_host_cnt; rbi++)
 			mdev_free_contig_by_dma(m, rb_host_dmas[rbi]);
+		for (rbi = 0; rbi < rb_bounce_cnt; rbi++)
+			mdev_free_contig_by_dma(m, rb_bounce[rbi]);
 		wake_up_all(&m->alloc_wq);
 	}
 	if (fn == RPC_FN_UNLOAD_GUEST && mdev_is_v3(m)) {
@@ -2897,8 +3349,152 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	}
 }
 
+/* Where GSP proxy time goes (RPCs from the guest, and each step of the proxy
+ * loop): count / total / max / over 100 ms. Slow RPCs are also logged with fn
+ * and control cmd. /sys/module/vgpu_rs/parameters/gsp_loop_stats, write resets. */
+enum { GL_RPC, GL_GSP, GL_SYNC_CB, GL_TOKQ_CB, GL_CMDQ, GL_NONSTALL, GL_HOSTEV, GL_EVDRAIN, GL_REAP, GL_N };
+static const char *const gl_name[GL_N] = { "rpc", "gsp_roundtrip", "ctrl_sync_vas", "token_query", "cmd_queue", "nonstall_poll",
+	"host_events", "event_drain", "reap_shadows" };
+static atomic64_t gl_cnt[GL_N], gl_ns[GL_N], gl_max[GL_N], gl_slow[GL_N];
+static atomic64_t gl_slow_rpc_fn_cmd = ATOMIC64_INIT(0);
+
+static u64 gl_add(int k, u64 t0)
+{
+	u64 dt = ktime_get_ns() - t0;
+	s64 old = atomic64_read(&gl_max[k]);
+
+	atomic64_inc(&gl_cnt[k]);
+	atomic64_add(dt, &gl_ns[k]);
+	if (dt > 100ULL * NSEC_PER_MSEC)
+		atomic64_inc(&gl_slow[k]);
+	while ((s64)dt > old && !atomic64_try_cmpxchg(&gl_max[k], &old, (s64)dt))
+		;
+	return dt;
+}
+
+static int gl_get(char *buf, const struct kernel_param *kp)
+{
+	int k, n = 0;
+	u64 fc = (u64)atomic64_read(&gl_slow_rpc_fn_cmd);
+
+	for (k = 0; k < GL_N; k++)
+		n += sysfs_emit_at(buf, n, "%s n=%lld total_ms=%lld max_ms=%lld over100ms=%lld\n",
+				   gl_name[k], (long long)atomic64_read(&gl_cnt[k]),
+				   (long long)atomic64_read(&gl_ns[k]) / 1000000,
+				   (long long)atomic64_read(&gl_max[k]) / 1000000,
+				   (long long)atomic64_read(&gl_slow[k]));
+	n += sysfs_emit_at(buf, n, "slowest_rpc fn=%u cmd=0x%08x\n", (u32)(fc >> 32), (u32)fc);
+	return n;
+}
+
+static int gl_set(const char *val, const struct kernel_param *kp)
+{
+	int k;
+
+	for (k = 0; k < GL_N; k++) {
+		atomic64_set(&gl_cnt[k], 0);
+		atomic64_set(&gl_ns[k], 0);
+		atomic64_set(&gl_max[k], 0);
+		atomic64_set(&gl_slow[k], 0);
+	}
+	atomic64_set(&gl_slow_rpc_fn_cmd, 0);
+	return 0;
+}
+static const struct kernel_param_ops gl_ops = { .get = gl_get, .set = gl_set };
+module_param_cb(gsp_loop_stats, &gl_ops, NULL, 0644);
+
+/* Per (fn, cmd) totals, open addressing, 256 slots; for finding the costly calls. */
+static DEFINE_SPINLOCK(gl_tab_lock);
+static struct { u32 fn, cmd; u64 n, ns, max; } gl_tab[256];
+
+static void gl_tab_add(u32 fn, u32 cmd, u64 dt)
+{
+	unsigned long flags;
+	u32 h = (fn * 2654435761u ^ cmd * 40503u) & 255u, i;
+
+	spin_lock_irqsave(&gl_tab_lock, flags);
+	for (i = 0; i < 256u; i++) {
+		u32 k = (h + i) & 255u;
+
+		if (gl_tab[k].n == 0 || (gl_tab[k].fn == fn && gl_tab[k].cmd == cmd)) {
+			gl_tab[k].fn = fn;
+			gl_tab[k].cmd = cmd;
+			gl_tab[k].n++;
+			gl_tab[k].ns += dt;
+			if (dt > gl_tab[k].max)
+				gl_tab[k].max = dt;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&gl_tab_lock, flags);
+}
+
+static int gl_top_get(char *buf, const struct kernel_param *kp)
+{
+	u8 used[256] = { 0 };
+	int n = 0, r;
+
+	for (r = 0; r < 25; r++) {
+		u32 i, best = 256;
+
+		for (i = 0; i < 256u; i++)
+			if (!used[i] && gl_tab[i].n && (best == 256 || gl_tab[i].ns > gl_tab[best].ns))
+				best = i;
+		if (best == 256)
+			break;
+		used[best] = 1;
+		n += sysfs_emit_at(buf, n, "fn=%u cmd=0x%08x n=%llu total_ms=%llu avg_us=%llu max_ms=%llu\n",
+				   gl_tab[best].fn, gl_tab[best].cmd, gl_tab[best].n,
+				   gl_tab[best].ns / 1000000ULL, gl_tab[best].ns / gl_tab[best].n / 1000ULL,
+				   gl_tab[best].max / 1000000ULL);
+	}
+	return n;
+}
+
+static int gl_top_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&gl_tab_lock, flags);
+	memset(gl_tab, 0, sizeof(gl_tab));
+	spin_unlock_irqrestore(&gl_tab_lock, flags);
+	return 0;
+}
+static const struct kernel_param_ops gl_top_ops = { .get = gl_top_get, .set = gl_top_set };
+module_param_cb(rpc_top, &gl_top_ops, NULL, 0644);
+
+static void gl_time_cb(int which, u64 t0)
+{
+	gl_add(which ? GL_TOKQ_CB : GL_SYNC_CB, t0);
+}
+
+static int gl_timed_raw_rpc(struct vgpu_rs_dev *d, u32 function, const void *req, size_t req_len,
+			    u32 *res, void *rsp, size_t cap, size_t *rlen)
+{
+	u64 t0 = ktime_get_ns();
+	int rc = vgpu_rs_host_raw_rpc(d, function, req, req_len, res, rsp, cap, rlen);
+
+	gl_add(GL_GSP, t0);
+	return rc;
+}
+
+static void gl_rpc_done(struct vgpu_rs_mdev *m, u64 t0, u32 fn, u32 cmd)
+{
+	s64 before = atomic64_read(&gl_max[GL_RPC]);
+	u64 dt = gl_add(GL_RPC, t0);
+
+	gl_tab_add(fn, cmd, dt);
+	if ((s64)dt > before)
+		atomic64_set(&gl_slow_rpc_fn_cmd, ((s64)fn << 32) | cmd);
+	if (dt > 100ULL * NSEC_PER_MSEC)
+		pr_info_ratelimited("vgpu_rs[vm%u]: SLOW RPC fn=%u cmd=0x%08x took %llu ms\n",
+				    m->vm_id, fn, cmd, dt / 1000000ULL);
+}
+
 static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 {
+	u64 rt0 = 0;
+	u32 rfn = 0, rcmd = 0;
 	__le32 wp_le = 0;
 	u32 wp;
 
@@ -2918,6 +3514,12 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		u32 elem_count, fn = 0, res = 0, rpc_seq = 0, i;
 		size_t payload_len = 0, total_bytes;
 		int rc;
+
+		if (rt0)
+			gl_rpc_done(m, rt0, rfn, rcmd);
+		rt0 = ktime_get_ns();
+		rfn = 0;
+		rcmd = 0;
 
 		/* Stop consuming queued commands immediately if an earlier command
 		 * quarantined/closed the VM or a VFIO reset is pending (Astra R8 #4). */
@@ -2969,6 +3571,9 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 			    GSPRM_RECORD_PAYLOAD_OFF + full_len <= total_bytes)
 				payload_len = full_len;
 		}
+		rfn = fn;
+		if (payload_len >= 12u)
+			rcmd = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 8u);
 		rpc_seq = get_unaligned_le32(m->rpc_req_buf + 0x30u + 0x18u);
 		{
 			size_t expected_pl = payload_len;
@@ -3045,9 +3650,21 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 				continue;
 			}
 		}
+		{
+			const u8 *pl = (const u8 *)(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF);
+
+			/* The buffers handed over here live as long as the channel group. */
+			if (fn == RPC_FN_GSP_RM_CONTROL && (payload_len) >= 12u &&
+			    get_unaligned_le32(pl + 8u) == 0xa06c010au) {
+				m->rpc_tsg_hc = get_unaligned_le32(pl);
+				m->rpc_tsg_ho = get_unaligned_le32(pl + 4u);
+			}
+		}
 		guest_handle_one_rpc(m, fn, rpc_seq,
 				     m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF,
 				     payload_len);
+		m->rpc_tsg_hc = 0u;
+		m->rpc_tsg_ho = 0u;
 		if (!READ_ONCE(m->queue_linked))
 			break;
 
@@ -3058,10 +3675,246 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		if (wp >= m->q_cmd_mc)
 			break;
 	}
+	if (rt0)
+		gl_rpc_done(m, rt0, rfn, rcmd);
 }
+
+/* Poll period of the per-VM GSP thread while the guest driver is up. */
+static unsigned int gsp_poll_us = 100;
+module_param(gsp_poll_us, uint, 0644);
+MODULE_PARM_DESC(gsp_poll_us, "GSP thread poll period in us while a guest driver is up (default 100; 0 = 1 jiffy. 100 raised Superposition 2549 -> 2639 and min fps 7.9 -> 14.2 on 2026-12-22)");
 
 static DEFINE_SPINLOCK(g_nonstall_lock);
 static struct vgpu_rs_mdev *g_active_mdevs[32];
+
+static bool forward_post_event = true;
+module_param(forward_post_event, bool, 0644);
+MODULE_PARM_DESC(forward_post_event, "Forward GSP POST_EVENT (0x1003) async notifications addressed to a guest client back into that guest (default on)");
+
+/* GSP posts async NV_VGPU_MSG_EVENT_POST_EVENT (0x1003) notifications to the
+ * HOST client handle. The Windows guest's WDDM scheduler blocks on these (e.g.
+ * preemption-complete); Linux never registers them. The host event reap only
+ * logged them, so the guest never woke. Here we translate the host client back
+ * to the owning guest client and queue the event for that guest's own thread,
+ * which posts it into the guest's status queue so its nvlddmkm event handler fires.
+ *
+ * This runs under d->rpc_lock, often on another VM's thread. It must not sleep,
+ * take chan_lock or write guest memory. g_nonstall_lock is held until the event is
+ * queued: a VM's thread removes the VM from g_active_mdevs under that lock before
+ * close or remove frees anything, so the owner cannot go away here.
+ *
+ * Wire layout (rpc_post_event_v17_00, natural packing, starts at record+0x50):
+ *   +0x00 hClient u32   (host; patched to guest)
+ *   +0x04 hEvent  u32   (guest handle, pass-through — not remapped)
+ *   +0x08 notifyIndex u32
+ *   +0x0c data    u32
+ *   +0x10 info16  u16   (+2 pad)
+ *   +0x14 status  u32
+ *   +0x18 eventDataSize u32
+ *   +0x1c bNotifyList u8
+ *   +0x1d eventData[eventDataSize]
+ */
+#define POST_EVENT_REC_OFF  0x50u
+#define POST_EVENT_FIXED    0x1du   /* 29 bytes through bNotifyList */
+#define POST_EVENT_MAX_DATA 256u
+
+bool mdev_forward_post_event(struct vgpu_rs_dev *d, const u8 *rec, size_t rec_len);
+bool mdev_forward_post_event(struct vgpu_rs_dev *d, const u8 *rec, size_t rec_len)
+{
+	struct vgpu_rs_mdev *owner = NULL;
+	u32 host_client, guest_client = 0, ev_data_size, idx, vm_id, i;
+	const u8 *payload;
+	bool other_vm = false, queued = false;
+	unsigned long flags;
+	size_t plen;
+	u64 ev = 0;
+
+	BUILD_BUG_ON(POST_EVENT_FIXED + POST_EVENT_MAX_DATA != VGPU_EVQ_REC_MAX);
+	if (!READ_ONCE(forward_post_event) || !d || !rec ||
+	    rec_len < POST_EVENT_REC_OFF + POST_EVENT_FIXED)
+		return false;
+
+	payload = rec + POST_EVENT_REC_OFF;
+	host_client = get_unaligned_le32(payload + 0x00u);
+	if (!host_client)
+		return false;
+
+	ev_data_size = get_unaligned_le32(payload + 0x18u);
+	if (ev_data_size > POST_EVENT_MAX_DATA)
+		ev_data_size = POST_EVENT_MAX_DATA;
+	plen = POST_EVENT_FIXED + ev_data_size;
+	if (rec_len < POST_EVENT_REC_OFF + plen)
+		plen = rec_len - POST_EVENT_REC_OFF;
+	idx = get_unaligned_le32(payload + 0x08u);
+	if ((idx == 138u || idx == 139u) && plen >= POST_EVENT_FIXED + 8u)
+		ev = get_unaligned_le64(payload + POST_EVENT_FIXED);
+
+	spin_lock_irqsave(&g_nonstall_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(g_active_mdevs); i++) {
+		struct vgpu_rs_mdev *vm = g_active_mdevs[i];
+		u32 g;
+
+		if (!vm || vm->parent != d || !READ_ONCE(vm->queue_linked))
+			continue;
+		g = mdev_host_root_to_guest(vm, host_client);
+		if (g) {
+			owner = vm;
+			guest_client = g;
+			break;
+		}
+	}
+	if (!owner) {
+		spin_unlock_irqrestore(&g_nonstall_lock, flags);
+		return false;
+	}
+	vm_id = owner->vm_id;
+
+	/* GSP sends preempt completions (138/139) to every client registered on the
+	 * physical GPU, so each VM also sees the other VMs' completions. The event data
+	 * is a guest kernel pointer that nvlddmkm dereferences: another VM's pointer
+	 * bugchecks Windows (0x50). Deliver only pointers this guest registered. The
+	 * check and the queueing share ev_lock, so mdev_events_clear() sees both or none. */
+	spin_lock(&owner->ev_lock);
+	if (ev && !mdev_preempt_ev_match_locked(owner, ev)) {
+		other_vm = true;
+	} else if (owner->evq_cnt < VGPU_EVQ_LEN) {
+		u32 slot = (owner->evq_head + owner->evq_cnt) % VGPU_EVQ_LEN;
+
+		memcpy(owner->evq[slot].data, payload, plen);
+		/* host client -> guest client */
+		put_unaligned_le32(guest_client, owner->evq[slot].data);
+		owner->evq[slot].len = (u16)plen;
+		owner->evq_cnt++;
+		queued = true;
+	}
+	spin_unlock(&owner->ev_lock);
+	if (queued) {
+		atomic_set(&owner->gsp_kick, 1);
+		wake_up_interruptible(&owner->gsp_wq);
+	}
+	spin_unlock_irqrestore(&g_nonstall_lock, flags);
+
+	if (other_vm)
+		pr_info_ratelimited("vgpu_rs[vm%u]: dropped preempt event %u, pointer not registered by this VM\n",
+				    vm_id, idx);
+	else if (!queued)
+		pr_warn_ratelimited("vgpu_rs[vm%u]: event queue full, event %u lost\n",
+				    vm_id, idx);
+	else if (READ_ONCE(rpc_trace))
+		pr_info("vgpu_rs[vm%u]: POST_EVENT forward host_client=0x%08x->guest=0x%08x hEvent=0x%08x idx=%u data=0x%x\n",
+			vm_id, host_client, guest_client,
+			get_unaligned_le32(payload + 0x04u), idx,
+			get_unaligned_le32(payload + 0x0cu));
+	return queued;
+}
+
+static bool synth_preempt_evt;
+module_param(synth_preempt_evt, bool, 0644);
+MODULE_PARM_DESC(synth_preempt_evt, "Synthesize a preempt-complete POST_EVENT (notifier 139) to the guest when NV_RUNLIST_INTR_0 bit9 latches but GSP never emits it (Windows WDDM; default off)");
+
+/* Runtime-settable notifier-139 synth payload (RE candidate: 0x216c43426682f184).
+ * synth_pl_lo/hi = the 8-byte eventData; synth_data = the record's "data" field. */
+static u32 synth_pl_lo = 0x6682f184u;	/* low  dword of 0x216c43426682f184 */
+static u32 synth_pl_hi = 0x216c4342u;	/* high dword */
+static u32 synth_data;
+module_param(synth_pl_lo, uint, 0644);
+module_param(synth_pl_hi, uint, 0644);
+module_param(synth_data, uint, 0644);
+
+/* Build and deliver a POST_EVENT notifier-139 (RUNLIST_PREEMPT_COMPLETE) record to
+ * each captured guest event-callback object. Mirrors rpc_post_event_v17_00 layout. */
+static void mdev_synth_preempt_complete(struct vgpu_rs_mdev *m, u32 data)
+{
+	u32 objs[16], clis[16], n, k;
+	u32 pl_lo = READ_ONCE(synth_pl_lo), pl_hi = READ_ONCE(synth_pl_hi);
+
+	(void)data;
+	if (!m || !READ_ONCE(m->queue_linked))
+		return;
+	mutex_lock(&m->chan_lock);
+	n = min_t(u32, m->ev_cb_n, (u32)ARRAY_SIZE(objs));
+	for (k = 0; k < n; k++) {
+		objs[k] = m->ev_cb_obj[k];
+		clis[k] = m->ev_cb_client[k];
+	}
+	mutex_unlock(&m->chan_lock);
+
+	for (k = 0; k < n; k++) {
+		u8 p[POST_EVENT_FIXED + 8];
+
+		memset(p, 0, sizeof(p));
+		put_unaligned_le32(clis[k], p + 0x00u);		/* hClient (guest) */
+		put_unaligned_le32(objs[k], p + 0x04u);		/* hEvent (guest) */
+		put_unaligned_le32(139u, p + 0x08u);		/* notifyIndex */
+		put_unaligned_le32(READ_ONCE(synth_data), p + 0x0cu);	/* data */
+		/* +0x10 info16, +0x14 status = 0 */
+		put_unaligned_le32(8u, p + 0x18u);		/* eventDataSize */
+		/* +0x1d: 8-byte eventData payload (RE candidate / runtime-settable) */
+		put_unaligned_le32(pl_lo, p + 0x1du);
+		put_unaligned_le32(pl_hi, p + 0x21u);
+		(void)guest_post_status_record(m, RPC_EVT_POST_EVENT, 0, 0, p, sizeof(p));
+	}
+	if (n && READ_ONCE(rpc_trace))
+		pr_info("vgpu_rs[vm%u]: SYNTH 139 to %u obj(s) data=0x%x payload=%08x%08x\n",
+			m->vm_id, n, READ_ONCE(synth_data), pl_hi, pl_lo);
+}
+
+/* Fire-on-demand trigger: `echo 1 > /sys/module/vgpu_rs/parameters/synth_fire`
+ * requests an event-139 inject. Only a VM's own GSP kthread may post to its queue, so
+ * this sets a flag, mdev_poll_phys_nonstall_irqs() passes it on to each VM (synth_req)
+ * and each VM's thread posts its own event. */
+static atomic_t synth_fire_req = ATOMIC_INIT(0);
+static int synth_fire_set(const char *val, const struct kernel_param *kp)
+{
+	(void)val; (void)kp;
+	atomic_set(&synth_fire_req, 1);
+	return 0;
+}
+static const struct kernel_param_ops synth_fire_ops = { .set = synth_fire_set };
+module_param_cb(synth_fire, &synth_fire_ops, NULL, 0200);
+
+/* Discover and cache the GR runlist register base once (PTOP scan). */
+u32 mdev_gr_rl_base(struct vgpu_rs_dev *d)
+{
+	u32 rows[3] = { 0, 0, 0 }, nrow = 0, i, rl = READ_ONCE(d->gr_rl);
+
+	if (rl)
+		return rl;
+	for (i = 0; i < 353u; i++) {
+		u32 v = vgpu_rs_phys_read32(d, 0x22800u + i * 4u);
+
+		if (v == 0u && nrow == 0u)
+			continue;
+		if (nrow < 3u)
+			rows[nrow] = v;
+		nrow++;
+		if (v >> 31)
+			continue;
+		if (((rows[0] >> 24) & 0x7fu) == 0u && ((rows[1] >> 30) & 1u)) {
+			rl = ((rows[2] >> 10) & 0xffffu) << 10;
+			WRITE_ONCE(d->gr_rl, rl);
+			return rl;
+		}
+		nrow = 0u;
+		rows[0] = rows[1] = rows[2] = 0u;
+	}
+	return 0;
+}
+
+static void mdev_synth_request_all(struct vgpu_rs_dev *d)
+{
+	unsigned long flags;
+	u32 i;
+
+	spin_lock_irqsave(&g_nonstall_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(g_active_mdevs); i++) {
+		struct vgpu_rs_mdev *vm = g_active_mdevs[i];
+
+		if (vm && vm->parent == d && READ_ONCE(vm->queue_linked))
+			atomic_set(&vm->synth_req, 1);
+	}
+	spin_unlock_irqrestore(&g_nonstall_lock, flags);
+}
 
 static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 {
@@ -3070,6 +3923,26 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 
 	if (!d || !d->bar0_lo)
 		return;
+
+	/* Preempt-complete watcher: if NV_RUNLIST_INTR_0 (gr_rl+0x100) bit9
+	 * (RUNLIST_PREEMPT_COMPLETE) is latched and GSP isn't servicing it, ack it and
+	 * synthesize notifier-139 to the guest (Windows WDDM scheduler dependency). */
+	if (READ_ONCE(synth_preempt_evt)) {
+		u32 gr_rl = mdev_gr_rl_base(d);
+
+		if (gr_rl) {
+			u32 s = vgpu_rs_phys_read32(d, gr_rl + 0x100u);
+
+			if (s & 0x200u) {
+				vgpu_rs_phys_write32(d, gr_rl + 0x100u, s & 0x300u); /* ack bit8/9 */
+				mdev_synth_request_all(d);
+			}
+		}
+	}
+
+	/* Pass on a fire-on-demand synth request. */
+	if (atomic_xchg(&synth_fire_req, 0))
+		mdev_synth_request_all(d);
 
 	spin_lock_irqsave(&g_nonstall_lock, flags);
 	l0 = vgpu_rs_phys_read32(d, 0x00b81000u);
@@ -3095,6 +3968,51 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 		}
 	}
 	spin_unlock_irqrestore(&g_nonstall_lock, flags);
+}
+
+/* DIAG: `echo 1 > irq_state_dump` logs, from the VM's own thread, what this VM still has
+ * outstanding towards its guest driver: latched and enabled interrupts, MSI-X masking,
+ * unread messages and queued events. Read-only. */
+static atomic_t irq_state_req = ATOMIC_INIT(0);
+static int irq_state_set(const char *val, const struct kernel_param *kp)
+{
+	(void)val; (void)kp;
+	atomic_set(&irq_state_req, 1);
+	return 0;
+}
+static const struct kernel_param_ops irq_state_ops = { .set = irq_state_set };
+module_param_cb(irq_state_dump, &irq_state_ops, NULL, 0200);
+
+static void mdev_irq_state_dump(struct vgpu_rs_mdev *m)
+{
+	static const u32 regs[] = {
+		0xb81000u, 0xb81004u, 0xb81010u, 0xb81014u,	/* LEAF 0,1,4,5 */
+		0xb81200u, 0xb81204u, 0xb81210u, 0xb81214u,	/* LEAF_EN 0,1,4,5 */
+		0xb81600u, 0xb81608u,				/* TOP, TOP_EN */
+		0x110008u, 0x111528u, 0x11152cu,		/* falcon IRQSTAT, MASK, DEST */
+	};
+	u32 v[ARRAY_SIZE(regs)] = { 0 }, i;
+	__le32 srp = 0, crp = 0, cwp = 0;
+	unsigned long flags;
+	bool masked;
+	u64 pba;
+
+	spin_lock_irqsave(&m->bar0_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		(void)vgpu_guest_bar0_read32(m->bar0_model, regs[i], 0ULL, &v[i]);
+	spin_unlock_irqrestore(&m->bar0_lock, flags);
+	spin_lock_irqsave(&m->irq_lock, flags);
+	pba = m->msix_pba;
+	masked = (m->msix_table[3] & 1u) != 0u;
+	spin_unlock_irqrestore(&m->irq_lock, flags);
+	(void)guest_q_rw(m, m->q_cmd_off + 0x20u, &srp, 4, false);
+	(void)guest_q_rw(m, m->q_cmd_off + 0x10u, &cwp, 4, false);
+	(void)guest_q_rw(m, m->q_stat_off + 0x20u, &crp, 4, false);
+	pr_info("vgpu_rs[vm%u]: DIAG GUESTIRQ leaf %08x %08x %08x %08x en %08x %08x %08x %08x top %08x en %08x falcon %08x mask %08x dest %08x msix masked=%d pba=%llx | messages posted %u read %u | commands sent %u handled %u | events queued %u | page tables %u\n",
+		m->vm_id, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11],
+		v[12], masked, pba, m->q_stat_wp, le32_to_cpu(srp), le32_to_cpu(cwp),
+		le32_to_cpu(crp), READ_ONCE(m->evq_cnt), READ_ONCE(m->pt_node_count));
+	mdev_irq_ring_dump(m);
 }
 
 int vgpu_rs_gsp_thread(void *data)
@@ -3209,18 +4127,49 @@ int vgpu_rs_gsp_thread(void *data)
 		}
 
 		if (READ_ONCE(m->queue_linked) && mdev_rpc_dispatch_allowed(m)) {
+			u64 gt = ktime_get_ns();
+
 			guest_poll_cmd_queue(m);
+			gl_add(GL_CMDQ, gt);
+			gt = ktime_get_ns();
 			mdev_poll_phys_nonstall_irqs(m->parent);
+			gl_add(GL_NONSTALL, gt);
+			gt = ktime_get_ns();
+			vgpu_rs_host_poll_events(m->parent);
+			gl_add(GL_HOSTEV, gt);
+			/* The commands above may have unloaded the guest driver. */
+			if (READ_ONCE(m->queue_linked) && mdev_rpc_dispatch_allowed(m)) {
+				gt = ktime_get_ns();
+				mdev_events_drain(m);
+				gl_add(GL_EVDRAIN, gt);
+				if (atomic_xchg(&m->synth_req, 0))
+					mdev_synth_preempt_complete(m, 0u);
+			}
+			gt = ktime_get_ns();
 			mdev_reap_all_shadows(m);
+			gl_add(GL_REAP, gt);
+			if (atomic_xchg(&irq_state_req, 0))
+				mdev_irq_state_dump(m);
 		}
 
-		wait_event_interruptible_timeout(
-			m->gsp_wq,
-			kthread_should_stop() ||
-			atomic_xchg(&m->gsp_kick, 0) ||
-			READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen) ||
-			READ_ONCE(m->pending_rmargs_gpa) != 0,
-			msecs_to_jiffies(1));
+		/* This loop also passes GPU completion interrupts on to the guest, so its
+		 * sleep adds straight to every wait for finished work. */
+		if (READ_ONCE(gsp_poll_us) > 0u && READ_ONCE(m->queue_linked))
+			(void)wait_event_interruptible_hrtimeout(
+				m->gsp_wq,
+				kthread_should_stop() ||
+				atomic_xchg(&m->gsp_kick, 0) ||
+				READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen) ||
+				READ_ONCE(m->pending_rmargs_gpa) != 0,
+				ns_to_ktime((u64)READ_ONCE(gsp_poll_us) * NSEC_PER_USEC));
+		else
+			wait_event_interruptible_timeout(
+				m->gsp_wq,
+				kthread_should_stop() ||
+				atomic_xchg(&m->gsp_kick, 0) ||
+				READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen) ||
+				READ_ONCE(m->pending_rmargs_gpa) != 0,
+				msecs_to_jiffies(1));
 	}
 	spin_lock_irqsave(&g_nonstall_lock, ns_flags);
 	if (m->vm_id < ARRAY_SIZE(g_active_mdevs) && g_active_mdevs[m->vm_id] == m)

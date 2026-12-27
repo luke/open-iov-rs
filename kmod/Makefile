@@ -22,7 +22,8 @@ A := ../target/$(RUST_TARGET)/release/libvgpu_staticlib.a
 
 SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
-	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
+	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_guest_compression_set \
+	vgpu_guest_compression_kept vgpu_sanitize_kind \
 	vgpu_allowlist_decide vgpu_boot_init vgpu_boot_init_profile vgpu_boot_state \
 	vgpu_boot_check_clean vgpu_boot_wpr_layout vgpu_boot_fwsec_frts \
 	vgpu_boot_preboot_rpcs vgpu_boot_booter_load \
@@ -41,9 +42,9 @@ SYMS := \
 	vgpu_rm_get_fb_regions vgpu_rm_free_object \
 	vgpu_guest_bar0_storage_size \
 	vgpu_guest_bar0_init_profile vgpu_guest_bar0_init_chip_v1 \
-	vgpu_guest_bar0_mark_gb202_halted \
+	vgpu_guest_bar0_mark_gb202_halted vgpu_guest_bar0_set_ucode_fuses \
 	vgpu_guest_bar0_reset vgpu_guest_bar0_read32 vgpu_guest_bar0_write32 \
-	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq \
+	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq vgpu_guest_bar0_set_frts_request \
 	vgpu_guest_bar0_raise_nonstall \
 	vgpu_guest_bar0_window \
 	vgpu_handlemap_storage_size vgpu_handlemap_init \
@@ -83,8 +84,13 @@ SYMS := \
 	vgpu_ce_precopy_monotonic_valid_v1 \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_set_profile_v1 \
+	vgpu_ce_batch_set_skip_inert_v1 \
+	vgpu_ce_batch_late_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
-	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
+	vgpu_ce_batch_settle_v1 \
+	vgpu_ce_batch_settle_tail_v1 \
+	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 vgpu_ce_batch_dirty_lohi_v1 \
+	vgpu_ce_batch_virt_dst_v1 vgpu_ce_exact_resolve_v1 \
 	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_init_v1 \
 	vgpu_ce_shadow_reserve_v1 vgpu_ce_shadow_seal_v1 \
 	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \
@@ -96,6 +102,7 @@ SYMS := \
 	vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
 	vgpu_profile_is_tracked_alloc_v1 vgpu_profile_alloc_kind_v1 \
 	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1 \
+	vgpu_gsp_args_parse_v1 \
 	vgpu_fw_parse_elf_profile vgpu_fw_parse_fmc_elf \
 	vgpu_gb202_encode_wpr_meta vgpu_gb202_encode_fmc_boot_params \
 	vgpu_wpr_encode_libos_args_v3 \
@@ -113,7 +120,8 @@ SYMS := \
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
-	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
+	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_guest_compression_set \
+	vgpu_guest_compression_kept vgpu_sanitize_kind \
 	vgpu_allowlist_decide vgpu_fbheap_avail_slices_v1 \
 	vgpu_release_storage_size \
 	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \
@@ -144,8 +152,13 @@ TCB_SYMS := \
 	vgpu_ce_precopy_monotonic_valid_v1 \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_set_profile_v1 \
+	vgpu_ce_batch_set_skip_inert_v1 \
+	vgpu_ce_batch_late_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
-	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
+	vgpu_ce_batch_settle_v1 \
+	vgpu_ce_batch_settle_tail_v1 \
+	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 vgpu_ce_batch_dirty_lohi_v1 \
+	vgpu_ce_batch_virt_dst_v1 vgpu_ce_exact_resolve_v1 \
 	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_init_v1 \
 	vgpu_ce_shadow_reserve_v1 vgpu_ce_shadow_seal_v1 \
 	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \

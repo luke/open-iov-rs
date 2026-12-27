@@ -300,7 +300,11 @@ pub open spec fn spec_profile_alloc_kind(
             }
         }
         Some(SupportedProfile::Ad102Rtx4090) => {
-            if hcls == 0xc997u32 || hcls == 0xc9c0u32 {
+            // Ada display root/core (NVC770_DISPLAY / NVC77D_CORE_CHANNEL_DMA): reject
+            // like GA102's c670/c67d so Windows WDDM sees a displayless vGPU.
+            if hcls == 0xc770u32 || hcls == 0xc77du32 {
+                Some(AllocClassKind::DisplaylessReject)
+            } else if hcls == 0xc997u32 || hcls == 0xc9c0u32 {
                 Some(AllocClassKind::EngineGr)
             } else if hcls == 0xc9b0u32 {
                 Some(AllocClassKind::EngineNvdec)
@@ -844,7 +848,11 @@ pub fn profile_classify_alloc_kind(
             }
         }
         Some(SupportedProfile::Ad102Rtx4090) => {
-            if hcls == 0xc997u32 || hcls == 0xc9c0u32 {
+            // Ada display root/core (NVC770_DISPLAY / NVC77D_CORE_CHANNEL_DMA): reject
+            // like GA102's c670/c67d so Windows WDDM sees a displayless vGPU.
+            if hcls == 0xc770u32 || hcls == 0xc77du32 {
+                Some(AllocClassKind::DisplaylessReject)
+            } else if hcls == 0xc997u32 || hcls == 0xc9c0u32 {
                 Some(AllocClassKind::EngineGr)
             } else if hcls == 0xc9b0u32 {
                 Some(AllocClassKind::EngineNvdec)

@@ -18,7 +18,11 @@ use vgpu_hw::mdev_rpc::{
     mdev_handle_rpc_v2,
 };
 
-use crate::{VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
+use vgpu_hw::gsp_args::{GspArgsError, GuestGspArgs, has_62x_magic, parse_guest_gsp_args};
+
+use crate::{
+    VGPU_ERR_BAD_PROTOCOL, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_ERR_UNSUPPORTED, VGPU_OK,
+};
 
 pub const VGPU_RPC_ENGINE_FORWARD: u32 = 0;
 pub const VGPU_RPC_ENGINE_EMULATED_GOLDEN: u32 = 1;
@@ -934,4 +938,112 @@ pub extern "C" fn vgpu_profile_alloc_kind_v1(profile_id: u32, hcls: u32) -> u32 
         Some(AllocClassKind::Channel) => 6,
         _ => 0,
     }
+}
+
+/// `vgpu_gsp_args_parse_v1` result: the block has no `"GSP "` magic (570 layout).
+pub const VGPU_GSP_ARGS_LAYOUT_570: i32 = 0;
+/// `vgpu_gsp_args_parse_v1` result: 62x layout, validated, `out` filled.
+pub const VGPU_GSP_ARGS_LAYOUT_62X: i32 = 1;
+
+/// Validated 62x queue arguments (`struct vgpu_gsp_args_62x` in `vgpu_rs.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VgpuGspArgs62xC {
+    pub args_flags: u64,
+    pub mq_flags: u64,
+    pub shared_mem_pa: u64,
+    pub cmd_queue_off: u64,
+    pub stat_queue_off: u64,
+    pub args_size: u32,
+    pub pte_count: u32,
+    pub cmd_queue_size: u32,
+    pub stat_queue_size: u32,
+    pub entry_off: u32,
+    pub cmd_msg_count: u32,
+    pub stat_msg_count: u32,
+    pub elem_hdr_size: u32,
+    pub elem_size_min: u32,
+    pub elem_size_max: u32,
+    pub hdr_align: u32,
+    pub elem_align: u32,
+    /// `0` on success; otherwise why a block with the magic was refused
+    /// (1 too short, 2 size, 3 encrypted, 4 unknown queue flags, 5 address,
+    /// 6 PTE count, 7 element framing, 8 queue geometry).
+    pub reject_reason: u32,
+    pub pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<VgpuGspArgs62xC>() == 96);
+
+/// Looks at a guest start-up block (`GSP_ARGUMENTS_CACHED`) and, for a 62x guest,
+/// decodes and validates the queue arguments.
+///
+/// Returns [`VGPU_GSP_ARGS_LAYOUT_570`] when the block does not start with `"GSP "`
+/// (`out` is zeroed; the caller keeps using its 570 path), [`VGPU_GSP_ARGS_LAYOUT_62X`]
+/// when it does and every value is consistent (`out` filled), or a negative error when
+/// the magic is present but the block is refused (`out->reject_reason` says why).
+///
+/// # Safety
+/// `raw` must be readable for `raw_len` bytes; `out` must be aligned and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_gsp_args_parse_v1(
+    raw: *const u8,
+    raw_len: usize,
+    out: *mut VgpuGspArgs62xC,
+) -> i32 {
+    if raw.is_null() || out.is_null() || !out.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `raw` is readable for `raw_len` bytes.
+    let buf = unsafe { slice::from_raw_parts(raw, raw_len) };
+    let mut o = VgpuGspArgs62xC::default();
+    let rc = if has_62x_magic(buf) {
+        match parse_guest_gsp_args(buf) {
+            Ok(GuestGspArgs::Layout62x(a)) => {
+                o = VgpuGspArgs62xC {
+                    args_flags: a.args_flags,
+                    mq_flags: a.mq_flags,
+                    shared_mem_pa: a.shared_mem_pa,
+                    cmd_queue_off: a.cmd_queue_off,
+                    stat_queue_off: a.stat_queue_off,
+                    args_size: a.args_size,
+                    pte_count: a.pte_count,
+                    cmd_queue_size: a.cmd_queue_size,
+                    stat_queue_size: a.stat_queue_size,
+                    entry_off: a.entry_off,
+                    cmd_msg_count: a.cmd_msg_count,
+                    stat_msg_count: a.stat_msg_count,
+                    elem_hdr_size: a.elem_hdr_size,
+                    elem_size_min: a.elem_size_min,
+                    elem_size_max: a.elem_size_max,
+                    hdr_align: a.hdr_align,
+                    elem_align: a.elem_align,
+                    reject_reason: 0,
+                    pad: 0,
+                };
+                VGPU_GSP_ARGS_LAYOUT_62X
+            }
+            // Not reachable (the magic was just checked); refuse rather than guess.
+            Ok(GuestGspArgs::Layout570(_)) => VGPU_ERR_INVAL,
+            Err(e) => {
+                let (reason, rc) = match e {
+                    GspArgsError::TooShort => (1, VGPU_ERR_INVAL),
+                    GspArgsError::BadSize => (2, VGPU_ERR_BAD_PROTOCOL),
+                    GspArgsError::EncryptedUnsupported => (3, VGPU_ERR_UNSUPPORTED),
+                    GspArgsError::UnknownMqFlags => (4, VGPU_ERR_UNSUPPORTED),
+                    GspArgsError::BadAddress => (5, VGPU_ERR_BAD_PROTOCOL),
+                    GspArgsError::BadPteCount => (6, VGPU_ERR_BAD_PROTOCOL),
+                    GspArgsError::BadElement => (7, VGPU_ERR_UNSUPPORTED),
+                    GspArgsError::BadGeometry => (8, VGPU_ERR_BAD_PROTOCOL),
+                };
+                o.reject_reason = reason;
+                rc
+            }
+        }
+    } else {
+        VGPU_GSP_ARGS_LAYOUT_570
+    };
+    // SAFETY: `out` verified non-null and aligned; caller guarantees it is writable.
+    unsafe { ptr::write(out, o) };
+    rc
 }

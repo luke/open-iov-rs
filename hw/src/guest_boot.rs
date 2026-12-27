@@ -87,6 +87,9 @@ pub const REG_LOCAL_MEMORY_RANGE: u32 = 0x0010_0ce0;
 pub const REG_GSP_IRQSSET: u32 = 0x0011_0000;
 /// GSP falcon `IRQSCLR` (W1C).
 pub const REG_GSP_IRQSCLR: u32 = 0x0011_0004;
+/// GSP falcon `INTR_RETRIGGER(0)` (GA100 and later): writing 1 raises the CPU interrupt
+/// again if an enabled falcon interrupt is still latched.
+pub const REG_GSP_INTR_RETRIGGER: u32 = 0x0011_03e8;
 /// GSP falcon `IRQSTAT`.
 pub const REG_GSP_IRQSTAT: u32 = 0x0011_0008;
 /// GSP falcon `MAILBOX0` (low 32 bits of LibOS init-args GPA).
@@ -283,6 +286,15 @@ pub enum GuestTrapAction {
     None,
     /// Signal MSI-X vector 0 to the guest.
     RaiseMsix0,
+    /// Guest wrote the GSP falcon retrigger register. `pending` tells whether an unhandled
+    /// GSP message interrupt must be raised again.
+    GspIrqRetrigger {
+        /// An enabled falcon interrupt is still latched.
+        pending: bool,
+    },
+    /// Guest re-enabled a top-level interrupt subtree (other than 0) that still has an
+    /// enabled interrupt latched; hardware sends a new MSI-X for it.
+    TopIrqRearm,
     /// Guest triggered `MMU_INVALIDATE`; resync mirrored page tables and flush TLB.
     MmuInvalidate,
     /// Guest rang a channel doorbell (`0x810090` or `0xBB0090`).
@@ -324,6 +336,9 @@ pub struct GuestBar0Model {
     bar0_window: u32,
     wpr2_lo: u32,
     wpr2_hi: u32,
+    /// FRTS region offset (4 KiB units) the guest asked FWSEC for, when the host parsed it
+    /// from the guest's FWSEC data image; `0` means unknown (report `fb - 2 MiB`).
+    frts_req_4k: u32,
 
     gsp_irqstat: u32,
     gsp_mailbox0: u32,
@@ -334,6 +349,11 @@ pub struct GuestBar0Model {
     gsp_riscv_irqmask: u32,
     gsp_riscv_irqdest: u32,
     gsp_riscv_bcr_ctrl: u32,
+    /// Guest-visible GSP/SEC2 ucode version fuses (`0x8241c0`/`0x824140`, 16 each).
+    /// Default to the GA102 seed; the kmod overwrites them with the host card's
+    /// real fuses so the guest RM matches its own VBIOS FWSEC signature set.
+    gsp_ucode_fuse: [u32; 16],
+    sec2_ucode_fuse: [u32; 16],
     gsp_queue_head0: u32,
     gsp_queue_tail0: u32,
 
@@ -423,6 +443,7 @@ impl GuestBar0Model {
             bar0_window: 0,
             wpr2_lo: 0,
             wpr2_hi: 0,
+            frts_req_4k: 0,
 
             gsp_irqstat: 0,
             gsp_mailbox0: 0,
@@ -433,6 +454,8 @@ impl GuestBar0Model {
             gsp_riscv_irqmask: 0,
             gsp_riscv_irqdest: 0,
             gsp_riscv_bcr_ctrl: GA10X_RISCV_BCR_VALID,
+            gsp_ucode_fuse: [GA102_GSP_UCODE_FUSE; 16],
+            sec2_ucode_fuse: [GA102_SEC2_UCODE_FUSE; 16],
             gsp_queue_head0: 0,
             gsp_queue_tail0: 0,
 
@@ -476,7 +499,16 @@ impl GuestBar0Model {
     /// Cold-resets the guest BAR0 model (e.g. on `VFIO_DEVICE_RESET` or close),
     /// preserving the guest-visible identity profile selected at construction.
     pub fn reset(&mut self) {
+        let (gsp, sec2) = (self.gsp_ucode_fuse, self.sec2_ucode_fuse);
         *self = Self::new_with_identity(self.fb_bytes, self.guest_id);
+        self.gsp_ucode_fuse = gsp;
+        self.sec2_ucode_fuse = sec2;
+    }
+
+    /// Mirror the host card's real GSP/SEC2 ucode version fuses into the guest view.
+    pub fn set_ucode_fuses(&mut self, gsp: [u32; 16], sec2: [u32; 16]) {
+        self.gsp_ucode_fuse = gsp;
+        self.sec2_ucode_fuse = sec2;
     }
 
     #[must_use]
@@ -844,6 +876,9 @@ impl GuestBar0Model {
                 self.gsp_irqstat &= !val;
                 GuestTrapAction::None
             }
+            REG_GSP_INTR_RETRIGGER if (val & 1) != 0 => GuestTrapAction::GspIrqRetrigger {
+                pending: (self.gsp_irqstat & self.gsp_riscv_irqmask & self.gsp_riscv_irqdest) != 0,
+            },
             REG_GSP_MAILBOX0 => {
                 self.gsp_mailbox0 = val;
                 GuestTrapAction::None
@@ -942,6 +977,30 @@ impl GuestBar0Model {
         GuestTrapAction::None
     }
 
+    /// Record the FRTS region offset (4 KiB units) the guest requested from FWSEC, used by
+    /// the next FWSEC start instead of the fixed `fb - 2 MiB`. A 62x guest driver moves the
+    /// region down after a failed boot (`RmGspBootInitialShift`) and checks `WPR2_ADDR_LO`
+    /// against what it asked for. `0` clears the request.
+    pub fn set_frts_request(&mut self, offset_4k: u32) {
+        self.frts_req_4k = offset_4k;
+    }
+
+    /// `(WPR2_ADDR_LO, WPR2_ADDR_HI)` for the pending FWSEC-FRTS: the requested region when it
+    /// is known and lies inside the guest's framebuffer, else `fb - 2 MiB`. Consumes the request.
+    fn frts_bounds(&mut self) -> (u32, u32) {
+        let req = u64::from(core::mem::take(&mut self.frts_req_4k));
+        let base = req.wrapping_shl(12);
+        let end = base.saturating_add(FRTS_SIZE_BYTES);
+        if req != 0 && end <= self.fb_bytes && req <= 0x0fff_ffff {
+            let lo = lo32(req.wrapping_shl(4));
+            let hi = lo32(end.wrapping_shr(12).wrapping_shl(4));
+            if hi != 0 {
+                return (lo, hi);
+            }
+        }
+        compute_wpr2_bounds(self.fb_bytes)
+    }
+
     fn handle_gsp_cpuctl_write(&mut self, val: u32) -> GuestTrapAction {
         if (val & FALCON_CPUCTL_STARTCPU) == 0 {
             self.gsp_cpuctl = val;
@@ -949,7 +1008,7 @@ impl GuestBar0Model {
         }
         self.gsp_cpuctl = FALCON_CPUCTL_HALTED;
         if self.state == GuestBootState::Idle {
-            let (lo, hi) = compute_wpr2_bounds(self.fb_bytes);
+            let (lo, hi) = self.frts_bounds();
             self.wpr2_lo = lo;
             self.wpr2_hi = hi;
             self.vbios_scratch_0e = 0;
@@ -1008,10 +1067,12 @@ impl GuestBar0Model {
             return None;
         }
         if (REG_GSP_UCODE_FUSE_BASE..REG_GSP_UCODE_FUSE_END).contains(&off) {
-            return Some(GA102_GSP_UCODE_FUSE);
+            let idx = usize::try_from(off.saturating_sub(REG_GSP_UCODE_FUSE_BASE) >> 2).ok()?;
+            return self.gsp_ucode_fuse.get(idx).copied();
         }
         if (REG_SEC2_UCODE_FUSE_BASE..REG_SEC2_UCODE_FUSE_END).contains(&off) {
-            return Some(GA102_SEC2_UCODE_FUSE);
+            let idx = usize::try_from(off.saturating_sub(REG_SEC2_UCODE_FUSE_BASE) >> 2).ok()?;
+            return self.sec2_ucode_fuse.get(idx).copied();
         }
         if let Some(idx) = reg_index(off, REG_CPU_INTR_LEAF_BASE, NUM_INTR_LEAVES) {
             return self.intr_leaf.get(idx).copied();
@@ -1086,6 +1147,9 @@ impl GuestBar0Model {
             if idx == 0 && (val & 1) != 0 && (self.intr_top[0] & 1) != 0 {
                 return Some(GuestTrapAction::RaiseMsix0);
             }
+            if self.enabled_irq_pending(idx, val) {
+                return Some(GuestTrapAction::TopIrqRearm);
+            }
             return Some(GuestTrapAction::None);
         }
         if let Some(idx) = reg_index(off, REG_CPU_INTR_TOP_EN_CLR_BASE, NUM_INTR_TOPS) {
@@ -1095,6 +1159,19 @@ impl GuestBar0Model {
             return Some(GuestTrapAction::None);
         }
         None
+    }
+
+    /// Whether any subtree selected by `mask` in `TOP[top_idx]` has a latched interrupt that
+    /// is also enabled in `LEAF_EN`.
+    fn enabled_irq_pending(&self, top_idx: usize, mask: u32) -> bool {
+        let first = top_idx.wrapping_mul(64);
+        self.intr_leaf
+            .iter()
+            .zip(self.intr_leaf_en.iter())
+            .enumerate()
+            .skip(first)
+            .take(64)
+            .any(|(i, (leaf, en))| (leaf & en) != 0 && (mask >> ((i >> 1) & 31)) & 1 != 0)
     }
 
     fn set_cpu_intr_vector(&mut self, vector: u32) {
@@ -1184,6 +1261,27 @@ fn join_u64(hi: u32, lo: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn fwsec_frts_follows_the_requested_region() {
+        let fb = 2u64 << 30;
+        // no request: fb - 2 MiB, as before
+        let mut a = GuestBar0Model::new_ad102(fb);
+        let _ = a.mmio_write32(REG_GSP_CPUCTL, FALCON_CPUCTL_STARTCPU);
+        assert_eq!(a.mmio_read32(REG_WPR2_ADDR_LO, 0), 0x0007_fe00 << 4);
+        // a request inside the framebuffer is reported, low and high (1 MiB above)
+        let mut b = GuestBar0Model::new_ad102(fb);
+        b.set_frts_request(0x7_0000);
+        let _ = b.mmio_write32(REG_GSP_CPUCTL, FALCON_CPUCTL_STARTCPU);
+        assert_eq!(b.mmio_read32(REG_WPR2_ADDR_LO, 0), 0x7_0000 << 4);
+        assert_eq!(b.mmio_read32(REG_WPR2_ADDR_HI, 0), 0x7_0100 << 4);
+        // a request beyond the framebuffer is ignored
+        let mut c = GuestBar0Model::new_ad102(fb);
+        c.set_frts_request(0x8_0000);
+        let _ = c.mmio_write32(REG_GSP_CPUCTL, FALCON_CPUCTL_STARTCPU);
+        assert_eq!(c.mmio_read32(REG_WPR2_ADDR_LO, 0), 0x0007_fe00 << 4);
+    }
     use crate::gb202::{
         GB202_FMC_HASH_SIZE, GB202_FMC_PUBKEY_SIZE, GB202_FMC_SIG_SIZE, fsp_boot_gsp_fmc,
     };

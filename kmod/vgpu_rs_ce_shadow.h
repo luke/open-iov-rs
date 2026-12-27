@@ -30,11 +30,33 @@
 #include "vgpu_rs.h"
 
 #define VGPU_CE_SHADOW_PB_PAGES       256u
+
+/* Where one copy batch can write through virtual addresses (pt_exact).
+ * Filled at scan time, resolved to guest VRAM extents when the batch is rung. */
+#define VGPU_CE_EXACT_EXTENTS 256u
+struct vgpu_ce_exact {
+	u32 mode;       /* pt_exact value when the batch was scanned; 0 = off */
+	bool want;      /* the old code would do a full resync for this batch */
+	bool hit;       /* a virtual copy reaches a mirrored table the scan did not list */
+	u32 fallback;   /* 1 + enum vgpu_pt_exact_fb, or 0 if the set is complete */
+	u32 flags;      /* VGPU_CE_EXACT_* */
+	u32 ho;
+	u64 seq;
+	u64 hw_gen;     /* mdev_pt_hw_gen() the extents were resolved at */
+	u32 nr_ranges;
+	u32 nr_ext;
+	u32 nr_listed;  /* leading extents that came from the scan's page list */
+	u64 range_lo[VGPU_CE_EXACT_MAX_RANGES];
+	u64 range_hi[VGPU_CE_EXACT_MAX_RANGES];
+	u64 ext_lo[VGPU_CE_EXACT_EXTENTS];
+	u64 ext_hi[VGPU_CE_EXACT_EXTENTS];
+};
 #define VGPU_CE_SHADOW_PB_CAP_DW      (VGPU_CE_SHADOW_PB_PAGES * 1024u)
 #define VGPU_CE_SHADOW_GPFIFO_PAGES   4u
 #define VGPU_CE_SHADOW_GPE_CAP        2048u
-#define VGPU_CE_SHADOW_MAX_PER_VM     64u
-#define VGPU_CE_SHADOW_MAX_PER_PF     192u
+/* A Windows desktop with Edge and Steam open uses more than 64. About 1.1 MiB each. */
+#define VGPU_CE_SHADOW_MAX_PER_VM     192u
+#define VGPU_CE_SHADOW_MAX_PER_PF     384u
 #define VGPU_CE_SHADOW_MAX_BATCH_GPES 1024u
 #define VGPU_CE_SHADOW_SLOT_COUNT     256u
 #define VGPU_CE_SHADOW_SLOT_STRIDE    0x00200000ULL
@@ -45,6 +67,7 @@ struct vgpu_ce_shadow_snap_gpe {
 	u64 pb_va;
 	u32 dw;
 	u32 rel_off_dw;
+	u32 ring_idx; /* its entry in the guest ring */
 };
 
 struct vgpu_ce_shadow_chan {
@@ -126,6 +149,10 @@ struct vgpu_ce_shadow_chan {
 	u64 staged_dirty_pages[32];
 	u32 staged_dirty_cnt;
 	bool staged_dirty_full;
+	u32 staged_dirty_why; /* BIT(VGPU_PT_FULL_*) while staged_dirty_full */
+
+	struct vgpu_ce_exact ex_next; /* batch being submitted */
+	struct vgpu_ce_exact ex_live; /* valid while the channel's ce_dirty_exact is set */
 
 	/* Firmware ownership metadata for unresolved vs confirmed-destroyed tracking. */
 	u64 owner_vm_gen;

@@ -5,6 +5,9 @@
 
 #include <linux/sort.h>
 #include "vgpu_rs_mdev_internal.h"
+#include <linux/kprobes.h>
+#include <linux/kvm_host.h>
+#include <linux/utsname.h>
 
 static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d);
 
@@ -13,6 +16,60 @@ module_param_named(gb202_bar1_ept, vgpu_gb202_bar1_ept, bool, 0444);
 MODULE_PARM_DESC(gb202_bar1_ept, "Expose sparse [8M..248M) native ReBAR EPT BAR1 on GB202 (set 0 for fully trapped BAR1 fallback; default 1)");
 
 static struct vgpu_rs_dev *g_mdev_parent_dev;
+
+void mdev_diag_hw_runlists_dev(struct vgpu_rs_dev *d);
+void mdev_diag_hw_intr_dev(struct vgpu_rs_dev *d);
+void mdev_diag_chan_progress_dev(struct vgpu_rs_dev *d);
+/* DIAG: `echo 1 > /sys/module/vgpu_rs/parameters/diag_hw` dumps PTOP/runlist/CHRAM,
+ * interrupt leaves and per-channel progress (read-only). */
+static int diag_hw_set(const char *val, const struct kernel_param *kp)
+{
+	struct vgpu_rs_dev *d = READ_ONCE(g_mdev_parent_dev);
+
+	if (d) {
+		mdev_diag_hw_runlists_dev(d);
+		mdev_diag_hw_intr_dev(d);
+		mdev_diag_chan_progress_dev(d);
+	}
+	return 0;
+}
+static const struct kernel_param_ops diag_hw_ops = { .set = diag_hw_set };
+module_param_cb(diag_hw, &diag_hw_ops, NULL, 0200);
+
+void mdev_poke_rl9_dev(struct vgpu_rs_dev *d);
+/* TEST: `echo 1 > /sys/module/vgpu_rs/parameters/poke_rl9` enables bit9 (RUNLIST_PREEMPT_COMPLETE)
+ * in NV_RUNLIST_INTR_0 enable + acks latched bit8/9 (writes HW, reversible experiment). */
+static int poke_rl9_set(const char *val, const struct kernel_param *kp)
+{
+	struct vgpu_rs_dev *d = READ_ONCE(g_mdev_parent_dev);
+
+	if (d)
+		mdev_poke_rl9_dev(d);
+	return 0;
+}
+static const struct kernel_param_ops poke_rl9_ops = { .set = poke_rl9_set };
+module_param_cb(poke_rl9, &poke_rl9_ops, NULL, 0200);
+void mdev_diag_walk_va_dev(struct vgpu_rs_dev *d, u64 va);
+/* DIAG: `echo 0x40b3000 > /sys/module/vgpu_rs/parameters/walk_va` walks that VA in
+ * every active channel's guest page tables and host mirror (read-only). */
+static int walk_va_set(const char *val, const struct kernel_param *kp)
+{
+	struct vgpu_rs_dev *d = READ_ONCE(g_mdev_parent_dev);
+	u64 va;
+
+	if (kstrtoull(val, 0, &va))
+		return -EINVAL;
+	if (d)
+		mdev_diag_walk_va_dev(d, va);
+	return 0;
+}
+static const struct kernel_param_ops walk_va_ops = { .set = walk_va_set };
+module_param_cb(walk_va, &walk_va_ops, NULL, 0200);
+struct vgpu_rs_dev *mdev_diag_parent_dev(void);
+struct vgpu_rs_dev *mdev_diag_parent_dev(void)
+{
+	return READ_ONCE(g_mdev_parent_dev);
+}
 /* -------------------------------------------------------------------------
  * mdev type definitions (1/2/4/8 GiB real VRAM slices, bounded by FbHeap)
  * ------------------------------------------------------------------------- */
@@ -77,6 +134,202 @@ static bool mdev_msix_vec_masked_locked(const struct vgpu_rs_mdev *m, u32 vec)
 	return false;
 }
 
+/* DIAG: the last interrupt register accesses and interrupts towards the guest, kept in a
+ * ring (irq_ring=1) and logged with irq_state_dump. Kinds: R/W register access, I signalled,
+ * M held back because the vector was masked, N no eventfd. */
+static bool irq_ring;
+module_param(irq_ring, bool, 0644);
+MODULE_PARM_DESC(irq_ring, "Record guest interrupt register accesses and raised interrupts for irq_state_dump (debug, default off)");
+static DEFINE_SPINLOCK(irq_ring_lock);
+static struct { u64 t; u32 off; u32 val; u8 vm; char kind; } irq_ring_ent[512];
+static u32 irq_ring_n;
+
+/*
+ * lat_probe: where does the time go between one completed batch and the next submission?
+ * Per interrupt raised to the guest, four intervals (read lat_stats, write to reset):
+ *   deliver   interrupt raised -> first interrupt-register access by the guest's handler
+ *   handler   first -> last interrupt-register access of that handler run (trapped accesses)
+ *   resubmit  last access -> the guest's next doorbell
+ *   gpu       doorbell -> the next interrupt raised (GPU work + the host noticing it)
+ * Logging only: nothing the guest sees changes. One guest at a time (the first to use it).
+ */
+static bool lat_probe;
+module_param(lat_probe, bool, 0644);
+MODULE_PARM_DESC(lat_probe, "time the interrupt -> handler -> next doorbell path (debug, default off)");
+#define LAT_NB 14
+static DEFINE_SPINLOCK(lat_lock);
+static struct { u64 n, sum, max, b[LAT_NB]; } lat_h[6];
+static u64 lat_run_maxgap;
+/* where the long gaps inside a handler run sit: (previous access, next access) */
+static struct { u32 key; u64 n, sum, slow; } lat_pair[24];
+static u32 lat_prev_key;
+static u64 lat_prev_slow;
+atomic64_t vgpu_lat_slow_ops;
+static u64 lat_t_inj, lat_t_first, lat_t_last, lat_t_db, lat_acc, lat_acc_n, lat_irq_n, lat_db_n;
+static u32 lat_cur_acc;
+static u8 lat_vm;
+
+static void lat_add(int k, u64 ns)
+{
+	u64 us;
+	int i;
+
+	if ((s64)ns < 0)
+		ns = 0; /* two notes raced for the lock: order is not meaningful below that */
+	us = ns / 1000ULL;
+	i = us ? min_t(int, fls64(us), LAT_NB - 1) : 0;
+
+	lat_h[k].n++; lat_h[k].sum += ns; lat_h[k].b[i]++;
+	if (ns > lat_h[k].max)
+		lat_h[k].max = ns;
+}
+
+/* kind: 'I' interrupt raised, 'R'/'W' guest interrupt-register access, 'D' doorbell */
+void mdev_lat_note(struct vgpu_rs_mdev *m, char kind, u32 off)
+{
+	unsigned long flags;
+	u64 now;
+
+	if (!READ_ONCE(lat_probe))
+		return;
+	spin_lock_irqsave(&lat_lock, flags);
+	now = ktime_get_ns();
+	if (!lat_vm)
+		lat_vm = (u8)m->vm_id;
+	if (lat_vm != (u8)m->vm_id)
+		goto out;
+	if (kind == 'I') {
+		lat_irq_n++;
+		if (lat_t_inj && !lat_t_first)
+			goto out; /* raised again before the handler ran: keep the first */
+		if (lat_t_first) { /* an earlier handler run with no doorbell after it */
+			lat_add(1, lat_t_last - lat_t_first);
+			lat_add(5, lat_run_maxgap); lat_run_maxgap = 0;
+			lat_acc += lat_cur_acc; lat_acc_n++;
+		}
+		if (lat_t_db)
+			lat_add(3, now - lat_t_db);
+		lat_t_inj = now; lat_t_first = 0; lat_t_last = 0; lat_t_db = 0; lat_cur_acc = 0;
+	} else if (kind == 'D') {
+		lat_db_n++;
+		if (lat_t_first) {
+			lat_add(1, lat_t_last - lat_t_first);
+			lat_add(5, lat_run_maxgap); lat_run_maxgap = 0;
+			lat_add(2, now - lat_t_last);
+			lat_acc += lat_cur_acc; lat_acc_n++;
+			lat_t_inj = 0; lat_t_first = 0; lat_t_last = 0; lat_cur_acc = 0;
+		}
+		lat_t_db = now;
+	} else if (lat_t_inj) {
+		if (!lat_t_first) {
+			lat_t_first = now;
+			lat_add(0, now - lat_t_inj);
+		} else {
+			u64 gap = now - lat_t_last;
+
+			lat_add(4, gap);
+			if (gap > lat_run_maxgap)
+				lat_run_maxgap = gap;
+			if (gap >= 32000ULL) {
+				u32 key = (lat_prev_key << 16) | (kind == 'W' ? 0x8000u : 0u) | (off & 0xfffu), i;
+
+				for (i = 0; i < ARRAY_SIZE(lat_pair); i++)
+					if (!lat_pair[i].n || lat_pair[i].key == key) {
+						lat_pair[i].key = key; lat_pair[i].n++; lat_pair[i].sum += gap;
+						lat_pair[i].slow += (u64)atomic64_read(&vgpu_lat_slow_ops) - lat_prev_slow;
+						break;
+					}
+			}
+		}
+		lat_prev_key = (kind == 'W' ? 0x8000u : 0u) | (off & 0xfffu);
+		lat_prev_slow = (u64)atomic64_read(&vgpu_lat_slow_ops);
+		lat_t_last = now; lat_cur_acc++;
+	}
+out:
+	spin_unlock_irqrestore(&lat_lock, flags);
+}
+
+static int lat_stats_get(char *buf, const struct kernel_param *kp)
+{
+	static const char * const nm[6] = { "deliver", "handler", "resubmit", "gpu", "gap", "maxgap" };
+	unsigned long flags;
+	int k, i, n = 0;
+
+	spin_lock_irqsave(&lat_lock, flags);
+	n += scnprintf(buf + n, PAGE_SIZE - n, "vm=%u interrupts=%llu doorbells=%llu handler_runs=%llu accesses_per_run=%llu.%llu\n",
+		       lat_vm, lat_irq_n, lat_db_n, lat_acc_n, lat_acc_n ? lat_acc / lat_acc_n : 0,
+		       lat_acc_n ? (lat_acc * 10 / lat_acc_n) % 10 : 0);
+	for (k = 0; k < 6; k++) {
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%-8s n=%llu avg_us=%llu max_us=%llu total_ms=%llu | us<1,2,4,..:",
+			       nm[k], lat_h[k].n, lat_h[k].n ? lat_h[k].sum / lat_h[k].n / 1000 : 0,
+			       lat_h[k].max / 1000, lat_h[k].sum / 1000000);
+		for (i = 0; i < LAT_NB; i++)
+			n += scnprintf(buf + n, PAGE_SIZE - n, " %llu", lat_h[k].b[i]);
+		n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
+	}
+	for (i = 0; i < (int)ARRAY_SIZE(lat_pair) && lat_pair[i].n; i++)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "pause %c0x%03x -> %c0x%03x n=%llu avg_us=%llu slow_ops_in_gap=%llu\n",
+			       (lat_pair[i].key & 0x80000000u) ? 'W' : 'R', (lat_pair[i].key >> 16) & 0xfffu,
+			       (lat_pair[i].key & 0x8000u) ? 'W' : 'R', lat_pair[i].key & 0xfffu,
+			       lat_pair[i].n, lat_pair[i].sum / lat_pair[i].n / 1000, lat_pair[i].slow);
+	spin_unlock_irqrestore(&lat_lock, flags);
+	return n;
+}
+
+static int lat_stats_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&lat_lock, flags);
+	memset(lat_h, 0, sizeof(lat_h));
+	lat_t_inj = lat_t_first = lat_t_last = lat_t_db = lat_acc = lat_acc_n = lat_irq_n = lat_db_n = 0;
+	lat_cur_acc = 0; lat_vm = 0; lat_run_maxgap = 0; memset(lat_pair, 0, sizeof(lat_pair));
+	spin_unlock_irqrestore(&lat_lock, flags);
+	return 0;
+}
+static const struct kernel_param_ops lat_stats_ops = { .get = lat_stats_get, .set = lat_stats_set };
+module_param_cb(lat_stats, &lat_stats_ops, NULL, 0644);
+
+void mdev_irq_ring_note(struct vgpu_rs_mdev *m, char kind, u32 off, u32 val)
+{
+	unsigned long flags;
+	u32 i;
+
+	if (kind == 'I' || kind == 'R' || kind == 'W')
+		mdev_lat_note(m, kind, off);
+	if (!READ_ONCE(irq_ring))
+		return;
+	spin_lock_irqsave(&irq_ring_lock, flags);
+	i = irq_ring_n++ % ARRAY_SIZE(irq_ring_ent);
+	irq_ring_ent[i].t = ktime_get_ns();
+	irq_ring_ent[i].off = off;
+	irq_ring_ent[i].val = val;
+	irq_ring_ent[i].vm = (u8)m->vm_id;
+	irq_ring_ent[i].kind = kind;
+	spin_unlock_irqrestore(&irq_ring_lock, flags);
+}
+
+void mdev_irq_ring_dump(struct vgpu_rs_mdev *m)
+{
+	u64 now = ktime_get_ns();
+	u32 n = READ_ONCE(irq_ring_n), i;
+
+	if (!READ_ONCE(irq_ring))
+		return;
+	for (i = n > 200u ? n - 200u : 0u; i != n; i++) {
+		u32 k = i % ARRAY_SIZE(irq_ring_ent);
+
+		if (irq_ring_ent[k].vm == (u8)m->vm_id)
+			pr_info("vgpu_rs[vm%u]: IRQRING -%llu us %c %06x %08x\n", m->vm_id,
+				(now - irq_ring_ent[k].t) / 1000u, irq_ring_ent[k].kind,
+				irq_ring_ent[k].off, irq_ring_ent[k].val);
+	}
+}
+
+static bool irq_trace;
+module_param(irq_trace, bool, 0644);
+MODULE_PARM_DESC(irq_trace, "Log every interrupt raised to the guest, with its caller (debug)");
+
 void mdev_msix_flush_pending(struct vgpu_rs_mdev *m)
 {
 	unsigned long flags;
@@ -95,7 +348,10 @@ void mdev_msix_flush_pending(struct vgpu_rs_mdev *m)
 			if (!efd)
 				continue;
 			m->msix_pba &= ~BIT_ULL(v);
+			if (READ_ONCE(irq_trace))
+				pr_info("vgpu_rs[vm%u]: TRACE irq pending vec=%u delivered on unmask\n", m->vm_id, v);
 			eventfd_signal(efd);
+			mdev_irq_ring_note(m, 'I', v, 1u);
 		}
 	}
 	spin_unlock_irqrestore(&m->irq_lock, flags);
@@ -103,6 +359,10 @@ void mdev_msix_flush_pending(struct vgpu_rs_mdev *m)
 
 void mdev_inject_irq(struct vgpu_rs_mdev *m, u32 vector)
 {
+	if (READ_ONCE(irq_trace))
+		pr_info("vgpu_rs[vm%u]: TRACE irq vec=%u from %pS\n", m->vm_id, vector,
+			__builtin_return_address(0));
+	{
 	unsigned long flags;
 	struct eventfd_ctx *efd = NULL;
 	u32 max_irqs = mdev_max_irqs(m);
@@ -114,6 +374,7 @@ void mdev_inject_irq(struct vgpu_rs_mdev *m, u32 vector)
 			if (target < max_irqs)
 				m->msix_pba |= BIT_ULL(target);
 			spin_unlock_irqrestore(&m->irq_lock, flags);
+			mdev_irq_ring_note(m, 'M', target, 0u);
 			return;
 		}
 		if (target < max_irqs && m->msix_efds[target])
@@ -126,6 +387,8 @@ void mdev_inject_irq(struct vgpu_rs_mdev *m, u32 vector)
 	if (efd)
 		eventfd_signal(efd);
 	spin_unlock_irqrestore(&m->irq_lock, flags);
+	mdev_irq_ring_note(m, efd ? 'I' : 'N', vector, 0u);
+	}
 }
 
 static void mdev_clear_irqs(struct vgpu_rs_mdev *m)
@@ -403,6 +666,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		mdev_pt_free_shadow_root(d, pt);
 		if (pt->cpu)
 			dma_free_coherent(&d->pdev->dev, 4096, pt->cpu, pt->dma);
+		mdev_pt_free_parents(pt);
 		kfree(pt->gcopy);
 		kfree(pt);
 	}
@@ -429,15 +693,20 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	}
 	m->pt_node_count = 0;
 	m->has_sys_pt = false;
+	if (m->pt_page_map)
+		bitmap_zero(m->pt_page_map, m->pt_page_map_bits);
 	smp_store_release(&m->bar1_has_pt_overlap, false);
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
+	mdev_bar_exact_reset(m);
+	WRITE_ONCE(m->bar1_written_any, true);
 	{
 		unsigned long dflags;
 		spin_lock_irqsave(&m->dirty_pt_lock, dflags);
 		m->dirty_pt_cnt = 0;
 		m->pt_full_resync = true;
+		m->pt_full_why |= BIT(VGPU_PT_FULL_RESET);
 		spin_unlock_irqrestore(&m->dirty_pt_lock, dflags);
 	}
 	atomic_inc(&m->va_tlb_gen);
@@ -731,7 +1000,7 @@ static struct vgpu_pin_entry *mdev_pin_rb_first_overlap_locked(struct vgpu_rs_md
 	return best;
 }
 
-static bool mdev_pin_rb_overlaps_locked(struct vgpu_rs_mdev *m, u64 lo, u64 hi)
+static bool __maybe_unused mdev_pin_rb_overlaps_locked(struct vgpu_rs_mdev *m, u64 lo, u64 hi)
 {
 	return mdev_pin_rb_first_overlap_locked(m, lo, hi) != NULL;
 }
@@ -1002,6 +1271,21 @@ int mdev_pin_gpa_alloc(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma)
 	return mdev_pin_gpa_ex(m, gpa, out_dma, NULL, true);
 }
 
+/* Contiguous buffers of all VMs: handed out for guest descriptors ("bounce"), of
+ * those owned by a channel, and every buffer given back (also inst/ramfc). */
+static atomic64_t contig_bounce, contig_owned, contig_freed;
+static uint contig_in_use;
+static int contig_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "in_use=%u max=%u bounce=%lld bounce_owned=%lld freed=%lld\n",
+			  READ_ONCE(contig_in_use), VGPU_MDEV_MAX_CONTIG_BUFS,
+			  (long long)atomic64_read(&contig_bounce),
+			  (long long)atomic64_read(&contig_owned),
+			  (long long)atomic64_read(&contig_freed));
+}
+static const struct kernel_param_ops contig_stats_ops = { .get = contig_stats_get };
+module_param_cb(contig_stats, &contig_stats_ops, NULL, 0444);
+
 int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma)
 {
 	struct vgpu_rs_dev *d = m ? m->parent : NULL;
@@ -1048,10 +1332,46 @@ int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma
 	}
 	list_add_tail(&ce->lnode, &m->contig_list);
 	m->contig_buf_count++;
+	WRITE_ONCE(contig_in_use, m->contig_buf_count);
 	m->rpc_alloc_host_inst_dma[m->rpc_alloc_host_inst_cnt++] = (u64)dma;
 	mutex_unlock(&m->pin_lock);
 	*out_dma = (u64)dma;
 	return 0;
+}
+
+/* Move a channel's bounce buffers to a list of buffers to free. Returns the new count. */
+u32 mdev_chan_take_bounce(struct vgpu_guest_chan *ch, u64 *dmas, u32 cnt, u32 cap)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(ch->bounce_dma); i++) {
+		if (ch->bounce_dma[i] && cnt < cap)
+			dmas[cnt++] = (u64)ch->bounce_dma[i];
+		ch->bounce_dma[i] = 0;
+	}
+	return cnt;
+}
+
+/* Collect the buffers of a freed channel group (ho = 0: all groups of the client). */
+u32 mdev_take_tsg_bounce(struct vgpu_rs_mdev *m, u32 hc, u32 ho, u64 *dmas, u32 cnt, u32 cap)
+{
+	struct vgpu_contig_entry *ce;
+
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry(ce, &m->contig_list, lnode) {
+		if (!ce->tsg_ho || ce->tsg_hc != hc || (ho && ce->tsg_ho != ho) || cnt >= cap)
+			continue;
+		dmas[cnt++] = (u64)ce->dma;
+		ce->tsg_hc = 0;
+		ce->tsg_ho = 0;
+	}
+	mutex_unlock(&m->pin_lock);
+	return cnt;
+}
+
+void mdev_note_bounce_owned(u32 n)
+{
+	atomic64_add(n, &contig_owned);
 }
 
 void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma)
@@ -1067,12 +1387,14 @@ void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma)
 			list_del(&ce->lnode);
 			if (m->contig_buf_count > 0u)
 				m->contig_buf_count--;
+			WRITE_ONCE(contig_in_use, m->contig_buf_count);
 			found = ce;
 			break;
 		}
 	}
 	mutex_unlock(&m->pin_lock);
 	if (found) {
+		atomic64_inc(&contig_freed);
 		dma_free_coherent(&d->pdev->dev, found->size, found->cpu, found->dma);
 		kfree(found);
 	}
@@ -1133,6 +1455,7 @@ static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev
 	}
 	list_add_tail(&ce->lnode, &m->contig_list);
 	m->contig_buf_count++;
+	WRITE_ONCE(contig_in_use, m->contig_buf_count);
 	mutex_unlock(&m->pin_lock);
 	return ce;
 }
@@ -1178,11 +1501,17 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 			mutex_unlock(&m->pin_lock);
 			return 0;
 		}
+		pr_info_ratelimited("vgpu_rs[vm%u]: DIAG span %s iova=0x%llx np=%u\n", m->vm_id, "run-partial", first_pg, npages);
 		mutex_unlock(&m->pin_lock);
 		return -EAGAIN;
 	}
-	if (mdev_run_rb_overlaps_locked(m, first_pg, span_end) ||
-	    mdev_pin_rb_overlaps_locked(m, first_pg, span_end)) {
+	/* Overlap with existing 4 KiB pin_rb entries is allowed: VFIO refcounts
+	 * pins per page, the span gets its own pin + IOVA, and vgpu_vfio_dma_unmap
+	 * walks pin_rb and run_rb independently (the 2 MiB lazy-run path already
+	 * coexists with 4 KiB pins). Refusing it made guest CONTIGUOUS sysmem
+	 * ALLOC_MEMORY fail on pages touched earlier by single-page pins. */
+	if (mdev_run_rb_overlaps_locked(m, first_pg, span_end)) {
+		pr_info_ratelimited("vgpu_rs[vm%u]: DIAG span overlap-run iova=0x%llx np=%u\n", m->vm_id, first_pg, npages);
 		mutex_unlock(&m->pin_lock);
 		return -EAGAIN;
 	}
@@ -1203,15 +1532,19 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 			break;
 		pinned += (u32)rc;
 	}
-	if (pinned != npages)
+	if (pinned != npages) {
+		pr_info_ratelimited("vgpu_rs[vm%u]: DIAG span %s iova=0x%llx np=%u\n", m->vm_id, "vfio_pin", first_pg, npages);
 		goto err_unpin;
+	}
 	while (drv_pinned < npages) {
 		if (mdev_acquire_drv_dma_pin(pages[drv_pinned]) != 0)
 			break;
 		drv_pinned++;
 	}
-	if (drv_pinned != npages)
+	if (drv_pinned != npages) {
+		pr_info_ratelimited("vgpu_rs[vm%u]: DIAG span %s iova=0x%llx np=%u\n", m->vm_id, "drv_pin", first_pg, npages);
 		goto err_unpin;
+	}
 	re = kzalloc(sizeof(*re), GFP_KERNEL);
 	if (!re)
 		goto err_unpin;
@@ -1223,6 +1556,7 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 	}
 	rc = dma_map_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
 	if (rc) {
+		pr_info_ratelimited("vgpu_rs[vm%u]: DIAG span %s iova=0x%llx np=%u\n", m->vm_id, "dma_map", first_pg, npages);
 		sg_free_table(&re->sgt);
 		kfree(re);
 		goto err_unpin;
@@ -1230,6 +1564,10 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 	dma = sg_dma_address(re->sgt.sgl);
 	if (re->sgt.nents != 1 || sg_dma_len(re->sgt.sgl) != span_bytes ||
 	    ((u64)dma & 0xfffULL) != 0ULL || ((u64)dma >> 56) != 0ULL) {
+		pr_info_ratelimited("vgpu_rs[vm%u]: DIAG span nents=%u orig_nents=%u dma=0x%llx len=0x%x want=0x%llx maxseg=0x%x iova=0x%llx\n",
+				    m->vm_id, re->sgt.nents, re->sgt.orig_nents, (u64)dma,
+				    sg_dma_len(re->sgt.sgl), span_bytes,
+				    dma_get_max_seg_size(&d->pdev->dev), first_pg);
 		dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
 		sg_free_table(&re->sgt);
 		kfree(re);
@@ -1289,6 +1627,10 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 	 * same guest RAM pages with zero disconnected bounce buffer! */
 	if (npages > 1ULL && npages <= 16384ULL) {
 		rc = mdev_pin_span_iommu(m, first_pg, (u32)npages, record_alloc, &hpa0);
+		if (rc)
+			pr_info_ratelimited("vgpu_rs[vm%u]: DIAG %s span_iommu gpa=0x%llx npages=%llu rc=%d is_mem=%d\n",
+					    m->vm_id, tag ? tag : "-", gpa, npages, rc,
+					    (int)READ_ONCE(m->rpc_alloc_is_mem));
 		if (rc == 0) {
 			*out_dma = hpa0 + pg_off;
 			return 0;
@@ -1299,8 +1641,10 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 
 	/* Pin every page in the exact [first_pg .. last_pg] interval (Astra #10). */
 	rc = mdev_pin_gpa_ex(m, first_pg, &hpa0, NULL, record_alloc);
-	if (rc)
+	if (rc) {
+		pr_info_ratelimited("vgpu_rs[vm%u]: DIAG %s pin_gpa_ex first rc=%d\n", m->vm_id, tag ? tag : "-", rc);
 		return rc;
+	}
 	for (p = 1ULL; p < npages; p++) {
 		u64 hpa = 0;
 		rc = mdev_pin_gpa_ex(m, first_pg + (p << 12), &hpa, NULL, record_alloc);
@@ -1309,6 +1653,10 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 		if (hpa != hpa0 + (p << 12))
 			contig = false;
 	}
+	if (!contig)
+		pr_info_ratelimited("vgpu_rs[vm%u]: DIAG %s per-page pin non-contig gpa=0x%llx npages=%llu is_mem=%d\n",
+				    m->vm_id, tag ? tag : "-", gpa, npages,
+				    (int)READ_ONCE(m->rpc_alloc_is_mem));
 	if (!contig) {
 		struct vgpu_contig_entry *ce;
 		if (size > (64ULL << 20) || !tag ||
@@ -1330,6 +1678,19 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 			mdev_free_contig_by_dma(m, ce_dma);
 			return -EIO;
 		}
+		/* Remember it for the ALLOC being handled: the new channel takes it over
+		 * and gives it back when it is freed. */
+		atomic64_inc(&contig_bounce);
+		mutex_lock(&m->pin_lock);
+		if (record_alloc && m->rpc_alloc_inflight &&
+		    m->rpc_alloc_bounce_cnt < ARRAY_SIZE(m->rpc_alloc_bounce_dma))
+			m->rpc_alloc_bounce_dma[m->rpc_alloc_bounce_cnt++] = (u64)ce->dma;
+		else if (m->rpc_tsg_ho && strcmp(tag, "rpc") == 0) {
+			ce->tsg_hc = m->rpc_tsg_hc;
+			ce->tsg_ho = m->rpc_tsg_ho;
+			atomic64_inc(&contig_owned);
+		}
+		mutex_unlock(&m->pin_lock);
 		*out_dma = (u64)ce->dma;
 		return 0;
 	}
@@ -1400,6 +1761,9 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 	/* Drop chan_lock while GSP-RM frees host root clients (admission is already
 	 * closed and all in-flight doorbells drained). */
 	freed_ok = guest_free_all_root_clients(m);
+	/* Every event the old clients caused was read from the GSP queue before the
+	 * last FREE reply, so after this none of them can reach the next driver. */
+	mdev_events_clear(m);
 
 	mutex_lock(&m->chan_lock);
 	if (m->rel_fsm) {
@@ -1455,6 +1819,15 @@ static int vgpu_vfio_init(struct vfio_device *vdev)
 	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
 
 	INIT_WORK(&m->shadow_rescan_work, mdev_shadow_rescan_work_fn);
+	{
+		u32 i;
+
+		for (i = 0; i < ARRAY_SIZE(m->db_slot); i++) {
+			INIT_WORK(&m->db_slot[i].w, mdev_db_work_fn);
+			m->db_slot[i].m = m;
+		}
+	}
+	spin_lock_init(&m->db_q_lock);
 	return 0;
 }
 
@@ -1474,6 +1847,17 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	m->fence_q = NULL;
 	kvfree(m->bar1_scratch);
 	m->bar1_scratch = NULL;
+	kvfree(m->ce_seg_trace);
+	m->ce_seg_trace = NULL;
+	mdev_exact_free_all(m);
+	kvfree(m->bar1_copy);
+	m->bar1_copy = NULL;
+	kvfree(m->bar1_4k_exact);
+	m->bar1_4k_exact = NULL;
+	kvfree(m->pt_page_map);
+	m->pt_page_map = NULL;
+	kvfree(m->bar_pt_exact);
+	m->bar_pt_exact = NULL;
 	kvfree(m->vas_scratch);
 	m->vas_scratch = NULL;
 	kvfree(m->ce_batch_state);
@@ -1606,8 +1990,10 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 	list_for_each_entry(pt, &m->pt_list, lnode) {
 		if (pt->cpu)
 			memset(pt->cpu, 0, 4096);
-		pt->dirty = true;
+		pt->dirty = true; pt->dr_part = false;
 		pt->child_dirty = true;
+		pt->cd_exact = true;
+		pt->alias_chk = false;
 		pt->hash_valid = false;
 	}
 	WRITE_ONCE(m->pt_mirror_gen, m->pt_mirror_gen + 1ULL);
@@ -1627,7 +2013,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
 		m->teardown_quarantined = true;
 	}
-	mdev_mark_pt_full_resync(m);
+	mdev_mark_pt_full_resync(m, BIT(VGPU_PT_FULL_RESET));
 
 	return bar1_wr_ok && flush_ok &&
 	       !READ_ONCE(d->pf_fatal_reset) &&
@@ -1821,10 +2207,12 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 			pt->hdma_min = U64_MAX;
 			pt->hdma_max = 0ULL;
 			pt->gcopy_valid = false;
-			pt->dirty = true;
+			pt->dirty = true; pt->dr_part = false;
 			pt->child_dirty = true;
+			pt->cd_exact = true;
+			pt->alias_chk = false;
 			pt->hash_valid = false;
-			mdev_propagate_child_dirty(pt);
+			mdev_propagate_child_dirty(m, pt);
 			if ((glvl >= 1u && glvl <= 3u) || glvl == 6u)
 				cleared_upper_dir = true;
 			cleared_ptes++;
@@ -1858,9 +2246,10 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 				}
 			}
 			if (touched) {
-				pt->dirty = true;
+				pt->dirty = true; pt->dr_part = false;
+				pt->alias_chk = false;
 				pt->hash_valid = false;
-				mdev_propagate_child_dirty(pt);
+				mdev_propagate_child_dirty(m, pt);
 			}
 		} else if (glvl == 0u) {
 			u32 idx;
@@ -1884,9 +2273,10 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 				}
 			}
 			if (touched) {
-				pt->dirty = true;
+				pt->dirty = true; pt->dr_part = false;
+				pt->alias_chk = false;
 				pt->hash_valid = false;
-				mdev_propagate_child_dirty(pt);
+				mdev_propagate_child_dirty(m, pt);
 			}
 		}
 	}
@@ -2134,6 +2524,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 			mdev_pt_free_shadow_root(d, pt);
 			if (pt->cpu)
 				dma_free_coherent(&d->pdev->dev, 4096, pt->cpu, pt->dma);
+			mdev_pt_free_parents(pt);
 			kfree(pt->gcopy);
 			kfree(pt);
 		} else if (owner_ok) {
@@ -2144,6 +2535,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 				pt->vas_node_cap = 0;
 				pt->vas_clean = false;
 			}
+			mdev_pt_free_parents(pt);
 			mdev_quarantine_pt_entry(pt);
 		}
 	}
@@ -2188,15 +2580,20 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	}
 	m->pt_node_count = 0;
 	m->has_sys_pt = false;
+	if (m->pt_page_map)
+		bitmap_zero(m->pt_page_map, m->pt_page_map_bits);
 	smp_store_release(&m->bar1_has_pt_overlap, false);
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
+	mdev_bar_exact_reset(m);
+	WRITE_ONCE(m->bar1_written_any, true);
 	{
 		unsigned long dflags;
 		spin_lock_irqsave(&m->dirty_pt_lock, dflags);
 		m->dirty_pt_cnt = 0;
 		m->pt_full_resync = true;
+		m->pt_full_why |= BIT(VGPU_PT_FULL_RESET);
 		spin_unlock_irqrestore(&m->dirty_pt_lock, dflags);
 	}
 	atomic_inc(&m->va_tlb_gen);
@@ -2301,14 +2698,18 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
 
 	if (atomic_dec_and_test(&m->open_count)) {
+		mdev_intr_fast_drop(m, "close");
 		mutex_lock(&m->chan_lock);
 		WRITE_ONCE(m->rescan_work_stop, true);
 		mutex_unlock(&m->chan_lock);
 		cancel_work_sync(&m->shadow_rescan_work);
+		mdev_db_cancel_all(m);
 		if (m->gsp_thread) {
 			kthread_stop(m->gsp_thread);
 			m->gsp_thread = NULL;
 		}
+		/* Also here: a quarantined quiesce returns before it clears them. */
+		mdev_events_clear(m);
 		if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_FORCE_QUARANTINE_CLOSE) ||
 		    vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_ROOT_FREE_FAIL) ||
 		    vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_MMU_FLUSH_FAIL) ||
@@ -2352,6 +2753,282 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 	}
 }
 
+/* mmio_hist (debug): guest BAR0/BAR3 reads per address, to find driver poll
+ * loops that wait on a value we never return. Write anything to reset (and arm),
+ * read for the top 25. Off until first written. */
+static bool mh_on;
+static DEFINE_SPINLOCK(mh_lock);
+static struct { u32 key; u32 last; u64 n; } mh_tab[4096];
+static atomic64_t mh_drop = ATOMIC64_INIT(0);
+
+static void mh_note(u32 region, u64 off, const u8 *val, size_t len)
+{
+	unsigned long flags;
+	u32 key = (region << 28) | (u32)(off & 0x0fffffffu), h = (key * 2654435761u) >> 20, i, v = 0;
+
+	if (!READ_ONCE(mh_on))
+		return;
+	memcpy(&v, val, min_t(size_t, len, 4));
+	spin_lock_irqsave(&mh_lock, flags);
+	for (i = 0; i < 64u; i++) {
+		u32 k = (h + i) & 4095u;
+
+		if (!mh_tab[k].n || mh_tab[k].key == key) {
+			mh_tab[k].key = key;
+			mh_tab[k].last = v;
+			mh_tab[k].n++;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&mh_lock, flags);
+	if (i == 64u)
+		atomic64_inc(&mh_drop);
+}
+
+static int mh_get(char *buf, const struct kernel_param *kp)
+{
+	static u8 used[4096];
+	unsigned long flags;
+	int n = 0, r;
+
+	spin_lock_irqsave(&mh_lock, flags);
+	memset(used, 0, sizeof(used));
+	for (r = 0; r < 25; r++) {
+		u32 i, best = 4096;
+
+		for (i = 0; i < 4096u; i++)
+			if (!used[i] && mh_tab[i].n && (best == 4096 || mh_tab[i].n > mh_tab[best].n))
+				best = i;
+		if (best == 4096)
+			break;
+		used[best] = 1;
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%s+0x%07x n=%llu last=0x%08x\n",
+			       (mh_tab[best].key >> 28) == VFIO_PCI_BAR0_REGION_INDEX ? "bar0" : "bar3",
+			       mh_tab[best].key & 0x0fffffffu, mh_tab[best].n, mh_tab[best].last);
+	}
+	spin_unlock_irqrestore(&mh_lock, flags);
+	n += scnprintf(buf + n, PAGE_SIZE - n, "dropped %lld\n", (long long)atomic64_read(&mh_drop));
+	return n;
+}
+
+static int mh_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mh_lock, flags);
+	memset(mh_tab, 0, sizeof(mh_tab));
+	spin_unlock_irqrestore(&mh_lock, flags);
+	atomic64_set(&mh_drop, 0);
+	WRITE_ONCE(mh_on, val[0] != '0');
+	return 0;
+}
+static const struct kernel_param_ops mh_ops = { .get = mh_get, .set = mh_set };
+module_param_cb(mmio_hist, &mh_ops, NULL, 0644);
+
+/*
+ * intr_fast (DESIGN-FAST-INTR-REGS.md, option A): serve the guest's interrupt-register page
+ * (BAR0 0xb81000..0xb81fff) from inside KVM instead of through QEMU. The Windows driver's
+ * interrupt handler makes 15-16 accesses there per interrupt; through QEMU each costs about
+ * 16 us, in the kernel about 2 us. The accesses run the same mdev_bar0_read/write as before,
+ * only the route changes.
+ *
+ * KVM does not export kvm_io_bus_register_dev(), so it is looked up by name, and only on a
+ * kernel release this was tested on. The device is registered lazily (first slow-path access
+ * to the page, BAR0 known and memory decoding on) and removed on VFIO close and on any config
+ * write that can move BAR0. vfio holds the kvm reference from open to after close_device, so
+ * the device never outlives the VM. The mechanism was tested in a small stand-alone module first.
+ * Default off: with intr_fast=0 nothing is looked up or registered.
+ */
+static bool intr_fast;
+module_param(intr_fast, bool, 0644);
+MODULE_PARM_DESC(intr_fast, "serve guest interrupt registers in-kernel via a KVM MMIO device (default 0)");
+static const char * const if_tested_releases[] = { "7.0.14-31-pve" };
+static DEFINE_MUTEX(if_lock);
+static int (*if_register)(struct kvm *, enum kvm_bus, gpa_t, int, struct kvm_io_device *);
+static int (*if_unregister)(struct kvm *, enum kvm_bus, struct kvm_io_device *);
+static int if_lookup_state; /* 0 not tried, 1 ok, -1 failed */
+static atomic64_t if_reads, if_writes, if_other, if_reg, if_unreg, if_fail;
+static atomic64_t if_ns;
+static atomic64_t if_try, if_no_kvm, if_no_bar, if_no_mem, if_small;
+
+static int if_noop_pre(struct kprobe *p, struct pt_regs *regs) { return 0; }
+
+static int if_lookup_locked(void)
+{
+	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name", .pre_handler = if_noop_pre };
+	unsigned long (*lookup)(const char *);
+	bool ok = false;
+	u32 i;
+
+	if (if_lookup_state)
+		return if_lookup_state;
+	if_lookup_state = -1;
+	for (i = 0; i < ARRAY_SIZE(if_tested_releases); i++)
+		ok |= !strcmp(if_tested_releases[i], utsname()->release);
+	if (!ok) {
+		pr_warn("vgpu_rs: intr_fast not tested on kernel %s; staying on the slow path\n",
+			utsname()->release);
+		return -1;
+	}
+	if (register_kprobe(&kp))
+		return -1;
+	lookup = (void *)kp.addr;
+	unregister_kprobe(&kp);
+	if (!lookup)
+		return -1;
+	if_register = (void *)lookup("kvm_io_bus_register_dev");
+	if_unregister = (void *)lookup("kvm_io_bus_unregister_dev");
+	if (!if_register || !if_unregister) {
+		pr_warn("vgpu_rs: intr_fast: KVM bus functions not found\n");
+		return -1;
+	}
+	if_lookup_state = 1;
+	return 1;
+}
+
+static bool db_fast;
+module_param(db_fast, bool, 0644);
+MODULE_PARM_DESC(db_fast, "with intr_fast: also take channel doorbell writes in-kernel (default 0)");
+static atomic64_t if_db, if_db_ns;
+
+static int if_dev_read(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t addr, int len,
+		       void *val)
+{
+	struct vgpu_fast_dev *f = container_of(dev, struct vgpu_fast_dev, dev);
+	u64 rel = addr - f->gpa, t0;
+
+	/* intr_fast=0 at run time hands every access back to QEMU: the off switch and the A/B lever */
+	if (f->off != 0x00b81000u || !READ_ONCE(intr_fast) || len != 4 || (addr & 3) || rel >= 0x1000ULL) {
+		atomic64_inc(&if_other);
+		return -EOPNOTSUPP; /* falls through to QEMU, as before */
+	}
+	t0 = ktime_get_ns();
+	mdev_bar0_read(f->m, f->off + (u32)rel, val, 4);
+	atomic64_add(ktime_get_ns() - t0, &if_ns);
+	atomic64_inc(&if_reads);
+	return 0;
+}
+
+static int if_dev_write(struct kvm_vcpu *vcpu, struct kvm_io_device *dev, gpa_t addr, int len,
+			const void *val)
+{
+	struct vgpu_fast_dev *f = container_of(dev, struct vgpu_fast_dev, dev);
+	u64 rel = addr - f->gpa, t0;
+
+	if (len != 4 || (addr & 3) || rel >= 0x1000ULL)
+		goto pass;
+	if (f->off == 0x00b81000u) {
+		if (!READ_ONCE(intr_fast))
+			goto pass;
+		t0 = ktime_get_ns();
+		mdev_bar0_write(f->m, f->off + (u32)rel, val, 4);
+		atomic64_add(ktime_get_ns() - t0, &if_ns);
+		atomic64_inc(&if_writes);
+		return 0;
+	}
+	/* doorbell pages: only the doorbell register itself, everything else stays with QEMU */
+	if (rel != 0x90ULL || !READ_ONCE(db_fast) || !READ_ONCE(intr_fast))
+		goto pass;
+	t0 = ktime_get_ns();
+	mutex_lock(&f->m->io_serial);
+	mdev_bar0_write(f->m, f->off + 0x90u, val, 4);
+	mutex_unlock(&f->m->io_serial);
+	atomic64_add(ktime_get_ns() - t0, &if_db_ns);
+	atomic64_inc(&if_db);
+	return 0;
+pass:
+	atomic64_inc(&if_other);
+	return -EOPNOTSUPP;
+}
+
+static const struct kvm_io_device_ops if_dev_ops = { .read = if_dev_read, .write = if_dev_write };
+
+/* Slow path saw an access to the page: try to move the page into KVM. Process context only. */
+static void mdev_intr_fast_try(struct vgpu_rs_mdev *m)
+{
+	static const u32 pages[3] = { 0x00b81000u, 0x00bb0000u, 0x00810000u };
+	struct kvm *kvm = m->vdev.kvm;
+	u32 bar0 = get_unaligned_le32(m->pci_cfg + 0x10) & ~0xfffu;
+	u16 cmd = get_unaligned_le16(m->pci_cfg + 0x04);
+	int rc, i;
+
+	mutex_lock(&if_lock);
+	if (m->fast_reg || m->fast_tries >= 3 || !READ_ONCE(intr_fast))
+		goto out;
+	atomic64_inc(&if_try);
+	if (!kvm) { atomic64_inc(&if_no_kvm); goto out; }
+	if (!bar0) { atomic64_inc(&if_no_bar); goto out; }
+	if (!(cmd & 0x2u)) { atomic64_inc(&if_no_mem); goto out; }
+	if (mdev_bar0_size(m) < 0x00bb1000ULL) { atomic64_inc(&if_small); goto out; }
+	m->fast_tries++;
+	if (if_lookup_locked() != 1)
+		goto out;
+	m->fast_kvm = kvm;
+	mutex_lock(&kvm->slots_lock);
+	for (i = 0; i < 3; i++) {
+		struct vgpu_fast_dev *f = &m->fast[i];
+
+		kvm_iodevice_init(&f->dev, &if_dev_ops);
+		f->m = m; f->off = pages[i]; f->gpa = (u64)bar0 + pages[i];
+		rc = if_register(kvm, KVM_MMIO_BUS, f->gpa, 0x1000, &f->dev);
+		if (rc) {
+			atomic64_inc(&if_fail);
+			pr_warn("vgpu_rs[vm%u]: intr_fast register of page 0x%x failed %d\n",
+				m->vm_id, pages[i], rc);
+			if (i == 0)
+				break;
+			continue; /* a doorbell page is optional */
+		}
+		f->reg = true;
+	}
+	mutex_unlock(&kvm->slots_lock);
+	if (!m->fast[0].reg) {
+		m->fast_kvm = NULL;
+		goto out;
+	}
+	m->fast_reg = true;
+	atomic64_inc(&if_reg);
+	pr_info("vgpu_rs[vm%u]: intr_fast on: guest 0x%llx..+0x1000 served in-kernel (doorbell pages %d %d)\n",
+		m->vm_id, m->fast[0].gpa, m->fast[1].reg, m->fast[2].reg);
+out:
+	mutex_unlock(&if_lock);
+}
+
+/* Remove the devices (VFIO close, BAR0 moved or disabled). Process context, not from a vCPU exit. */
+void mdev_intr_fast_drop(struct vgpu_rs_mdev *m, const char *why)
+{
+	int i;
+
+	mutex_lock(&if_lock);
+	if (m->fast_reg) {
+		mutex_lock(&m->fast_kvm->slots_lock);
+		for (i = 0; i < 3; i++) {
+			if (m->fast[i].reg)
+				if_unregister(m->fast_kvm, KVM_MMIO_BUS, &m->fast[i].dev);
+			m->fast[i].reg = false;
+		}
+		mutex_unlock(&m->fast_kvm->slots_lock);
+		m->fast_reg = false;
+		m->fast_kvm = NULL;
+		atomic64_inc(&if_unreg);
+		pr_info("vgpu_rs[vm%u]: intr_fast off (%s)\n", m->vm_id, why);
+	}
+	m->fast_tries = 0;
+	mutex_unlock(&if_lock);
+}
+
+static int if_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "fast_reads=%lld fast_writes=%lld passed_to_qemu=%lld registered=%lld unregistered=%lld register_failed=%lld lookup=%d tries=%lld no_kvm=%lld no_bar=%lld no_memdecode=%lld bar_small=%lld fast_ns=%lld fast_doorbells=%lld doorbell_ns=%lld\n",
+			 atomic64_read(&if_reads), atomic64_read(&if_writes), atomic64_read(&if_other),
+			 atomic64_read(&if_reg), atomic64_read(&if_unreg), atomic64_read(&if_fail),
+			 if_lookup_state, atomic64_read(&if_try), atomic64_read(&if_no_kvm),
+			 atomic64_read(&if_no_bar), atomic64_read(&if_no_mem), atomic64_read(&if_small),
+			 atomic64_read(&if_ns), atomic64_read(&if_db), atomic64_read(&if_db_ns));
+}
+static const struct kernel_param_ops if_stats_ops = { .get = if_stats_get };
+module_param_cb(intr_fast_stats, &if_stats_ops, NULL, 0444);
+
 static ssize_t vgpu_vfio_read(struct vfio_device *vdev, char __user *buf,
 			      size_t count, loff_t *ppos)
 {
@@ -2375,7 +3052,11 @@ static ssize_t vgpu_vfio_read(struct vfio_device *vdev, char __user *buf,
 		u64 bar0_sz = mdev_bar0_size(m);
 		if (off + count > bar0_sz || count > sizeof(tmp))
 			return -EINVAL;
+		if (READ_ONCE(intr_fast) && !m->fast_reg && (off & ~0xfffULL) == 0x00b81000ULL)
+			mdev_intr_fast_try(m);
+		atomic64_inc(&vgpu_lat_slow_ops);
 		mdev_bar0_read(m, (u32)off, tmp, count);
+		mh_note(region, off, tmp, count);
 		if (copy_to_user(buf, tmp, count))
 			return -EFAULT;
 		*ppos += count;
@@ -2390,6 +3071,8 @@ static ssize_t vgpu_vfio_read(struct vfio_device *vdev, char __user *buf,
 		mdev_bar_aperture_rw(m, is_bar1, off, tmp, count, false,
 				     is_bar1 ? &m->prof_bar1_ops : &m->prof_bar3_ops,
 				     is_bar1 ? &m->prof_bar1_ns : &m->prof_bar3_ns);
+		if (!is_bar1)
+			mh_note(region, off, tmp, count);
 		if (copy_to_user(buf, tmp, count))
 			return -EFAULT;
 		*ppos += count;
@@ -2425,7 +3108,20 @@ static ssize_t vgpu_vfio_write(struct vfio_device *vdev, const char __user *buf,
 			return -EINVAL;
 		if (copy_from_user(tmp, buf, count))
 			return -EFAULT;
-		mdev_bar0_write(m, (u32)off, tmp, count);
+		if (READ_ONCE(intr_fast) && !m->fast_reg && (off & ~0xfffULL) == 0x00b81000ULL)
+			mdev_intr_fast_try(m);
+		atomic64_inc(&vgpu_lat_slow_ops);
+		{
+			/* not for the config mirror page: a write there can remove the fast devices,
+			 * which waits for vCPUs that may be waiting for this lock */
+			bool ser = READ_ONCE(db_fast) && (off & ~0xfffULL) != 0x00088000ULL;
+
+			if (ser)
+				mutex_lock(&m->io_serial);
+			mdev_bar0_write(m, (u32)off, tmp, count);
+			if (ser)
+				mutex_unlock(&m->io_serial);
+		}
 		*ppos += count;
 		return count;
 	}
@@ -2436,9 +3132,17 @@ static ssize_t vgpu_vfio_write(struct vfio_device *vdev, const char __user *buf,
 			return -EINVAL;
 		if (copy_from_user(tmp, buf, count))
 			return -EFAULT;
-		mdev_bar_aperture_rw(m, is_bar1, off, tmp, count, true,
-				     is_bar1 ? &m->prof_bar1_ops : &m->prof_bar3_ops,
-				     is_bar1 ? &m->prof_bar1_ns : &m->prof_bar3_ns);
+		{
+			bool ser = READ_ONCE(db_fast);
+
+			if (ser)
+				mutex_lock(&m->io_serial);
+			mdev_bar_aperture_rw(m, is_bar1, off, tmp, count, true,
+					     is_bar1 ? &m->prof_bar1_ops : &m->prof_bar3_ops,
+					     is_bar1 ? &m->prof_bar1_ns : &m->prof_bar3_ns);
+			if (ser)
+				mutex_unlock(&m->io_serial);
+		}
 		*ppos += count;
 		return count;
 	}
@@ -3124,6 +3828,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 								m->rpc_free_host_dmas[unmap_host_cnt++] = (u64)ch->hw_inst_dma;
 							if (ch->hw_ramfc_dma && unmap_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
 								m->rpc_free_host_dmas[unmap_host_cnt++] = (u64)ch->hw_ramfc_dma;
+							unmap_host_cnt = mdev_chan_take_bounce(ch, m->rpc_free_host_dmas, unmap_host_cnt, ARRAY_SIZE(m->rpc_free_host_dmas));
 							ch->hw_inst_cpu = NULL;
 							ch->hw_inst_dma = 0;
 							ch->hw_inst_sz = 0;
@@ -3575,6 +4280,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	struct vgpu_rs_dev *d = g_mdev_parent_dev;
 	struct vgpu_mdev_type_desc *td = find_type_desc(mdev->type);
 	struct vgpu_rs_mdev *m;
+	bool clear_tags = false;
 	int rc;
 
 	if (!d || !d->gsp_booted || (!dev_is_zero_fb(d) && !d->fbheap) ||
@@ -3594,8 +4300,10 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	spin_lock_init(&m->pdb_lock);
 	spin_lock_init(&m->bar1_sync_lock);
 	spin_lock_init(&m->bar_root_lock);
+	spin_lock_init(&m->ev_lock);
 	mutex_init(&m->unmap_lock);
 	mutex_init(&m->chan_lock);
+	mutex_init(&m->io_serial);
 	mutex_init(&m->pin_lock);
 	mutex_init(&m->pt_lock);
 	mutex_init(&m->map_lock);
@@ -3623,6 +4331,8 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
+	mdev_bar_exact_reset(m);
+	WRITE_ONCE(m->bar1_written_any, true);
 	bitmap_zero(m->inst_pdb_bloom, 4096);
 	m->chan_hi_water = 0;
 	m->bar1_has_pt_overlap = false;
@@ -3631,6 +4341,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	atomic_set(&m->va_tlb_gen, 1);
 	atomic_set(&m->bar_tlb_gen, 1);
 	m->pt_full_resync = true;
+	m->pt_full_why |= BIT(VGPU_PT_FULL_RESET);
 	atomic_set(&m->pt_vram_dirty, 1);
 	m->has_sys_pt = false;
 	{
@@ -3664,6 +4375,9 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->rel_fsm = kvzalloc(vgpu_release_storage_size(), GFP_KERNEL);
 	m->fence_q = kvzalloc(vgpu_fence_queue_storage_size(), GFP_KERNEL);
 	m->bar1_scratch = kvzalloc(vgpu_bar1_scratch_size(), GFP_KERNEL);
+	m->bar1_copy = kvzalloc((size_t)VGPU_BAR1_COPIES * PAGE_SIZE, GFP_KERNEL); /* optional */
+	m->ce_seg_trace = kvcalloc((size_t)VGPU_MDEV_MAX_CHANS * VGPU_CE_SEG_TRACE,
+				   sizeof(*m->ce_seg_trace), GFP_KERNEL); /* optional */
 	m->vas_scratch = kvzalloc(vgpu_vas_scratch_size(), GFP_KERNEL);
 	m->ce_batch_state = kvzalloc(vgpu_ce_batch_size_v1(), GFP_KERNEL);
 	m->rpc_req_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
@@ -3730,6 +4444,14 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 		memset(&m->slice, 0, sizeof(m->slice));
 		m->slice_valid = false;
 	} else {
+		/* Without a free window the tags cannot be reset: refuse before taking memory. */
+		clear_tags = vgpu_rs_guest_compr_active() && !dev_is_v3(d);
+		rc = clear_tags ? mdev_comptag_window_check(m) : 0;
+		if (rc) {
+			pr_err("vgpu_rs[vm%u]: guest_compr=1 needs a free BAR1 slot to reset compression tags (rc=%d)\n",
+			       m->vm_id, rc);
+			goto err_put;
+		}
 		/* Allocate disjoint real VRAM slice via Verus-verified FbHeap! */
 		mutex_lock(&d->heap_lock);
 		rc = vgpu_fbheap_alloc_slice(d->fbheap, m->vm_id, m->generation,
@@ -3741,12 +4463,28 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 			goto err_put;
 		}
 		m->slice_valid = true;
+		rc = clear_tags ? mdev_clear_comptags(m) : 0;
+		if (rc) {
+			pr_err("vgpu_rs[vm%u]: compression tags not reset (rc=%d), VM refused\n",
+			       m->vm_id, rc);
+			if (rc == -EUCLEAN)	/* still mapped: keep the slot out of use */
+				m->bar1_slot = VGPU_MDEV_BAR1_MAX_SLOTS_CAP;
+			rc = -EIO;
+			goto err_slice;
+		}
 	}
 	(void)mdev_release_init_vm(m);
 
 	rc = vgpu_guest_bar0_init_chip_v1(m->bar0_model, m->slice.size, &d->chip);
 	if (rc != VGPU_OK)
 		goto err_slice;
+	if (d->host_ucode_fuse_valid) {
+		rc = vgpu_guest_bar0_set_ucode_fuses(m->bar0_model, d->host_gsp_ucode_fuse,
+						     d->host_sec2_ucode_fuse);
+		if (rc != VGPU_OK)
+			goto err_slice;
+		pr_info("vgpu_rs[vm%u]: guest ucode fuses mirrored from host\n", m->vm_id);
+	}
 
 	mdev_init_pci_cfg(m);
 	dev_set_drvdata(&mdev->dev, m);
@@ -3833,6 +4571,7 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	WRITE_ONCE(m->rescan_work_stop, true);
 	mutex_unlock(&m->chan_lock);
 	cancel_work_sync(&m->shadow_rescan_work);
+	mdev_db_cancel_all(m);
 
 	/* Resume cleanly from SysUnpinned (if already closed) or drive Active -> SysUnpinned
 	 * if never opened, using the unified checked teardown helper (Astra Round-2 #4). */
@@ -3994,6 +4733,7 @@ static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
 		mdev_pt_free_shadow_root(d, pt);
 		if (pt->cpu)
 			dma_free_coherent(&d->pdev->dev, 4096, pt->cpu, pt->dma);
+		mdev_pt_free_parents(pt);
 		kfree(pt->gcopy);
 		kfree(pt);
 	}

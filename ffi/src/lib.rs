@@ -535,6 +535,20 @@ unsafe fn slice_from_raw_opt<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8],
 // Pure Verus-verified core C ABI exports
 // ---------------------------------------------------------------------------
 
+/// Pass the guest's video-memory compression through (true) or hide and strip it (false).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_guest_compression_set(on: bool) {
+    vgpu_hw::compr::set_enabled(on);
+}
+
+/// Leaves that kept a compressible kind; `size_idx` 0: 4 KiB, 1: 64 KiB, 2: 2 MiB.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_guest_compression_kept(size_idx: usize) -> u64 {
+    vgpu_hw::compr::kept(size_idx)
+}
+
 /// Wrap-safe range check: returns `true` iff `off + len <= cap` in unbounded integers.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]

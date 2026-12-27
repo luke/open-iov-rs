@@ -40,14 +40,26 @@ use vgpu_core::gmmu_ga102::{
 };
 use vgpu_core::types::VramSlice;
 
+use crate::ce_exact::{
+    CE_EXACT_LATE_REMAP, CE_EXACT_PAGES_LOST, CE_EXACT_SIZE_UNKNOWN, VirtDstRanges,
+};
+
 /// Maximum dirty PT pages recorded per GPFIFO batch (matches `m->ce_batch_dirty_pages`).
 pub const CE_BATCH_MAX_DIRTY_PAGES: usize = 256;
 
 /// Maximum miss 2 MiB VA slots recorded per GPFIFO batch (matches `m->ce_batch_miss_vas`).
 pub const CE_BATCH_MAX_MISS_VAS: usize = 64;
 
+/// `dirty_full_why`: a virtual copy destination could not be resolved to pages.
+pub const CE_DIRTY_FULL_VIRT: u32 = 1 << 0;
+/// `dirty_full_why`: the dirty-page or miss-VA list overflowed, so the exact
+/// set of touched pages is lost.
+pub const CE_DIRTY_FULL_LIST: u32 = 1 << 1;
+
 /// Maximum channel `inst_base` entries checked for Astra C1 exclusion.
 pub const CE_MAX_CHAN_INSTS: usize = 256;
+/// ACQUIREs remembered before falling back to waiting right away.
+pub const CE_MAX_PENDING_ACQ: usize = 8;
 
 /// Bloom filter hit flags returned by [`CeScanOps::test_bloom`].
 pub const CE_BLOOM_PT: u32 = 1 << 0;
@@ -311,6 +323,12 @@ pub struct CeChanRegs {
     pub src_depth: u32,
     pub src_layer: u32,
     pub src_origin: u32,
+    /// 32-bit block-linear origins (`0x0744..0x0750`), kept apart from the packed
+    /// ones; see [`bl_footprint_bytes`].
+    pub dst_origin_x: u32,
+    pub dst_origin_y: u32,
+    pub src_origin_x: u32,
+    pub src_origin_y: u32,
 }
 
 /// Mutable per-GPFIFO-batch state shared across all pushbuffers in one doorbell
@@ -321,6 +339,8 @@ pub struct CeBatchState {
     pub profile_id: u32,
     pub is_ce_chan: bool,
     pub is_shadowed: bool,
+    /// Pass over runs that [`run_is_inert`] proves have no effect.
+    pub skip_inert: bool,
     pub fence_pending: bool,
     pub slice: VramSlice,
     pub insts: [u64; CE_MAX_CHAN_INSTS],
@@ -334,6 +354,9 @@ pub struct CeBatchState {
     pub batch_unsat_acq: bool,
     pub unsat_sva: u64,
     pub unsat_want: u32,
+    /// ACQUIREs seen since the last copy, see [`resolve_acquires`].
+    pub pending_acq: [(u64, u32); CE_MAX_PENDING_ACQ],
+    pub pending_acq_cnt: usize,
 
     pub batch_pre_copied: bool,
     pub batch_unapplied_pt: bool,
@@ -341,11 +364,23 @@ pub struct CeBatchState {
     pub batch_did_phys: bool,
     pub batch_dirty_bar: bool,
     pub batch_dirty_full: bool,
+    /// `CE_DIRTY_FULL_*` bits; nonzero iff `batch_dirty_full`.
+    pub dirty_full_why: u32,
 
     pub dirty_cnt: usize,
     pub dirty_pages: [u64; CE_BATCH_MAX_DIRTY_PAGES],
+    /// Byte range written inside each dirty page: `lo | hi << 16` (hi exclusive, <= 0x1000).
+    pub dirty_lohi: [u32; CE_BATCH_MAX_DIRTY_PAGES],
     pub miss_va_cnt: usize,
     pub miss_vas: [u64; CE_BATCH_MAX_MISS_VAS],
+
+    /// Every virtual destination in the batch, resolved or not.
+    pub virt_dst: VirtDstRanges,
+    /// A page-table page was written by a physical copy that was not pre-copied.
+    pub pt_write_deferred: bool,
+    /// A copy through a virtual address came after such a write: it needs the new
+    /// mapping, which the mirror gets only once the write has run.
+    pub late_virt: bool,
 
     pub fail_reason: CeFailReason,
     pub fail_word0: u64,
@@ -377,6 +412,7 @@ impl CeBatchState {
             profile_id: VGPU_PROFILE_GA102_RTX3090,
             is_ce_chan,
             is_shadowed: false,
+            skip_inert: false,
             fence_pending,
             slice,
             insts,
@@ -388,29 +424,88 @@ impl CeBatchState {
             batch_unsat_acq: false,
             unsat_sva: 0,
             unsat_want: 0,
+            pending_acq: [(0, 0); CE_MAX_PENDING_ACQ],
+            pending_acq_cnt: 0,
             batch_pre_copied: false,
             batch_unapplied_pt: false,
             batch_touched_pt: false,
             batch_did_phys: false,
             batch_dirty_bar: false,
             batch_dirty_full: false,
+            dirty_full_why: 0,
             dirty_cnt: 0,
             dirty_pages: [0; CE_BATCH_MAX_DIRTY_PAGES],
+            dirty_lohi: [0; CE_BATCH_MAX_DIRTY_PAGES],
             miss_va_cnt: 0,
             miss_vas: [0; CE_BATCH_MAX_MISS_VAS],
+            virt_dst: VirtDstRanges::new(),
+            pt_write_deferred: false,
+            late_virt: false,
             fail_reason: CeFailReason::None,
             fail_word0: 0,
             fail_word1: 0,
         }
     }
 
+    #[cfg(test)]
     fn record_dirty_page(&mut self, pg: u64) {
+        self.record_dirty_range(pg, 0, 0x1000);
+    }
+
+    /// Record a dirty page plus the byte range `[lo, hi)` written inside it.
+    /// Callers pass a superset of the bytes written; `lo >= hi` widens to the whole page.
+    fn record_dirty_range(&mut self, pg: u64, lo: u64, hi: u64) {
+        let (lo, hi) = if lo < hi && hi <= 0x1000 { (lo, hi) } else { (0, 0x1000) };
         if let Some(slot) = self.dirty_pages.get_mut(self.dirty_cnt) {
             *slot = pg;
+            if let Some(r) = self.dirty_lohi.get_mut(self.dirty_cnt) {
+                // Both are at most 0x1000, checked above.
+                *r = u32::try_from(lo).unwrap_or(0) | (u32::try_from(hi).unwrap_or(0x1000) << 16);
+            }
             self.dirty_cnt = self.dirty_cnt.saturating_add(1);
         } else {
-            self.batch_dirty_full = true;
+            self.mark_dirty_full(CE_DIRTY_FULL_LIST);
+            self.virt_dst.flags |= CE_EXACT_PAGES_LOST;
         }
+    }
+
+    /// Remember the footprint of a launch with a virtual destination.
+    fn record_virt_dst(&mut self, val: u32, lc: u64, dst_span: u64) {
+        let va = (u64::from(self.regs.out_hi & 0x1_ffffu32) << 32) | u64::from(self.regs.out_lo);
+        if self.pt_write_deferred {
+            self.virt_dst.flags |= CE_EXACT_LATE_REMAP;
+        }
+        let span = if (val & (1u32 << 8)) != 0 {
+            // Pitch: a negative stride walks backwards from `va`.
+            if lc > 1 && (self.regs.pitch_out & 0x8000_0000u32) != 0 {
+                None
+            } else {
+                Some(dst_span)
+            }
+        } else {
+            bl_footprint_bytes(
+                self.regs.dst_blk_size,
+                self.regs.dst_width,
+                self.regs.dst_height,
+                self.regs.dst_depth,
+                self.regs.dst_layer,
+                self.regs.dst_origin,
+                (self.regs.dst_origin_x, self.regs.dst_origin_y),
+                self.regs.line_len,
+                u32::try_from(lc).unwrap_or(u32::MAX),
+                remap_comp_multipliers(val, self.regs.remap_comp).1,
+            )
+        };
+        match span {
+            Some(n) => self.virt_dst.record(va, n),
+            None => self.virt_dst.flags |= CE_EXACT_SIZE_UNKNOWN,
+        }
+    }
+
+    /// Request a full page-table resync for this batch and remember why.
+    fn mark_dirty_full(&mut self, why: u32) {
+        self.batch_dirty_full = true;
+        self.dirty_full_why |= why;
     }
 
     fn record_miss_va(&mut self, sv: u64) -> bool {
@@ -423,11 +518,66 @@ impl CeBatchState {
         }
     }
 
+    /// True when the latest release earlier in this same batch writes exactly the
+    /// value this ACQUIRE wants. Windows paging batches end with such a pair as a
+    /// CE-to-host barrier. The value cannot land before the batch is submitted, so
+    /// waiting for it first only burns the full timeout inside the guest doorbell.
+    fn released_in_batch(&self, sva: u64, want: u32) -> bool {
+        sva != 0 && self.batch_sem_valid && self.batch_sem_va == sva && self.batch_sem_val == want
+    }
+
     fn fail(&mut self, reason: CeFailReason, w0: u64, w1: u64) -> bool {
         self.fail_reason = reason;
         self.fail_word0 = w0;
         self.fail_word1 = w1;
         false
+    }
+}
+
+/// Remember an ACQUIRE this batch does not release itself.
+fn note_acquire<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, sva: u64, want: u32) {
+    if sva == 0 {
+        st.batch_unsat_acq = true;
+        return;
+    }
+    if st.pending_acq_cnt >= CE_MAX_PENDING_ACQ {
+        resolve_acquires(st, ops);
+    }
+    if let Some(slot) = st.pending_acq.get_mut(st.pending_acq_cnt) {
+        *slot = (sva, want);
+        st.pending_acq_cnt = st.pending_acq_cnt.saturating_add(1);
+    }
+}
+
+/// Wait for the remembered ACQUIREs. Only a copy depends on the outcome (may it be
+/// applied early, is its destination mapped yet), and the engine does its own
+/// waiting. So this runs right before a copy; a batch without one, such as most
+/// drawing work, never holds up the guest's doorbell.
+///
+/// Also called before reading a segment behind a `SYNC_WAIT` barrier: the guest may
+/// still be writing that segment until the ACQUIREs before it are satisfied.
+/// At the end of a batch: settle ACQUIREs left after the last copy when the batch has
+/// copies that were not applied early. The doorbell then takes the retry path and
+/// waits for the semaphore with its locks dropped, as it did before lazy waiting.
+/// Batches without such copies, most drawing work, still never wait here.
+pub fn resolve_tail_acquires<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O) {
+    if st.pending_acq_cnt > 0 && (st.batch_unapplied_pt || st.miss_va_cnt > 0) {
+        resolve_acquires(st, ops);
+    }
+}
+
+pub fn resolve_acquires<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O) {
+    let cnt = st.pending_acq_cnt;
+    st.pending_acq_cnt = 0;
+    let pending = st.pending_acq;
+    for &(sva, want) in pending.iter().take(cnt) {
+        if !ops.wait_acquire_sem(sva, want) {
+            st.batch_unsat_acq = true;
+            if st.unsat_sva == 0 {
+                st.unsat_sva = sva;
+                st.unsat_want = want;
+            }
+        }
     }
 }
 
@@ -505,7 +655,7 @@ fn pin_contiguous_sys<O: CeScanOps>(ops: &mut O, g_pa: u64, span: u64) -> Option
 
 fn record_2m_miss_slots(st: &mut CeBatchState, dst_va: u64, dst_span: u64, mark_full_on_ovf: bool) {
     let Some(end) = dst_va.checked_add(dst_span) else {
-        st.batch_dirty_full = true;
+        st.mark_dirty_full(CE_DIRTY_FULL_LIST);
         return;
     };
     let Some(last) = end.checked_sub(1) else {
@@ -516,7 +666,7 @@ fn record_2m_miss_slots(st: &mut CeBatchState, dst_va: u64, dst_span: u64, mark_
     let mut sv = slot_lo;
     while sv <= slot_hi {
         if !st.record_miss_va(sv) && mark_full_on_ovf {
-            st.batch_dirty_full = true;
+            st.mark_dirty_full(CE_DIRTY_FULL_LIST);
         }
         if sv > slot_hi.saturating_sub(0x20_0000u64) {
             break;
@@ -544,7 +694,7 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
     if dst_va != 0 && dspan <= 0x1_0000u64 {
         let Some(end) = dst_va.checked_add(dspan) else {
             st.precopy_log.mark_barrier();
-            st.batch_dirty_full = true;
+            st.mark_dirty_full(CE_DIRTY_FULL_VIRT);
             st.batch_sem_valid = false;
             st.batch_touched_pt = true;
             st.batch_unapplied_pt = true;
@@ -560,7 +710,11 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
                         let b = ops.test_bloom(phys_pa);
                         if (b & CE_BLOOM_PT) != 0 {
                             st.precopy_log.mark_barrier();
-                            st.record_dirty_page(phys_pa & !0xfffu64);
+                            st.record_dirty_range(
+                                phys_pa & !0xfffu64,
+                                dst_va.max(vp).saturating_sub(vp),
+                                end.min(vp.saturating_add(0x1000)).saturating_sub(vp),
+                            );
                             st.batch_sem_valid = false;
                             st.batch_touched_pt = true;
                             st.batch_unapplied_pt = true;
@@ -576,7 +730,7 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
                 }
                 CeWalkResult::Absent => {
                     st.precopy_log.mark_barrier();
-                    st.batch_dirty_full = true;
+                    st.mark_dirty_full(CE_DIRTY_FULL_VIRT);
                     st.batch_sem_valid = false;
                     st.batch_touched_pt = true;
                     st.batch_unapplied_pt = true;
@@ -593,7 +747,7 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
         }
     } else if dst_va != 0 {
         st.precopy_log.mark_barrier();
-        st.batch_dirty_full = true;
+        st.mark_dirty_full(CE_DIRTY_FULL_VIRT);
         st.batch_sem_valid = false;
         st.batch_touched_pt = true;
         st.batch_unapplied_pt = true;
@@ -639,7 +793,11 @@ fn handle_run_virt_launch<O: CeScanOps>(
                         let b = ops.test_bloom(phys_pa);
                         if (b & CE_BLOOM_PT) != 0 {
                             st.precopy_log.mark_barrier();
-                            st.record_dirty_page(phys_pa & !0xfffu64);
+                            st.record_dirty_range(
+                                phys_pa & !0xfffu64,
+                                dst_va.max(va_pg).saturating_sub(va_pg),
+                                end.min(va_pg.saturating_add(0x1000)).saturating_sub(va_pg),
+                            );
                             st.batch_sem_valid = false;
                             st.batch_touched_pt = true;
                             st.batch_unapplied_pt = true;
@@ -680,7 +838,7 @@ fn handle_run_virt_launch<O: CeScanOps>(
         match ops.walk_chan_va(dst_va) {
             CeWalkResult::Found(phys_pa, dst_sys) => {
                 if !dst_sys && (ops.test_bloom(phys_pa) & CE_BLOOM_PT) != 0 {
-                    st.batch_dirty_full = true;
+                    st.mark_dirty_full(CE_DIRTY_FULL_VIRT);
                     st.batch_sem_valid = false;
                     st.batch_touched_pt = true;
                     st.batch_unapplied_pt = true;
@@ -691,7 +849,7 @@ fn handle_run_virt_launch<O: CeScanOps>(
             }
             CeWalkResult::Absent => {
                 record_2m_miss_slots(st, dst_va, dst_span, false);
-                st.batch_dirty_full = true;
+                st.mark_dirty_full(CE_DIRTY_FULL_VIRT);
                 st.batch_pre_copied = true;
             }
             CeWalkResult::Error => {
@@ -802,8 +960,15 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
         let mut pg = g_pa & !0xfffu64;
         while pg <= last_pg {
             let b = ops.test_bloom(pg);
+            if (b & CE_BLOOM_PT) != 0 && !this_pre_copied {
+                st.pt_write_deferred = true;
+            }
             if small_phys_dst || (b & CE_BLOOM_PT) != 0 {
-                st.record_dirty_page(pg);
+                st.record_dirty_range(
+                    pg,
+                    g_pa.max(pg).saturating_sub(pg),
+                    end.saturating_sub(pg).min(0x1000),
+                );
                 st.batch_sem_valid = false;
                 st.batch_touched_pt = true;
                 if !this_pre_copied {
@@ -857,6 +1022,38 @@ fn is_gb202_mem_scrub_launch(profile_id: u32, val: u32) -> bool {
         && (val & (1u32 << 10)) == 0
 }
 
+/// Bytes from the surface base that a block-linear copy can touch.
+///
+/// `packed` is the 16:16 origin register and `alt` the separate 32-bit X/Y pair.
+/// The headers do not say which one the engine uses when both are set, so the
+/// copy is placed at their sum, which is at least as far as either. If that leaves
+/// the surface, the surface is grown to contain it: block-linear offsets only grow
+/// with x, y, width and height, so the result still bounds every access.
+#[allow(clippy::too_many_arguments)]
+fn bl_footprint_bytes(
+    blk_size: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    layer: u32,
+    packed: u32,
+    alt: (u32, u32),
+    line_len: u32,
+    line_cnt: u32,
+    comp_mult: u64,
+) -> Option<u64> {
+    let ox = (packed & 0xffffu32).checked_add(alt.0)?;
+    let oy = (packed >> 16).checked_add(alt.1)?;
+    let (mut w, mut h) = (width, height);
+    if alt != (0, 0) && width != 0 && height != 0 {
+        w = w.max(ox.checked_add(line_len)?);
+        h = h.max(oy.checked_add(line_cnt.max(1))?);
+    }
+    ce_blocklinear_surface_bytes(
+        blk_size, w, h, depth, layer, ox, oy, line_len, line_cnt, comp_mult,
+    )
+}
+
 /// Hardware-accurate virtual SRC (read) & virtual DST (write) footprint check
 /// for shadowed physical-CE channels (`clc6b5.h` / `clc7b5.h`).
 ///
@@ -906,16 +1103,14 @@ fn shadow_check_virt_footprint(
                 return st.fail(CeFailReason::ShadowHoleBlocked, src_va, src_span);
             }
         } else {
-            let ox = st.regs.src_origin & 0xffffu32;
-            let oy = (st.regs.src_origin >> 16) & 0xffffu32;
-            let Some(surf_bytes) = ce_blocklinear_surface_bytes(
+            let Some(surf_bytes) = bl_footprint_bytes(
                 st.regs.src_blk_size,
                 st.regs.src_width,
                 st.regs.src_height,
                 st.regs.src_depth,
                 st.regs.src_layer,
-                ox,
-                oy,
+                st.regs.src_origin,
+                (st.regs.src_origin_x, st.regs.src_origin_y),
                 st.regs.line_len,
                 lc_u32,
                 src_cm,
@@ -951,16 +1146,14 @@ fn shadow_check_virt_footprint(
                 return st.fail(CeFailReason::ShadowHoleBlocked, dst_va, dst_span);
             }
         } else {
-            let ox = st.regs.dst_origin & 0xffffu32;
-            let oy = (st.regs.dst_origin >> 16) & 0xffffu32;
-            let Some(surf_bytes) = ce_blocklinear_surface_bytes(
+            let Some(surf_bytes) = bl_footprint_bytes(
                 st.regs.dst_blk_size,
                 st.regs.dst_width,
                 st.regs.dst_height,
                 st.regs.dst_depth,
                 st.regs.dst_layer,
-                ox,
-                oy,
+                st.regs.dst_origin,
+                (st.regs.dst_origin_x, st.regs.dst_origin_y),
                 st.regs.line_len,
                 lc_u32,
                 dst_cm,
@@ -974,6 +1167,20 @@ fn shadow_check_virt_footprint(
     }
 
     true
+}
+
+/// True iff no word of this run can change the parser state on a direct channel whose
+/// subchannel has no copy engine bound: every method address is >= 0x0100, so
+/// [`ce_handle_one_method`] would return `true` for each word without any effect.
+/// Address wrap-around (`& 0x3ffc`) could reach SET_OBJECT or a host method, so runs
+/// that reach the end of the method space are not inert.
+fn run_is_inert(op: u8, meth: u32, count: u32) -> bool {
+    let steps = match op {
+        0 | 1 => count.saturating_sub(1),
+        5 => count.saturating_sub(1).min(1),
+        _ => 0,
+    };
+    (0x0100..=0x3ffc).contains(&meth) && meth.saturating_add(steps.saturating_mul(4)) <= 0x3ffc
 }
 
 /// Unified per-method validator & relocator invoked identically for BOTH
@@ -1072,13 +1279,9 @@ fn ce_handle_one_method<O: CeScanOps>(
                         st.batch_sem_valid = sva != 0;
                     }
                 } else if (sop == 1 || sop == 4)
-                    && (sva == 0 || !ops.wait_acquire_sem(sva, st.regs.host_sem_pay2))
+                    && !st.released_in_batch(sva, st.regs.host_sem_pay2)
                 {
-                    st.batch_unsat_acq = true;
-                    if st.unsat_sva == 0 && sva != 0 {
-                        st.unsat_sva = sva;
-                        st.unsat_want = st.regs.host_sem_pay2;
-                    }
+                    note_acquire(st, ops, sva, st.regs.host_sem_pay2);
                 }
                 return true;
             }
@@ -1125,13 +1328,9 @@ fn ce_handle_one_method<O: CeScanOps>(
                         st.batch_sem_valid = sva != 0;
                     }
                 } else if (sop == 0 || sop == 2 || sop == 3)
-                    && (sva == 0 || !ops.wait_acquire_sem(sva, st.regs.host_sem_pay))
+                    && !st.released_in_batch(sva, st.regs.host_sem_pay)
                 {
-                    st.batch_unsat_acq = true;
-                    if st.unsat_sva == 0 && sva != 0 {
-                        st.unsat_sva = sva;
-                        st.unsat_want = st.regs.host_sem_pay;
-                    }
+                    note_acquire(st, ops, sva, st.regs.host_sem_pay);
                 }
                 return true;
             }
@@ -1270,16 +1469,16 @@ fn ce_handle_one_method<O: CeScanOps>(
         0x0734 => st.regs.src_depth = val,
         0x0738 => st.regs.src_layer = val,
         0x073c => st.regs.src_origin = val,
-        // Alternate 32-bit block-linear origin registers (clc7b5.h): Vulkan R580
-        // transfer queues explicitly zero these (val == 0) during copy setup;
-        // non-zero values stay rejected on shadowed channels because only the
-        // packed 16-bit origins (0x0720 / 0x073c) are modeled in bounds checks.
-        0x0744 | 0x0748 | 0x074c | 0x0750 => {
-            if val != 0 && st.is_shadowed {
-                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
-            }
-        }
+        // 32-bit block-linear origins (clc7b5.h). Vulkan R580 only zeroes them; the
+        // Windows desktop compositor sets them for partial copies.
+        0x0744 => st.regs.src_origin_x = val,
+        0x0748 => st.regs.src_origin_y = val,
+        0x074c => st.regs.dst_origin_x = val,
+        0x0750 => st.regs.dst_origin_y = val,
         0x0300 => {
+            if (val & 3u32) != 0 {
+                resolve_acquires(st, ops);
+            }
             if pos_opt.is_none() && (val & ((1u32 << 12) | (1u32 << 13))) != 0 {
                 return st.fail(CeFailReason::ImmdPhysLaunchBlocked, u64::from(val), 0);
             }
@@ -1307,6 +1506,20 @@ fn ce_handle_one_method<O: CeScanOps>(
             // Hardware-accurate virtual SRC & DST shadow-hole exclusion (pitch & block-linear).
             if !shadow_check_virt_footprint(st, val, lc, src_span, dst_span) {
                 return false;
+            }
+
+            if (val & 3u32) != 0 && st.pt_write_deferred && !st.late_virt {
+                let dst_virt = (val & (1u32 << 13)) == 0;
+                let src_virt = (val & ((1u32 << 12) | (1u32 << 10))) == 0;
+                // A write into a page table may fetch its data through a virtual address;
+                // that one does not use a window the batch has just mapped.
+                let late = dst_virt
+                    || (src_virt && {
+                        let g_pa = (u64::from(st.regs.out_hi & 0x1_ffffu32) << 32)
+                            | u64::from(st.regs.out_lo);
+                        st.regs.dst_pm != 0 || (ops.test_bloom(g_pa) & CE_BLOOM_PT) == 0
+                    });
+                st.late_virt = late;
             }
 
             // Capture the original guest SRC address BEFORE physical SRC relocation
@@ -1403,6 +1616,7 @@ fn ce_handle_one_method<O: CeScanOps>(
                     return false;
                 }
             } else if (val & 3u32) != 0 {
+                st.record_virt_dst(val, lc, dst_span);
                 if pos_opt.is_none() {
                     if !handle_immd_virt_launch(st, ops, val) {
                         return false;
@@ -1447,7 +1661,7 @@ fn ce_handle_one_method<O: CeScanOps>(
         _ => {
             if st.is_shadowed {
                 // Default-deny ALL unmodeled engine methods >= 0x0100 on shadowed
-                // physical-CE channels (including alternate 32-bit origins 0x0744..0x0750,
+                // physical-CE channels (including
                 // SET_MONITORED_FENCE_* 0x021c..0x0224, SET_RENDER_ENABLE_* 0x0254..0x025c,
                 // NVC076 0x0104..0x01ff, and undocumented methods; Astra PR #4 Round-2 #2-#3).
                 return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
@@ -1497,7 +1711,11 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
         // semantically identical to `NOP`; rewrite exact `0x0001_fff0` in place to
         // `0x0000_0000` in the host shadow PB so hardware executes only `NOP`, while
         // continuing to reject every other `op == 0` / `SET/STORE/USE_SUB_DEV_MASK`.
-        if st.is_shadowed && hdr == 0x0001_fff0u32 {
+        //
+        // Windows D3D12 copy queues emit the matching STORE (`0x0002_fff0`) and
+        // USE (`0x0003_0000`). STORE is only accepted with all subdevices enabled,
+        // so the stored mask can never be partial and USE is a `NOP` as well.
+        if st.is_shadowed && matches!(hdr, 0x0001_fff0u32 | 0x0002_fff0u32 | 0x0003_0000u32) {
             if let Some(slot) = pb.get_mut(hdr_idx) {
                 *slot = 0u32;
                 dirty = true;
@@ -1576,6 +1794,17 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                     return CePbScanResult { ok: false, dirty };
                 }
 
+                // `end_i <= dw` was checked above, and no word of an inert run can bind
+                // a class, so the subchannel stays unbound for the whole run.
+                if st.skip_inert
+                    && !st.is_shadowed
+                    && (st.regs.subch_mask & (1u8 << (subch & 7u8))) == 0
+                    && run_is_inert(op, meth, count)
+                {
+                    i = end_i;
+                    continue;
+                }
+
                 let mut k: usize = 0;
                 while k < cnt {
                     let pos = i.saturating_add(k);
@@ -1622,8 +1851,24 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::items_after_statements,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::unwrap_used,
+    clippy::bool_to_int_with_if
+)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::format;
     use vgpu_core::ce_precopy::precopy_entries_all_valid;
 
     #[derive(Default)]
@@ -1722,7 +1967,320 @@ mod tests {
             src_depth: 0,
             src_layer: 0,
             src_origin: 0,
+            dst_origin_x: 0,
+            dst_origin_y: 0,
+            src_origin_x: 0,
+            src_origin_y: 0,
         }
+    }
+
+    #[test]
+    fn acquire_released_by_same_batch_is_not_waited_on() {
+        struct NeverSignalled(u32);
+        impl CeScanOps for NeverSignalled {
+            fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+                Some(gpa)
+            }
+            fn wait_acquire_sem(&mut self, _sva: u64, _want: u32) -> bool {
+                self.0 += 1;
+                false
+            }
+            fn walk_chan_va(&mut self, _va: u64) -> CeWalkResult {
+                CeWalkResult::Absent
+            }
+            fn test_bloom(&mut self, _gpa: u64) -> u32 {
+                0
+            }
+            fn is_host_vram_zero(&mut self, _h_pa: u64, _len: usize) -> bool {
+                false
+            }
+            fn stage_precopy_sys(&mut self, _g: u64, _h: u64, _len: usize) -> bool {
+                false
+            }
+            fn stage_precopy_va(&mut self, _v: u64, _h: u64, _len: usize) -> bool {
+                false
+            }
+            fn stage_precopy_fill(
+        &mut self,
+        _kind: u8,
+        _ca: u32,
+        _cb: u32,
+        _h_pa: u64,
+        _len: usize,
+    ) -> bool {
+                false
+            }
+        }
+        // (release VA, release value) vs an ACQUIRE of 0x200e_2060 == 0x1fa.
+        for (rel_va, rel_val, waits) in [
+            (0x200e_2060u32, 0x1fau32, 0u32), // the pair Windows emits
+            (0x200e_2060, 0x1f9, 1),          // older value: still wait
+            (0x200e_2070, 0x1fa, 1),          // other semaphore: still wait
+        ] {
+            let mut st = CeBatchState::new(default_regs(), true, false, VramSlice { base: 0x1000_0000, size: 0x1000_0000 }, [0; CE_MAX_CHAN_INSTS], 0);
+            st.is_shadowed = true;
+            st.profile_id = vgpu_core::arch::VGPU_PROFILE_GA102_RTX3090;
+            let mut ops = NeverSignalled(0);
+            let mut pb = [
+                inc_hdr(4, 0x0240, 3), 0, rel_va, rel_val, inc_hdr(4, 0x0300, 1), 0xc,
+                inc_hdr(0, 0x005c, 5), 0x200e_2060, 0, 0x1fa, 0, 0,
+            ];
+            assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut pb).ok, "fail {:?}", st.fail_reason);
+            // Nothing depends on the ACQUIRE until a copy follows it.
+            assert_eq!((ops.0, st.batch_unsat_acq), (0, false));
+            let mut copy = [
+                inc_hdr(4, 0x0400, 8), 1, 0x1000, 2, 0x1000, 64, 64, 64, 1,
+                inc_hdr(4, 0x0300, 1), (1 << 7) | (1 << 8) | 2,
+            ];
+            assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut copy).ok, "fail {:?}", st.fail_reason);
+            assert_eq!((ops.0, st.batch_unsat_acq), (waits, waits != 0));
+            if waits != 0 {
+                assert_eq!((st.unsat_sva, st.unsat_want), (0x200e_2060, 0x1fa));
+            }
+            // The outcome is settled once, not again for a barrier or the next copy.
+            resolve_acquires(&mut st, &mut ops);
+            assert_eq!(ops.0, waits);
+            assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut copy).ok);
+            assert_eq!(ops.0, waits);
+            // More ACQUIREs than the table holds: none is lost.
+            let before = ops.0;
+            for k in 0..20u32 {
+                let mut acq = [inc_hdr(0, 0x005c, 5), 0x3000_0000 + k * 16, 0, k, 0, 0];
+                assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut acq).ok);
+            }
+            assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut copy).ok);
+            assert_eq!(ops.0, before + 20);
+            // A fetch barrier settles them without any copy.
+            let mut acq = [inc_hdr(0, 0x005c, 5), 0x3100_0000, 0, 1, 0, 0];
+            assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut acq).ok);
+            assert_eq!(ops.0, before + 20);
+            resolve_acquires(&mut st, &mut ops);
+            assert_eq!((ops.0, st.pending_acq_cnt), (before + 21, 0));
+        }
+        // End of batch: an ACQUIRE after the last copy is settled only when the batch
+        // has copies that were not applied early (then the doorbell retries).
+        for (unapplied, misses, waits) in [(false, 0usize, 0u32), (true, 0, 1), (false, 1, 1)] {
+            let mut st = CeBatchState::new(default_regs(), true, false, VramSlice { base: 0x1000_0000, size: 0x1000_0000 }, [0; CE_MAX_CHAN_INSTS], 0);
+            st.is_shadowed = true;
+            st.profile_id = vgpu_core::arch::VGPU_PROFILE_GA102_RTX3090;
+            let mut ops = NeverSignalled(0);
+            let mut acq = [inc_hdr(0, 0x005c, 5), 0x3200_0000, 0, 7, 0, 0];
+            assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut acq).ok, "fail {:?}", st.fail_reason);
+            st.batch_unapplied_pt = unapplied;
+            st.miss_va_cnt = misses;
+            resolve_tail_acquires(&mut st, &mut ops);
+            assert_eq!((ops.0, st.batch_unsat_acq), (waits, waits != 0));
+            assert_eq!(st.pending_acq_cnt, if waits != 0 { 0 } else { 1 });
+            if waits != 0 {
+                assert_eq!((st.unsat_sva, st.unsat_want), (0x3200_0000, 7));
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_full_reason_separates_virtual_from_list_overflow() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let insts = [0u64; CE_MAX_CHAN_INSTS];
+        let mut ops = MockOps::default();
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, insts, 0);
+
+        // One 256 KiB physical copy records all 64 destination pages exactly.
+        let mut g_pa = 0x0010_0000u64;
+        for n in 1..=4usize {
+            assert!(handle_phys_dst_precopy_and_dirty(
+                &mut st,
+                &mut ops,
+                0,
+                1,
+                0,
+                g_pa,
+                sl.base + g_pa,
+                0x4_0000,
+            ));
+            assert_eq!(st.dirty_cnt, n * 64);
+            assert!(!st.batch_dirty_full);
+            assert_eq!(st.dirty_full_why, 0);
+            g_pa += 0x4_0000;
+        }
+        // The 257th page no longer fits: the exact set is lost.
+        assert!(handle_phys_dst_precopy_and_dirty(
+            &mut st,
+            &mut ops,
+            0,
+            1,
+            0,
+            g_pa,
+            sl.base + g_pa,
+            0x1000,
+        ));
+        assert!(st.batch_dirty_full);
+        assert_eq!(st.dirty_full_why, CE_DIRTY_FULL_LIST);
+
+        // A large copy to an unmapped VA is "virtual", and keeps its page list.
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, insts, 0);
+        st.regs.out_lo = 0x4000_0000;
+        assert!(handle_run_virt_launch(&mut st, &mut ops, 0x20_0000));
+        assert!(st.batch_dirty_full);
+        assert_eq!(st.dirty_full_why, CE_DIRTY_FULL_VIRT);
+    }
+
+    #[test]
+    fn records_every_virtual_destination_through_the_scanner() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let mut ops = MockOps::default();
+        let scan = |ops: &mut MockOps, launch: u32, line_len: u32, line_cnt: u32, pitch_out: u32, dst: u32| {
+            let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb = [
+                inc_hdr(4, 0x0400, 8), 0, 0x1000_0000, 0, dst, 0x1000, pitch_out, line_len, line_cnt,
+                inc_hdr(4, 0x0300, 1), launch,
+            ];
+            assert!(ce_scan_pb_v1(&mut st, ops, &mut pb).ok, "fail {:?}", st.fail_reason);
+            st
+        };
+        const PITCH: u32 = (1 << 7) | (1 << 8) | 2;
+        // One short copy; the PTE window from the live trace.
+        let st = scan(&mut ops, PITCH, 0x20, 1, 0, 0x6040_0ff0);
+        assert_eq!((st.virt_dst.cnt, st.virt_dst.lo[0], st.virt_dst.hi[0]), (1, 0x6040_0000, 0x6040_2000));
+        assert_eq!(st.virt_dst.flags, 0);
+        // Long copy: the whole range, not only its first page.
+        let st = scan(&mut ops, PITCH, 0x10_0000, 1, 0, 0x6040_0000);
+        assert_eq!((st.virt_dst.lo[0], st.virt_dst.hi[0]), (0x6040_0000, 0x6050_0000));
+        // Multi-line pitch copy covers every line.
+        let st = scan(&mut ops, PITCH | (1 << 9), 0x100, 4, 0x2000, 0x6040_0000);
+        assert_eq!((st.virt_dst.lo[0], st.virt_dst.hi[0]), (0x6040_0000, 0x6040_7000));
+        // A negative stride or a block-linear surface without a valid size is unknown.
+        let st = scan(&mut ops, PITCH | (1 << 9), 0x100, 2, 0xffff_f000, 0x6040_0000);
+        assert_eq!((st.virt_dst.cnt, st.virt_dst.flags), (0, CE_EXACT_SIZE_UNKNOWN));
+        let st = scan(&mut ops, PITCH & !(1 << 8), 0x100, 1, 0, 0x6040_0000);
+        assert_eq!((st.virt_dst.cnt, st.virt_dst.flags), (0, CE_EXACT_SIZE_UNKNOWN));
+        // A launch without data transfer writes nothing here.
+        let st = scan(&mut ops, PITCH & !3, 0x100, 1, 0, 0x6040_0000);
+        assert_eq!((st.virt_dst.cnt, st.virt_dst.flags), (0, 0));
+    }
+
+    /// Random pushbuffers parse to the same result, state and words with and
+    /// without `skip_inert`, over segments that share the carried state.
+    #[test]
+    fn skipping_inert_runs_changes_nothing() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 16) as u32
+        };
+        let meths = [
+            0x0000u32, 0x0004, 0x0010, 0x0034, 0x006c, 0x0080, 0x00fc, 0x0100, 0x0240, 0x0300, 0x0400, 0x0700, 0x1000,
+            0x2000, 0x3ff0, 0x3ff8, 0x3ffc,
+        ];
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let (mut ok_cnt, mut fail_cnt, mut inert) = (0u32, 0u32, 0u32);
+        for round in 0..20_000u32 {
+            let mut regs = default_regs();
+            regs.subch_mask = if round % 3 == 0 { 0 } else { 1 << (rnd() % 8) };
+            let mut a = CeBatchState::new(regs, rnd() % 2 == 0, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            a.is_shadowed = round % 7 == 0;
+            let mut b = a;
+            b.skip_inert = true;
+            for _ in 0..3 {
+                let mut pb = [0u32; 48];
+                let mut i = 0usize;
+                while i < pb.len() {
+                    let op = [0u32, 1, 2, 3, 4, 5][(rnd() % 6) as usize];
+                    let meth = meths[(rnd() as usize) % meths.len()];
+                    let subch = rnd() % 8;
+                    let cnt = rnd() % 14;
+                    pb[i] = if op == 0 || op == 2 {
+                        (op << 29) | (cnt << 18) | (subch << 13) | (meth & 0x1ffc)
+                    } else {
+                        if run_is_inert(op as u8, meth, cnt) {
+                            inert += 1;
+                        }
+                        (op << 29) | (cnt << 16) | (subch << 13) | (meth >> 2)
+                    };
+                    let mut k = i + 1;
+                    while k < pb.len() && k <= i + cnt as usize {
+                        pb[k] = match rnd() % 4 {
+                            0 => 0xc7b5,
+                            1 => 0xc797,
+                            2 => rnd() % 0x40,
+                            _ => rnd(),
+                        };
+                        k += 1;
+                    }
+                    i = if op == 4 { i + 1 } else { k };
+                }
+                let mut pa = pb;
+                let mut pc = pb;
+                let ra = ce_scan_pb_v1(&mut a, &mut MockOps::default(), &mut pa);
+                let rb = ce_scan_pb_v1(&mut b, &mut MockOps::default(), &mut pc);
+                assert_eq!((ra.ok, ra.dirty, pa), (rb.ok, rb.dirty, pc), "round {round} {pb:x?}");
+                let mut b2 = b;
+                b2.skip_inert = false;
+                assert_eq!(format!("{a:?}"), format!("{b2:?}"), "round {round} {pb:x?}");
+                if ra.ok {
+                    ok_cnt += 1;
+                } else {
+                    fail_cnt += 1;
+                    break;
+                }
+            }
+        }
+        assert!(ok_cnt > 1000 && fail_cnt > 1000 && inert > 10_000, "{ok_cnt} {fail_cnt} {inert}");
+    }
+
+    #[test]
+    fn flags_lost_pages_and_mappings_written_too_late() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let mut ops = MockOps::default();
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        for i in 0..256u64 {
+            st.record_dirty_page(i << 12);
+        }
+        assert_eq!(st.virt_dst.flags, 0);
+        st.record_dirty_page(256 << 12);
+        assert_eq!(st.virt_dst.flags, CE_EXACT_PAGES_LOST);
+
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st.regs.out_lo = 0x6040_0000;
+        st.record_virt_dst(1 << 8, 1, 8);
+        assert_eq!(st.virt_dst.flags, 0);
+        assert!(handle_phys_dst_precopy_and_dirty(&mut st, &mut ops, 0, 1, 0, 0x2000, sl.base + 0x2000, 8));
+        assert!(st.pt_write_deferred);
+        st.record_virt_dst(1 << 8, 1, 8);
+        assert_eq!(st.virt_dst.flags, CE_EXACT_LATE_REMAP);
+    }
+
+    #[test]
+    fn copy_after_a_deferred_page_table_write_is_late() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let copy = |launch: u32| [inc_hdr(4, 0x0400, 8), 0, 0x6040_0000, 0, 0x6080_0000, 64, 64, 64, 1, inc_hdr(4, 0x0300, 1), launch];
+        let virt = (1u32 << 7) | (1u32 << 8) | 2u32;
+        let mut ops = MockOps::default();
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        // No page-table write before it: fine. A launch without data never is late.
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut copy(virt)).ok);
+        assert!(!st.late_virt);
+        st.pt_write_deferred = true;
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut copy(virt & !3u32)).ok);
+        assert!(!st.late_virt);
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut copy(virt)).ok);
+        assert!(st.late_virt);
     }
 
     #[test]
@@ -2431,8 +2989,8 @@ mod tests {
         assert!(!ce_scan_pb_v1(&mut st_uvm, &mut ops, &mut pb_uvm_bad).ok);
         assert_eq!(st_uvm.fail_reason, CeFailReason::IllegalMethod);
 
-        // 10. Default-deny unmodeled engine methods on shadowed channels (alternate 32-bit
-        //     origins 0x0744..0x0750, SET_MONITORED_FENCE_* 0x021c..0x0224, SET_RENDER_ENABLE
+        // 10. Default-deny unmodeled engine methods on shadowed channels
+        //     (SET_MONITORED_FENCE_* 0x021c..0x0224, SET_RENDER_ENABLE
         //     0x0254..0x025c, PEERMEM/FLA phys mode, invalid REMAP bit 3 / selector 7).
         for &(bad_meth, bad_val) in &[
             (0x021cu32, 0u32),     // SET_MONITORED_FENCE_TYPE
@@ -2440,8 +2998,6 @@ mod tests {
             (0x0254u32, 0xffu32),  // SET_RENDER_ENABLE_A
             (0x0260u32, 3u32),     // SET_SRC_PHYS_MODE = PEERMEM
             (0x0264u32, 1u32 << 9), // SET_DST_PHYS_MODE = FLA
-            (0x0744u32, 64u32),    // NVC7B5_SRC_ORIGIN_X (alternate origin)
-            (0x074cu32, 64u32),    // NVC7B5_DST_ORIGIN_X (alternate origin)
             (0x0900u32, 0u32),     // Unknown engine method
         ] {
             let mut st_bad = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
@@ -2690,7 +3246,7 @@ mod tests {
             // Vulkan/OpenGL UMD `GRP0_SET_SUB_DEV_MASK(0xfff)` (`0x0001_fff0`) is
             // sanitized in place to hardware NOP (`0`) on both GB202 and GA102. Every
             // other subdev mask (`0x0001_0010`, `0x0001_0000`, `0x0001_ffe0`) and
-            // STORE/USE header MUST still be rejected!
+            // partial STORE / malformed USE header MUST still be rejected!
             for prof in [
                 vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090,
                 vgpu_core::arch::VGPU_PROFILE_GA102_RTX3090,
@@ -2704,13 +3260,101 @@ mod tests {
                 assert_eq!(pb17_sd, [0u32, 0u32]);
             }
 
-            for bad_sd in [0x0001_0010u32, 0x0001_0000u32, 0x0001_ffe0u32, 0x0002_fff0u32, 0x0003_fff0u32, 0x0001_fff1u32] {
+            // Windows D3D12 copy queues: STORE(all) and USE are sanitized the same way.
+            for ok_sd in [0x0002_fff0u32, 0x0003_0000u32] {
+                let mut st_ok = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                st_ok.is_shadowed = true;
+                st_ok.profile_id = vgpu_core::arch::VGPU_PROFILE_GA102_RTX3090;
+                let mut pb_ok = [ok_sd];
+                let r_ok = ce_scan_pb_v1(&mut st_ok, &mut ops17, &mut pb_ok);
+                assert!(r_ok.ok && r_ok.dirty);
+                assert_eq!(pb_ok, [0u32]);
+            }
+
+            for bad_sd in [0x0001_0010u32, 0x0001_0000u32, 0x0001_ffe0u32, 0x0002_0010u32, 0x0002_0000u32, 0x0002_ffe0u32, 0x0002_fff1u32, 0x0003_fff0u32, 0x0003_0001u32, 0x0001_fff1u32] {
                 let mut st_bad = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
                 st_bad.is_shadowed = true;
                 st_bad.profile_id = vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090;
                 let mut pb_bad = [bad_sd];
                 assert!(!ce_scan_pb_v1(&mut st_bad, &mut ops17, &mut pb_bad).ok, "must reject 0x{bad_sd:08x}");
                 assert_eq!(st_bad.fail_reason, CeFailReason::InvalidHeader);
+            }
+        }
+    }
+
+    /// Virtual pitch -> block-linear copy of 64x`lines` at `dst`, with the 32-bit DST origin.
+    fn alt_origin_copy(dst: u64, packed: u32, ox: u32, oy: u32, lines: u32) -> CeBatchState {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x2000_0000,
+        };
+        let mut ops = MockOps::default();
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st.is_shadowed = true;
+        let mut pb = [
+            inc_hdr(4, 0x0400, 8),
+            0x0000_0001,
+            0x0000_1000,
+            (dst >> 32) as u32,
+            dst as u32,
+            64,
+            64,
+            64,
+            lines,
+            inc_hdr(4, 0x070c, 6),
+            0x1010,
+            256,
+            64,
+            1,
+            0,
+            packed,
+            inc_hdr(4, 0x074c, 2),
+            ox,
+            oy,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 7) | (1 << 9) | 2,
+        ];
+        let ok = ce_scan_pb_v1(&mut st, &mut ops, &mut pb).ok;
+        assert_eq!(ok, st.fail_reason == CeFailReason::None);
+        st
+    }
+
+    #[test]
+    fn test_ce_alt_origin_accepted_and_bounded() {
+        // What Windows sent: a partial copy that starts at line 18.
+        let st = alt_origin_copy(0x2_0000_0000, 0, 0, 0x12, 16);
+        assert_eq!(st.fail_reason, CeFailReason::None);
+        assert_eq!(st.regs.dst_origin_y, 0x12);
+        // A stale packed origin next to the 32-bit one must not kill the channel.
+        assert_eq!(alt_origin_copy(0x2_0000_0000, 0x0030_0080, 128, 40, 16).fail_reason, CeFailReason::None);
+
+        // 256x64 surface (16 KiB) that ends right below the hole: fine in bounds,
+        // refused as soon as the origin could carry the copy past its end.
+        let below = vgpu_core::gmmu_ga102::SHADOW_VA_HOLE_BASE - 0x4000;
+        assert_eq!(alt_origin_copy(below, 0, 0, 48, 16).fail_reason, CeFailReason::None);
+        for (ox, oy) in [(0, 49), (193, 0), (0, 0x10_0000), (0x10_0000, 0)] {
+            assert_eq!(alt_origin_copy(below, 0, ox, oy, 16).fail_reason, CeFailReason::ShadowHoleBlocked);
+        }
+        // Both origins together count as their sum.
+        assert_eq!(alt_origin_copy(below, 24 << 16, 0, 25, 16).fail_reason, CeFailReason::ShadowHoleBlocked);
+        // No wrap-around.
+        for (ox, oy) in [(u32::MAX, 0), (0, u32::MAX), (u32::MAX, u32::MAX)] {
+            assert_eq!(alt_origin_copy(0x2_0000_0000, 0, ox, oy, 16).fail_reason, CeFailReason::ShadowHoleBlocked);
+        }
+    }
+
+    /// The grown surface covers the real block-linear offset of the last byte.
+    #[test]
+    fn test_bl_footprint_covers_out_of_surface_origin() {
+        for &(w, h, bh) in &[(256u32, 64u32, 1u32), (100, 30, 0), (1728, 1117, 4)] {
+            for &(ox, oy) in &[(0u32, 18u32), (300, 0), (77, 500), (4000, 4000), (1, 1)] {
+                let blk = 0x1000 | (bh << 4);
+                let n = bl_footprint_bytes(blk, w, h, 1, 0, 0, (ox, oy), 64, 16, 4).unwrap();
+                let (x, y) = (u64::from(ox + 63) * 4 + 3, u64::from(oy + 15));
+                let block_h = 8u64 << bh;
+                let stride = (u64::from(w) * 4).div_ceil(64) * 64;
+                let end = y / block_h * stride * block_h + (x / 64 + 1) * 64 * block_h;
+                assert!(end <= n, "w={w} h={h} ox={ox} oy={oy}: {end} > {n}");
             }
         }
     }

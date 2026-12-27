@@ -13,10 +13,11 @@ use vgpu_core::arch::{VGPU_PROFILE_GA102_RTX3090, profile_from_id};
 use vgpu_core::ce_precopy::precopy_monotonic_valid;
 use vgpu_core::ce_shadow::{CeShadowRing, ReserveStatus};
 use vgpu_core::types::VramSlice;
+use vgpu_hw::ce_exact::{CE_EXACT_MAX_RANGES, ExtentList, MirrorReader, resolve_ranges, ResolveStatus};
 use vgpu_hw::mdev_ce::{
-    CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_COMPLETION_PB_DW, CE_MAX_CHAN_INSTS,
-    CE_RESTORE_PB_DW, CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult,
-    ce_build_completion_pb_slot, ce_build_sem_restore_pb, ce_scan_pb_v1,
+    CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_COMPLETION_PB_DW, CE_DIRTY_FULL_LIST,
+    CE_MAX_CHAN_INSTS, CE_RESTORE_PB_DW, CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult,
+    ce_build_completion_pb_slot, ce_build_sem_restore_pb, ce_scan_pb_v1, resolve_acquires, resolve_tail_acquires,
     ce_validate_and_rebuild_gpe_reserved_slot,
 };
 
@@ -64,6 +65,10 @@ pub struct VgpuCeChanRegsC {
     pub src_depth: u32,
     pub src_layer: u32,
     pub src_origin: u32,
+    pub dst_origin_x: u32,
+    pub dst_origin_y: u32,
+    pub src_origin_x: u32,
+    pub src_origin_y: u32,
 }
 
 impl From<VgpuCeChanRegsC> for CeChanRegs {
@@ -107,6 +112,10 @@ impl From<VgpuCeChanRegsC> for CeChanRegs {
             src_depth: c.src_depth,
             src_layer: c.src_layer,
             src_origin: c.src_origin,
+            dst_origin_x: c.dst_origin_x,
+            dst_origin_y: c.dst_origin_y,
+            src_origin_x: c.src_origin_x,
+            src_origin_y: c.src_origin_y,
         }
     }
 }
@@ -153,6 +162,10 @@ impl From<CeChanRegs> for VgpuCeChanRegsC {
             src_depth: r.src_depth,
             src_layer: r.src_layer,
             src_origin: r.src_origin,
+            dst_origin_x: r.dst_origin_x,
+            dst_origin_y: r.dst_origin_y,
+            src_origin_x: r.src_origin_x,
+            src_origin_y: r.src_origin_y,
         }
     }
 }
@@ -214,7 +227,8 @@ pub struct VgpuCeBatchSummaryC {
     pub dirty_cnt: u32,
     pub miss_va_cnt: u32,
     pub fail_reason: u32,
-    pub pad: u32,
+    /// `CE_DIRTY_FULL_*` bits; nonzero iff `batch_dirty_full`.
+    pub dirty_full_why: u32,
     pub fail_word0: u64,
     pub fail_word1: u64,
 }
@@ -390,6 +404,7 @@ pub unsafe extern "C" fn vgpu_ce_batch_init_v1(
         }
     }
     st.fail_reason = CeFailReason::None;
+    st.skip_inert = false;
     VGPU_OK
 }
 
@@ -414,6 +429,39 @@ pub unsafe extern "C" fn vgpu_ce_batch_set_profile_v1(
         (*st_ptr).profile_id = profile_id;
     }
     VGPU_OK
+}
+
+/// Let the scan pass over runs of an unbound subchannel that cannot have an effect.
+///
+/// # Safety
+/// `storage` must be initialized by `vgpu_ce_batch_init_v1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_batch_set_skip_inert_v1(storage: *mut c_void, on: u32) -> i32 {
+    let st_ptr = storage.cast::<CeBatchState>();
+    if st_ptr.is_null() || !st_ptr.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `st_ptr` is non-null, aligned, and caller-initialized.
+    unsafe {
+        (*st_ptr).skip_inert = on != 0;
+    }
+    VGPU_OK
+}
+
+/// Bit 0: a page-table write of this batch could not be applied early. Bit 1: a copy
+/// through a virtual address followed it.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeBatchState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_batch_late_v1(storage: *const c_void) -> u32 {
+    let st_ptr = storage.cast::<CeBatchState>();
+    if st_ptr.is_null() || !st_ptr.is_aligned() {
+        return 0;
+    }
+    // SAFETY: `st_ptr` is non-null, aligned, and caller-initialized.
+    let st = unsafe { &*st_ptr };
+    u32::from(st.pt_write_deferred) | (u32::from(st.late_virt) << 1)
 }
 
 /// Query `carry_non_ce_skip` from an initialized `CeBatchState`.
@@ -452,6 +500,81 @@ pub unsafe extern "C" fn vgpu_ce_batch_try_skip_dw_v1(storage: *mut c_void, dw: 
     }
 }
 
+fn scan_ops(c_ops: VgpuCeScanOpsC) -> Option<CCeOps> {
+    let (
+        Some(pin_gpa),
+        Some(wait_acquire_sem),
+        Some(walk_chan_va),
+        Some(test_bloom),
+        Some(is_host_vram_zero),
+        Some(stage_precopy_sys),
+        Some(stage_precopy_va),
+        Some(stage_precopy_fill),
+    ) = (
+        c_ops.pin_gpa,
+        c_ops.wait_acquire_sem,
+        c_ops.walk_chan_va,
+        c_ops.test_bloom,
+        c_ops.is_host_vram_zero,
+        c_ops.stage_precopy_sys,
+        c_ops.stage_precopy_va,
+        c_ops.stage_precopy_fill,
+    )
+    else {
+        return None;
+    };
+    Some(CCeOps {
+        ctx: c_ops.ctx,
+        pin_gpa,
+        wait_acquire_sem,
+        walk_chan_va,
+        test_bloom,
+        is_host_vram_zero,
+        stage_precopy_sys,
+        stage_precopy_va,
+        stage_precopy_fill,
+    })
+}
+
+/// Wait for the ACQUIREs seen so far, before the caller reads a segment behind a
+/// `SYNC_WAIT` barrier.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeBatchState`. `ops` must be null or point
+/// to a valid callback table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_batch_settle_v1(storage: *mut c_void, ops: *const VgpuCeScanOpsC) {
+    let st_ptr = storage.cast::<CeBatchState>();
+    if st_ptr.is_null() || !st_ptr.is_aligned() || ops.is_null() || !ops.is_aligned() {
+        return;
+    }
+    // SAFETY: `ops` validated non-null and aligned.
+    let Some(mut rust_ops) = scan_ops(unsafe { ptr::read(ops) }) else {
+        return;
+    };
+    // SAFETY: Caller guarantees `storage` points to an exclusively held initialized `CeBatchState`.
+    resolve_acquires(unsafe { &mut *st_ptr }, &mut rust_ops);
+}
+
+/// Settle ACQUIREs left after the last copy, only if the batch has copies that were
+/// not applied early (see `resolve_tail_acquires`). Call once, before `finish`.
+///
+/// # Safety
+/// As for `vgpu_ce_batch_settle_v1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_batch_settle_tail_v1(storage: *mut c_void, ops: *const VgpuCeScanOpsC) {
+    let st_ptr = storage.cast::<CeBatchState>();
+    if st_ptr.is_null() || !st_ptr.is_aligned() || ops.is_null() || !ops.is_aligned() {
+        return;
+    }
+    // SAFETY: `ops` validated non-null and aligned.
+    let Some(mut rust_ops) = scan_ops(unsafe { ptr::read(ops) }) else {
+        return;
+    };
+    // SAFETY: Caller guarantees `storage` points to an exclusively held initialized `CeBatchState`.
+    resolve_tail_acquires(unsafe { &mut *st_ptr }, &mut rust_ops);
+}
+
 /// Scan and validate one pushbuffer `pb[0..dw]` in place.
 /// Returns `VGPU_OK` on pass (setting `*out_dirty` to `0` or `1`), or
 /// `VGPU_ERR_DENIED` on policy/bounds rejection, or `VGPU_ERR_INVAL` on bad args.
@@ -478,27 +601,7 @@ pub unsafe extern "C" fn vgpu_ce_scan_pb_v1(
         return VGPU_ERR_INVAL;
     }
     // SAFETY: `ops` validated non-null and aligned.
-    let c_ops = unsafe { ptr::read(ops) };
-    let (
-        Some(pin_gpa),
-        Some(wait_acquire_sem),
-        Some(walk_chan_va),
-        Some(test_bloom),
-        Some(is_host_vram_zero),
-        Some(stage_precopy_sys),
-        Some(stage_precopy_va),
-        Some(stage_precopy_fill),
-    ) = (
-        c_ops.pin_gpa,
-        c_ops.wait_acquire_sem,
-        c_ops.walk_chan_va,
-        c_ops.test_bloom,
-        c_ops.is_host_vram_zero,
-        c_ops.stage_precopy_sys,
-        c_ops.stage_precopy_va,
-        c_ops.stage_precopy_fill,
-    )
-    else {
+    let Some(mut rust_ops) = scan_ops(unsafe { ptr::read(ops) }) else {
         return VGPU_ERR_INVAL;
     };
     let Ok(dw_usize) = usize::try_from(dw) else {
@@ -515,17 +618,6 @@ pub unsafe extern "C" fn vgpu_ce_scan_pb_v1(
 
     // SAFETY: Caller guarantees `storage` points to an exclusively held initialized `CeBatchState`.
     let st = unsafe { &mut *st_ptr };
-    let mut rust_ops = CCeOps {
-        ctx: c_ops.ctx,
-        pin_gpa,
-        wait_acquire_sem,
-        walk_chan_va,
-        test_bloom,
-        is_host_vram_zero,
-        stage_precopy_sys,
-        stage_precopy_va,
-        stage_precopy_fill,
-    };
     let res = ce_scan_pb_v1(st, &mut rust_ops, pb_slice);
     // SAFETY: `out_dirty` validated non-null and aligned.
     unsafe {
@@ -533,6 +625,40 @@ pub unsafe extern "C" fn vgpu_ce_scan_pb_v1(
     }
     if res.ok { VGPU_OK } else { VGPU_ERR_DENIED }
 }
+
+/// Copy the per-dirty-page written byte ranges (`lo | hi << 16`) of the last batch,
+/// in the same order as `vgpu_ce_batch_finish_v1`'s dirty pages. Returns the count copied.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeBatchState`; `out` must hold `cap` `u32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_batch_dirty_lohi_v1(
+    storage: *const c_void,
+    out: *mut u32,
+    cap: u32,
+) -> u32 {
+    let st_ptr = storage.cast::<CeBatchState>();
+    if st_ptr.is_null() || !st_ptr.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `storage` points to an initialized `CeBatchState`.
+    let st = unsafe { &*st_ptr };
+    let n = st
+        .dirty_cnt
+        .min(CE_BATCH_MAX_DIRTY_PAGES)
+        .min(usize::try_from(cap).unwrap_or(0));
+    // SAFETY: Validated non-null, aligned, and caller-sized for `cap` `u32`s.
+    let dst = unsafe { slice::from_raw_parts_mut(out, n) };
+    let mut idx = 0usize;
+    while idx < n {
+        if let (Some(d), Some(&v)) = (dst.get_mut(idx), st.dirty_lohi.get(idx)) {
+            *d = v;
+        }
+        idx = idx.saturating_add(1);
+    }
+    u32::try_from(n).unwrap_or(0)
+}
+
 
 /// Extract final batch summary, dirty page list, and miss VA list from `CeBatchState`.
 ///
@@ -615,7 +741,12 @@ pub unsafe extern "C" fn vgpu_ce_batch_finish_v1(
         dirty_cnt: u32::try_from(d_copy).unwrap_or(0),
         miss_va_cnt: u32::try_from(m_copy).unwrap_or(0),
         fail_reason: fail_reason_to_u32(st.fail_reason),
-        pad: 0,
+        dirty_full_why: st.dirty_full_why
+            | if d_trunc || m_trunc {
+                CE_DIRTY_FULL_LIST
+            } else {
+                0
+            },
         fail_word0: st.fail_word0,
         fail_word1: st.fail_word1,
     };
@@ -624,6 +755,147 @@ pub unsafe extern "C" fn vgpu_ce_batch_finish_v1(
         ptr::write(out_summary, summary);
     }
     VGPU_OK
+}
+
+/// Copy out the batch's virtual destination ranges (page-aligned `[lo, hi)`) and
+/// its `CE_EXACT_*` flags.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeBatchState`; `out_lo` and `out_hi`
+/// to `cap` writable `u64`s each; `out_cnt` and `out_flags` to writable `u32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_batch_virt_dst_v1(
+    storage: *const c_void,
+    out_lo: *mut u64,
+    out_hi: *mut u64,
+    cap: u32,
+    out_cnt: *mut u32,
+    out_flags: *mut u32,
+) -> i32 {
+    let st_ptr = storage.cast::<CeBatchState>();
+    if st_ptr.is_null()
+        || !st_ptr.is_aligned()
+        || out_lo.is_null()
+        || !out_lo.is_aligned()
+        || out_hi.is_null()
+        || !out_hi.is_aligned()
+        || out_cnt.is_null()
+        || !out_cnt.is_aligned()
+        || out_flags.is_null()
+        || !out_flags.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `storage` points to an initialized `CeBatchState`.
+    let st = unsafe { &*st_ptr };
+    let n = st.virt_dst.cnt.min(CE_EXACT_MAX_RANGES);
+    if usize::try_from(cap).unwrap_or(0) < n {
+        return VGPU_ERR_BUF_TOO_SMALL;
+    }
+    // SAFETY: Validated pointer; the caller sized the array for `cap >= n` entries and it does not alias `st`.
+    unsafe { ptr::copy_nonoverlapping(st.virt_dst.lo.as_ptr(), out_lo, n) };
+    // SAFETY: As above.
+    unsafe { ptr::copy_nonoverlapping(st.virt_dst.hi.as_ptr(), out_hi, n) };
+    // SAFETY: Validated non-null and aligned.
+    unsafe { ptr::write(out_cnt, u32::try_from(n).unwrap_or(0)) };
+    // SAFETY: Validated non-null and aligned.
+    unsafe { ptr::write(out_flags, st.virt_dst.flags) };
+    VGPU_OK
+}
+
+/// Reads one host mirror entry; nonzero return means "not a table we own".
+pub type VgpuCeMirrorEntryFn =
+    unsafe extern "C" fn(ctx: *mut c_void, level: u32, dma: u64, idx: u32, out: *mut u64) -> i32;
+
+struct CMirror {
+    ctx: *mut c_void,
+    entry: VgpuCeMirrorEntryFn,
+}
+
+impl MirrorReader for CMirror {
+    fn entry(&mut self, level: u8, dma: u64, idx: usize) -> Option<u64> {
+        let mut e = 0u64;
+        let idx = u32::try_from(idx).ok()?;
+        // SAFETY: the caller of `vgpu_ce_exact_resolve_v1` supplied a callback that is
+        // valid for `ctx`; `e` outlives the call.
+        let rc = unsafe { (self.entry)(self.ctx, u32::from(level), dma, idx, &raw mut e) };
+        (rc == 0).then_some(e)
+    }
+}
+
+/// Walk the host mirror rooted at `root_dma` for `n` ranges and append the guest
+/// VRAM extents behind them to `ext_lo`/`ext_hi`, starting at `*io_cnt`.
+/// Returns a `ResolveStatus` value (0 = complete) or a negative `VGPU_ERR_*`.
+///
+/// # Safety
+/// `lo`/`hi` must point to `n` readable `u64`s, `ext_lo`/`ext_hi` to `ext_cap`
+/// writable ones that do not overlap, `io_cnt` to a `u32`, and `entry` must be
+/// callable with `ctx`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_ce_exact_resolve_v1(
+    lo: *const u64,
+    hi: *const u64,
+    n: u32,
+    root_dma: u64,
+    slice_base: u64,
+    slice_size: u64,
+    entry: Option<VgpuCeMirrorEntryFn>,
+    ctx: *mut c_void,
+    ext_lo: *mut u64,
+    ext_hi: *mut u64,
+    ext_cap: u32,
+    io_cnt: *mut u32,
+) -> i32 {
+    let (Some(entry), Ok(n), Ok(cap)) = (entry, usize::try_from(n), usize::try_from(ext_cap)) else {
+        return VGPU_ERR_INVAL;
+    };
+    if lo.is_null()
+        || !lo.is_aligned()
+        || hi.is_null()
+        || !hi.is_aligned()
+        || ext_lo.is_null()
+        || !ext_lo.is_aligned()
+        || ext_hi.is_null()
+        || !ext_hi.is_aligned()
+        || io_cnt.is_null()
+        || !io_cnt.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: validated above and sized by the caller for `n` entries.
+    let lo = unsafe { slice::from_raw_parts(lo, n) };
+    // SAFETY: as above.
+    let hi = unsafe { slice::from_raw_parts(hi, n) };
+    // SAFETY: validated above, sized by the caller for `cap` entries, no overlap.
+    let elo = unsafe { slice::from_raw_parts_mut(ext_lo, cap) };
+    // SAFETY: as above.
+    let ehi = unsafe { slice::from_raw_parts_mut(ext_hi, cap) };
+    // SAFETY: validated non-null and aligned; exclusively held by the caller.
+    let cnt = unsafe { &mut *io_cnt };
+    let mut out = ExtentList {
+        lo: elo,
+        hi: ehi,
+        cnt: usize::try_from(*cnt).unwrap_or(cap).min(cap),
+    };
+    let st = resolve_ranges(
+        &mut CMirror { ctx, entry },
+        root_dma,
+        lo.iter().copied().zip(hi.iter().copied()),
+        VramSlice {
+            base: slice_base,
+            size: slice_size,
+        },
+        &mut out,
+    );
+    *cnt = u32::try_from(out.cnt).unwrap_or(0);
+    match st {
+        ResolveStatus::Ok => 0,
+        ResolveStatus::Absent => 1,
+        ResolveStatus::Foreign => 2,
+        ResolveStatus::TooBig => 3,
+        ResolveStatus::Overflow => 4,
+    }
 }
 
 // ---------------------------------------------------------------------------

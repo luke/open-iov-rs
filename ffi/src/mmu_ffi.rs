@@ -434,7 +434,12 @@ struct CVasOps {
     pt_finish: VgpuVasFinishFn,
     pin_gpa: VgpuVasPinGpaFn,
     cond_resched: VgpuVasCondReschedFn,
+    /// `pt_acquire` last returned `VGPU_VAS_ACQUIRE_UNUSABLE`.
+    unusable: bool,
 }
+
+/// `pt_acquire` result: the guest entry points at memory that is not there.
+const VGPU_VAS_ACQUIRE_UNUSABLE: i32 = 1;
 
 impl VasMirrorOps for CVasOps {
     fn pt_acquire(
@@ -466,6 +471,7 @@ impl VasMirrorOps for CVasOps {
                 &raw mut info,
             )
         };
+        self.unusable = rc == VGPU_VAS_ACQUIRE_UNUSABLE;
         if rc != 0 || info.hdl == 0 {
             return None;
         }
@@ -480,6 +486,10 @@ impl VasMirrorOps for CVasOps {
             last_hash: info.last_hash,
             reserved_slot: info.reserved_slot,
         })
+    }
+
+    fn last_acquire_unusable(&self) -> bool {
+        self.unusable
     }
 
     fn pt_read_guest(&mut self, hdl: u64, dst: &mut [u64]) -> bool {
@@ -606,6 +616,7 @@ pub unsafe extern "C" fn vgpu_vas_mirror_pd3_v1(
         pt_finish: fin,
         pin_gpa: pin,
         cond_resched: resched,
+        unusable: false,
     };
     // SAFETY: `g_pd3` points to 4 aligned u64 entries.
     let pd3_arr: [u64; 4] = unsafe { ptr::read(g_pd3.cast::<[u64; 4]>()) };
@@ -935,6 +946,7 @@ pub unsafe extern "C" fn vgpu_vas_mirror_pd4_v3(
         pt_finish: fin,
         pin_gpa: pin,
         cond_resched: resched,
+        unusable: false,
     };
     // SAFETY: `g_pd4` points to 2 aligned u64 entries.
     let pd4_arr: [u64; 2] = unsafe { ptr::read(g_pd4.cast::<[u64; 2]>()) };

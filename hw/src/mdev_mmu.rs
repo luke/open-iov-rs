@@ -189,12 +189,14 @@ impl GmmuFmt for GmmuV2 {
 
     #[inline]
     fn translate_vas_vid_leaf(sl: VramSlice, gpte: u64, leaf_bytes: u64, insts: &[u64]) -> u64 {
-        translate_vas_vid_leaf(sl, gpte, leaf_bytes, insts, insts.len())
+        let hpte = translate_vas_vid_leaf(sl, gpte, leaf_bytes, insts, insts.len());
+        crate::compr::vid_leaf(gpte, hpte, leaf_bytes)
     }
 
     #[inline]
     fn translate_bar1_vid_leaf(sl: VramSlice, gpte: u64, leaf_bytes: u64, insts: &[u64]) -> u64 {
-        translate_bar1_vid_leaf(sl, gpte, leaf_bytes, insts, insts.len())
+        let hpte = translate_bar1_vid_leaf(sl, gpte, leaf_bytes, insts, insts.len());
+        crate::compr::vid_leaf(gpte, hpte, leaf_bytes)
     }
 
     #[inline]
@@ -1464,6 +1466,12 @@ pub trait VasMirrorOps {
     /// Pin guest 4 KiB GPA -> `Some((host_dma, in_2m_contig_run))`.
     fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)>;
     fn cond_resched(&mut self);
+    /// Whether the last [`VasMirrorOps::pt_acquire`] failed only because the guest entry
+    /// points at memory that is not there. The entry is then left unmapped and looked at
+    /// again on the next walk; any other failure still ends the walk.
+    fn last_acquire_unusable(&self) -> bool {
+        false
+    }
 }
 
 /// Caller-owned per-VM heap scratch buffers for VAS mirroring (~20.5 KiB, zero stack).
@@ -1699,7 +1707,17 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
             },
             PdeTarget::Vid(s_pa) | PdeTarget::Sys(s_pa) => {
                 let s_sys = matches!(F::decode_pde(g_sml, false), PdeTarget::Sys(_));
-                let snode = ops.pt_acquire(s_pa, s_sys, 4, node.hdl)?;
+                let Some(snode) = ops.pt_acquire(s_pa, s_sys, 4, node.hdl) else {
+                    // Unmap the whole slot: the large page must not show through where
+                    // small entries that cannot be read may say something else.
+                    let mut bad = false;
+                    unusable_child(ops, &mut node_has_sys_desc, &mut bad)?;
+                    pd0_pin_fail = true;
+                    ops.pt_write_host(node.hdl, idx_big, 0);
+                    ops.pt_write_host(node.hdl, idx_sml, 0);
+                    i = i.saturating_add(1);
+                    continue;
+                };
                 if s_sys {
                     node_has_sys_desc = true;
                 }
@@ -1900,7 +1918,15 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                 },
                 PdeTarget::Vid(b_pa) | PdeTarget::Sys(b_pa) => {
                     let b_sys = matches!(F::decode_pde(g_big, true), PdeTarget::Sys(_));
-                    let bnode = ops.pt_acquire(b_pa, b_sys, 5, node.hdl)?;
+                    let Some(bnode) = ops.pt_acquire(b_pa, b_sys, 5, node.hdl) else {
+                        let mut bad = false;
+                        unusable_child(ops, &mut node_has_sys_desc, &mut bad)?;
+                        pd0_pin_fail = true;
+                        ops.pt_write_host(node.hdl, idx_big, 0);
+                        ops.pt_write_host(node.hdl, idx_sml, h_sml);
+                        i = i.saturating_add(1);
+                        continue;
+                    };
                     if b_sys {
                         node_has_sys_desc = true;
                     }
@@ -2166,10 +2192,27 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
     Some((node.host_dma, pd0_sys || node_has_sys_desc))
 }
 
+/// A child table could not be mirrored: unmap the entry if only its address is bad (a page
+/// table page the guest has freed and reused holds arbitrary data), else give up the walk.
+/// `node_has_sys_desc` keeps every walk coming back to this table until the entry is good.
+fn unusable_child<O: VasMirrorOps>(
+    ops: &O,
+    node_has_sys_desc: &mut bool,
+    unusable: &mut bool,
+) -> Option<u64> {
+    if !ops.last_acquire_unusable() {
+        return None;
+    }
+    *node_has_sys_desc = true;
+    *unusable = true;
+    Some(0)
+}
+
 fn mirror_pde_child<F: GmmuFmt, O: VasMirrorOps, ChildFn>(
     ops: &mut O,
     e: u64,
     node_has_sys_desc: &mut bool,
+    unusable: &mut bool,
     mut mirror_child: ChildFn,
 ) -> Option<u64>
 where
@@ -2178,7 +2221,9 @@ where
     match F::decode_pde(e, false) {
         PdeTarget::Sparse => Some(F::SPARSE_PDE),
         PdeTarget::Vid(c_pa) => {
-            let (cdma, c_has_sys) = mirror_child(ops, c_pa, false)?;
+            let Some((cdma, c_has_sys)) = mirror_child(ops, c_pa, false) else {
+                return unusable_child(ops, node_has_sys_desc, unusable);
+            };
             if c_has_sys {
                 *node_has_sys_desc = true;
             }
@@ -2186,7 +2231,9 @@ where
         },
         PdeTarget::Sys(c_pa) => {
             *node_has_sys_desc = true;
-            let (cdma, _) = mirror_child(ops, c_pa, true)?;
+            let Some((cdma, _)) = mirror_child(ops, c_pa, true) else {
+                return unusable_child(ops, node_has_sys_desc, unusable);
+            };
             Some(F::encode_sys_pde4k(e, cdma))
         },
         PdeTarget::Invalid => Some(0),
@@ -2228,6 +2275,7 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
     let dir_hash = vas_table_hash_u64s(&scratch.g_pd1);
     let dir_unchanged = node.hash_valid && node.last_hash == dir_hash && !hole_needs_strip;
     let mut node_has_sys_desc = false;
+    let mut any_bad = false;
 
     let mut i: usize = 0;
     while i < 512 {
@@ -2247,10 +2295,16 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
         let e = scratch.g_pd1.get(i).copied().unwrap_or(0);
         // Preserve GSP-RM server-reserved slot when host already holds a firmware-populated
         // server PDE (VID_MEM=2 on discrete GPUs, SYS_COH=4 on 0FB GB10) or guest has no PDE.
+        // On discrete GPUs a SYS_COH PDE in this slot is one the mirror itself wrote (every
+        // mirror PDE is SYS_COH), not a firmware PDE: preserving it would freeze the guest's
+        // PD0 under that slot forever (AD107 Windows: CE FAULT_PTE at VA 0x040b3000).
         if i32::try_from(i).ok() == Some(node.reserved_slot) {
             let prev_h = ops.pt_read_host(node.hdl, i);
+            let zero_fb = sl.size == 0;
             if prev_h != 0
-                && (e == 0 || (prev_h & 6u64) == 2u64 || (prev_h & 6u64) == 4u64)
+                && (e == 0
+                    || (prev_h & 6u64) == 2u64
+                    || (zero_fb && (prev_h & 6u64) == 4u64))
             {
                 i = i.saturating_add(1);
                 continue;
@@ -2261,14 +2315,23 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
             continue;
         }
         if dir_unchanged {
+            // The host entry was written when this hash was recorded, so only
+            // entries with a child table need a visit. Windows fills whole
+            // directories with sparse entries.
+            if matches!(F::decode_pde(e, false), PdeTarget::Invalid | PdeTarget::Sparse) {
+                i = i.saturating_add(1);
+                continue;
+            }
             ops.cond_resched();
         }
-        let h_new = mirror_pde_child::<F, _, _>(ops, e, &mut node_has_sys_desc, |o, c_pa, c_sys| {
+        let mut bad = false;
+        let h_new = mirror_pde_child::<F, _, _>(ops, e, &mut node_has_sys_desc, &mut bad, |o, c_pa, c_sys| {
             mirror_pd0_fmt::<F, _>(o, sl, node.hdl, c_pa, c_sys, insts, scratch, vid_cnt, sys_cnt)
         })?;
-        if !dir_unchanged {
+        if !dir_unchanged || bad {
             ops.pt_write_host(node.hdl, i, h_new);
         }
+        any_bad |= bad;
         i = i.saturating_add(1);
     }
 
@@ -2279,7 +2342,7 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
         node_has_sys_desc,
         true,
         dir_hash,
-        true,
+        !any_bad,
         true,
         false,
     );
@@ -2318,6 +2381,7 @@ fn mirror_pd2<F: GmmuFmt, O: VasMirrorOps>(
     let dir_hash = vas_table_hash_u64s(&scratch.g_pd2);
     let dir_unchanged = node.hash_valid && node.last_hash == dir_hash;
     let mut node_has_sys_desc = false;
+    let mut any_bad = false;
 
     let mut i: usize = 0;
     while i < 512 {
@@ -2327,14 +2391,16 @@ fn mirror_pd2<F: GmmuFmt, O: VasMirrorOps>(
             continue;
         }
         let strip_hole = pd3_is_shadow_hole && i == SHADOW_VA_HOLE_PD2;
-        let h_new = mirror_pde_child::<F, _, _>(ops, e, &mut node_has_sys_desc, |o, c_pa, c_sys| {
+        let mut bad = false;
+        let h_new = mirror_pde_child::<F, _, _>(ops, e, &mut node_has_sys_desc, &mut bad, |o, c_pa, c_sys| {
             mirror_pd1::<F, _>(
                 o, sl, node.hdl, c_pa, c_sys, strip_hole, insts, scratch, vid_cnt, sys_cnt,
             )
         })?;
-        if !dir_unchanged {
+        if !dir_unchanged || bad {
             ops.pt_write_host(node.hdl, i, h_new);
         }
+        any_bad |= bad;
         i = i.saturating_add(1);
     }
 
@@ -2345,7 +2411,7 @@ fn mirror_pd2<F: GmmuFmt, O: VasMirrorOps>(
         node_has_sys_desc,
         true,
         dir_hash,
-        true,
+        !any_bad,
         true,
         false,
     );
@@ -2384,6 +2450,7 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
     let dir_hash = vas_table_hash_u64s(&scratch.g_pd3);
     let dir_unchanged = node.hash_valid && node.last_hash == dir_hash;
     let mut node_has_sys_desc = false;
+    let mut any_bad = false;
 
     let mut i: usize = 0;
     while i < 512 {
@@ -2393,15 +2460,17 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
             continue;
         }
         let pd3_is_hole = pd4_is_shadow_hole && i == SHADOW_VA_HOLE_PD3;
+        let mut bad = false;
         let h_new =
-            mirror_pde_child::<GmmuV3, _, _>(ops, e, &mut node_has_sys_desc, |o, c_pa, c_sys| {
+            mirror_pde_child::<GmmuV3, _, _>(ops, e, &mut node_has_sys_desc, &mut bad, |o, c_pa, c_sys| {
                 mirror_pd2::<GmmuV3, _>(
                     o, sl, node.hdl, c_pa, c_sys, pd3_is_hole, insts, scratch, vid_cnt, sys_cnt,
                 )
             })?;
-        if !dir_unchanged {
+        if !dir_unchanged || bad {
             ops.pt_write_host(node.hdl, i, h_new);
         }
+        any_bad |= bad;
         i = i.saturating_add(1);
     }
 
@@ -2412,7 +2481,7 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
         node_has_sys_desc,
         true,
         dir_hash,
-        true,
+        !any_bad,
         true,
         false,
     );
@@ -2446,8 +2515,9 @@ where
     while i < g_root.len() {
         let e = g_root.get(i).copied().unwrap_or(0);
         let is_hole = i == hole_idx;
+        let mut bad = false;
         let Some(h_new) =
-            mirror_pde_child::<F, _, _>(ops, e, &mut root_has_sys_desc, |o, c_pa, c_sys| {
+            mirror_pde_child::<F, _, _>(ops, e, &mut root_has_sys_desc, &mut bad, |o, c_pa, c_sys| {
                 mirror_child(
                     o,
                     root_node.hdl,
@@ -2577,6 +2647,13 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
     clippy::cast_lossless,
     clippy::as_conversions,
     clippy::slow_vector_initialization
+)]
+#[allow(
+    clippy::items_after_statements,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::bool_to_int_with_if
 )]
 mod tests {
     extern crate alloc;
@@ -3696,6 +3773,60 @@ mod tests {
         );
     }
 
+    fn v2_pd1_reserved_slot_case(prev_h: u64) -> (u64, bool) {
+        let sl = VramSlice { base: 0x1_0000_0000u64, size: 0x4000_0000u64 };
+        let pd1_pa = 0x10_0000u64;
+        let pd0_pa = 0x3e2f_5000u64;
+        let g_pde = (pd0_pa >> 12 << 8) | 0x22u64; // VID PDE -> guest PD0
+        let mut ops = RecVasBackend {
+            guest_pages: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            pool: Vec::new(),
+        };
+        let mut g_pd1 = alloc::vec![0u64; 512];
+        g_pd1[0] = g_pde;
+        ops.guest_pages.insert((pd1_pa, false), g_pd1);
+        ops.guest_pages.insert((pd0_pa, false), alloc::vec![0u64; 512]);
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+        let _ = ops.pt_acquire(pd1_pa, false, 1, 0).unwrap();
+        let idx = ops.nodes[&(pd1_pa, false, 1)];
+        ops.pool[idx].reserved_slot = 0;
+        ops.pool[idx].host_entries[0] = prev_h;
+        let (mut vid_cnt, mut sys_cnt) = (0u32, 0u32);
+        assert!(mirror_pd1::<GmmuV2, _>(
+            &mut ops, sl, 0, pd1_pa, false, false, &[], &mut scratch, &mut vid_cnt, &mut sys_cnt
+        )
+        .is_some());
+        (ops.pool[idx].host_entries[0], ops.nodes.contains_key(&(pd0_pa, false, 0)))
+    }
+
+    #[test]
+    fn v2_pd1_reserved_slot_resyncs_mirror_written_sys_coh_pde() {
+        // A SYS_COH PDE the mirror wrote earlier (stale host PD0 copy) must not be
+        // mistaken for a firmware server PDE on a discrete GPU: the guest PD0 is re-mirrored.
+        let stale = GmmuV2::encode_sys_pde4k((0x3e2f_5000u64 >> 12 << 8) | 0x22u64, 0x9_0000_0000u64);
+        assert_eq!(stale & 6, 4, "mirror PDEs are SYS_COH");
+        let (h, pd0_visited) = v2_pd1_reserved_slot_case(stale);
+        assert!(pd0_visited, "guest PD0 under the reserved slot must be visited");
+        assert_ne!(h, stale, "stale mirror PDE must be replaced");
+    }
+
+    #[test]
+    fn v2_pd1_reserved_slot_preserves_firmware_vid_pde() {
+        let fw = (0x12345u64 << 8) | 0x2u64; // VID_MEM PDE written by GSP-RM
+        let (h, pd0_visited) = v2_pd1_reserved_slot_case(fw);
+        assert_eq!(h, fw, "firmware VID server PDE must be preserved");
+        assert!(!pd0_visited);
+    }
+
     #[test]
     fn vas_table_hash_4way_detects_single_bit_flips_all_lanes() {
         let mut tbl32 = [0u64; 32];
@@ -3931,5 +4062,458 @@ mod tests {
         assert!(r2.ok);
         assert_eq!(ops.pin_calls, 0, "split 2 MiB leaf must not re-pin when PD0 is unchanged");
         assert_eq!(ops.write_calls, 2, "unchanged PD3/PD2/PD1/PD0 must skip redundant host writes");
+    }
+
+    /// Backend that marks directories like `mdev_propagate_child_dirty` does with
+    /// `vas_skip=1`: through every parent that ever linked a table.
+    struct EdgeBackend {
+        inner: RecVasBackend,
+        parents: Vec<Vec<usize>>,
+        acquires: u32,
+        rescheds: u32,
+        latest_parent_only: bool,
+        mark_everything: bool,
+        split_64k: bool,
+    }
+
+    impl EdgeBackend {
+        fn new(guest_pages: BTreeMap<(u64, bool), Vec<u64>>) -> Self {
+            Self {
+                inner: RecVasBackend {
+                    guest_pages,
+                    nodes: BTreeMap::new(),
+                    pool: Vec::new(),
+                },
+                parents: Vec::new(),
+                acquires: 0,
+                rescheds: 0,
+                latest_parent_only: false,
+                mark_everything: false,
+                split_64k: false,
+            }
+        }
+
+        fn mark_above(&mut self, ni: usize) {
+            let ps = self.parents[ni].clone();
+            for p in ps {
+                self.inner.pool[p].child_dirty = true;
+                self.mark_above(p);
+            }
+        }
+
+        fn guest_wrote(&mut self, page: u64) {
+            for ni in 0..self.inner.pool.len() {
+                let n = &mut self.inner.pool[ni];
+                if !n.is_sys && n.guest_pa & !0xfff == page {
+                    n.dirty = true;
+                    self.mark_above(ni);
+                }
+            }
+            if self.mark_everything {
+                for n in &mut self.inner.pool {
+                    n.child_dirty = true;
+                }
+            }
+        }
+    }
+
+    impl VasMirrorOps for EdgeBackend {
+        fn pt_acquire(&mut self, pa: u64, sys: bool, lvl: u8, ph: u64) -> Option<VasPtNodeInfo> {
+            self.acquires += 1;
+            let r = self.inner.pt_acquire(pa, sys, lvl, ph)?;
+            let ni = r.hdl as usize - 1;
+            if self.parents.len() <= ni {
+                self.parents.resize(ni + 1, Vec::new());
+            }
+            if ph != 0 {
+                let p = ph as usize - 1;
+                if self.latest_parent_only {
+                    self.parents[ni].clear();
+                }
+                if !self.parents[ni].contains(&p) {
+                    self.parents[ni].push(p);
+                }
+            }
+            Some(r)
+        }
+        fn pt_read_guest(&mut self, hdl: u64, dst: &mut [u64]) -> bool {
+            self.inner.pt_read_guest(hdl, dst)
+        }
+        fn pt_read_host(&mut self, hdl: u64, idx: usize) -> u64 {
+            self.inner.pt_read_host(hdl, idx)
+        }
+        fn pt_write_host(&mut self, hdl: u64, idx: usize, val: u64) {
+            self.inner.pt_write_host(hdl, idx, val);
+        }
+        fn pt_finish(
+            &mut self,
+            hdl: u64,
+            ph: u64,
+            sys: bool,
+            has_sys: bool,
+            set_hash: bool,
+            hash: u64,
+            hash_valid: bool,
+            clear: bool,
+            barrier: bool,
+        ) {
+            self.inner
+                .pt_finish(hdl, ph, sys, has_sys, set_hash, hash, hash_valid, clear, barrier);
+        }
+        fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)> {
+            // Pages that are not contiguous in host memory force the per-slot split
+            // tables, which depend on a possibly shared PT_SMALL.
+            let swap = if self.split_64k && gpa & 0x40_0000 != 0 {
+                0x1000
+            } else {
+                0
+            };
+            Some((0x8_0000_0000 + (gpa ^ swap), false))
+        }
+        fn cond_resched(&mut self) {
+            self.rescheds += 1;
+        }
+    }
+
+    fn edge_scratch() -> VasMirrorScratch {
+        VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        }
+    }
+
+    const EDGE_SL: VramSlice = VramSlice {
+        base: 0x1_0000_0000,
+        size: 0x1000_0000,
+    };
+
+    fn edge_walk(b: &mut EdgeBackend, root: u64) -> usize {
+        let g = b.inner.guest_pages[&(root, false)].clone();
+        let pd3 = [g[0], g[1], g[2], g[3]];
+        let r = vas_mirror_pd3_v1(b, EDGE_SL, root, false, &pd3, &[], &mut edge_scratch());
+        assert!(r.ok);
+        b.inner.nodes[&(root, false, 3)]
+    }
+
+    /// Everything the GPU can reach from a host table, without host addresses.
+    fn edge_reach(b: &EdgeBackend, ni: usize, level: u8, path: u64, out: &mut Vec<(u64, u64)>) {
+        let by_dma = |dma: u64| b.inner.pool.iter().position(|n| n.host_dma == dma).unwrap();
+        let count = match level {
+            3 => 4,
+            5 => 32,
+            _ => 512,
+        };
+        for i in 0..count {
+            let e = b.inner.pool[ni].host_entries[i];
+            let p = path * 1024 + i as u64;
+            if e == 0 {
+                continue;
+            }
+            if level >= 4 || e & 1 != 0 || e & 6 == 0 {
+                out.push((p, e));
+            } else if level == 0 && i % 2 == 0 {
+                edge_reach(b, by_dma(((e >> 4) & 0x0000_ffff_ffff_ffff) << 8), 5, p, out);
+            } else {
+                let child = if level == 0 { 4 } else { level - 1 };
+                edge_reach(b, by_dma(((e >> 8) & 0x0fff_ffff_ffff) << 12), child, p, out);
+            }
+        }
+    }
+
+    /// Random writes to shared VRAM tables of three address spaces. After each round the
+    /// GPU must see the same as when every directory is visited (`vas_skip=0`) and,
+    /// without split tables, the same as after mirroring from scratch.
+    /// (With them, a 64 KiB table shared by two PD0 slots can stay stale in the second
+    /// slot when it changes between split and unsplit, however much is revisited.)
+    /// Returns the rounds that differed, and the table visits for both.
+    fn edge_run(latest_parent_only: bool, split_64k: bool) -> (u32, u32, u32) {
+        let mut seed: u64 = 0x1234_5678_9abc_def1;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        };
+        // Four tables per level, all shared: 1=PD3 2=PD2 3=PD1 4=PD0 5=PT_SMALL 6=PT_BIG.
+        let pa = |lvl: u64, k: u64| (lvl << 16) + k * 0x1000;
+        let entry = |lvl: u64, slot: u64, r: u64, k: u64| -> u64 {
+            let vid = |p: u64| ((p >> 12) << 8) | 2;
+            match (lvl, r) {
+                (_, 0) | (1..=3, 1) => 0,
+                (1..=3, 2) | (_, 1) => CANONICAL_SPARSE,
+                (1..=3, _) => vid(pa(lvl + 1, k % 4)),
+                (4, _) if slot % 2 == 1 => vid(pa(5, k % 4)),
+                (4, _) => ((pa(6, k % 4) >> 8) << 4) | 2,
+                (5, 2 | 3) => (((0x80_0000 + k * 0x1000) >> 12) << 8) | 1,
+                (5, _) => (((0x100_0000 + k * 0x1000) >> 12) << 8) | 5,
+                (_, 2 | 3) => (((0x80_0000 + k * 0x1_0000) >> 12) << 8) | 1,
+                _ => (((0x100_0000 + k * 0x1_0000) >> 12) << 8) | 5,
+            }
+        };
+        let slots = |lvl: u64| if lvl == 1 { 4 } else { 8 };
+        let mut pages = BTreeMap::new();
+        for lvl in 1..=6u64 {
+            for k in 0..4u64 {
+                let mut t = Vec::new();
+                t.resize(512, 0u64);
+                for s in 0..slots(lvl) {
+                    t[s as usize] = entry(lvl, s, rnd(8), rnd(128));
+                }
+                pages.insert((pa(lvl, k), false), t);
+            }
+        }
+        let roots = [pa(1, 0), pa(1, 1), pa(1, 2)];
+        let mut inc = EdgeBackend::new(pages);
+        inc.latest_parent_only = latest_parent_only;
+        inc.split_64k = split_64k;
+        let mut all = EdgeBackend::new(inc.inner.guest_pages.clone());
+        all.mark_everything = true;
+        all.split_64k = split_64k;
+        let mut wrong = 0;
+        for _ in 0..200 {
+            for r in roots {
+                let _ = edge_walk(&mut inc, r);
+                let _ = edge_walk(&mut all, r);
+            }
+            let mut fresh = EdgeBackend::new(inc.inner.guest_pages.clone());
+            let mut same = true;
+            for r in roots {
+                let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
+                edge_reach(&inc, inc.inner.nodes[&(r, false, 3)], 3, 0, &mut a);
+                edge_reach(&all, all.inner.nodes[&(r, false, 3)], 3, 0, &mut b);
+                same &= a == b;
+                if !split_64k {
+                    let fi = edge_walk(&mut fresh, r);
+                    edge_reach(&fresh, fi, 3, 0, &mut c);
+                    same &= a == c;
+                }
+            }
+            wrong += u32::from(!same);
+            for _ in 0..=rnd(2) {
+                let (lvl, k) = (1 + rnd(6), rnd(4));
+                let s = rnd(slots(lvl));
+                let e = entry(lvl, s, rnd(8), rnd(128));
+                for b in [&mut inc, &mut all] {
+                    b.inner.guest_pages.get_mut(&(pa(lvl, k), false)).unwrap()[s as usize] = e;
+                    b.guest_wrote(pa(lvl, k));
+                }
+            }
+        }
+        (wrong, inc.acquires, all.acquires)
+    }
+
+    #[test]
+    fn marking_all_recorded_parents_keeps_shared_tables_in_sync() {
+        for split_64k in [false, true] {
+            let (wrong, visits, all) = edge_run(false, split_64k);
+            assert_eq!(wrong, 0, "split_64k={split_64k}");
+            assert!(visits < all, "visits={visits} all={all}");
+            // The comparison must notice a missing parent.
+            assert!(edge_run(true, split_64k).0 > 0);
+        }
+    }
+
+    #[test]
+    fn unchanged_pd1_visits_only_entries_with_a_child() {
+        let vid = |p: u64| ((p >> 12) << 8) | 2;
+        let mut pages = BTreeMap::new();
+        let mut table = |pa: u64, set: &[(usize, u64)], fill: u64| {
+            let mut t = Vec::new();
+            t.resize(512, fill);
+            for &(i, e) in set {
+                t[i] = e;
+            }
+            pages.insert((pa, false), t);
+        };
+        table(0x1000, &[(0, vid(0x2000))], 0);
+        table(0x2000, &[(0, vid(0x3000))], 0);
+        table(0x3000, &[(7, vid(0x4000))], CANONICAL_SPARSE);
+        table(0x4000, &[], 0);
+        let mut b = EdgeBackend::new(pages);
+        let _ = edge_walk(&mut b, 0x1000);
+        let pd1 = b.inner.nodes[&(0x3000, false, 1)];
+        let before = b.inner.pool[pd1].host_entries.clone();
+        assert_eq!(before[8], CANONICAL_SPARSE);
+
+        b.guest_wrote(0x4000);
+        b.rescheds = 0;
+        let _ = edge_walk(&mut b, 0x1000);
+        assert_eq!(b.rescheds, 1);
+        assert_eq!(b.inner.pool[pd1].host_entries, before);
+
+        // A sparse entry that gains a child is still picked up.
+        b.inner.guest_pages.get_mut(&(0x3000, false)).unwrap()[8] = vid(0x4000);
+        b.guest_wrote(0x3000);
+        let _ = edge_walk(&mut b, 0x1000);
+        assert_eq!(b.inner.pool[pd1].host_entries[8], before[7]);
+    }
+
+    /// `RecVasBackend` where some table addresses do not exist, and allocation can fail.
+    struct HoleyVasBackend {
+        inner: RecVasBackend,
+        gone: alloc::collections::BTreeSet<u64>,
+        no_memory: bool,
+        unusable: bool,
+    }
+
+    impl VasMirrorOps for HoleyVasBackend {
+        fn pt_acquire(&mut self, pa: u64, sys: bool, lvl: u8, ph: u64) -> Option<VasPtNodeInfo> {
+            self.unusable = !self.no_memory && self.gone.contains(&pa);
+            if self.no_memory || self.unusable {
+                return None;
+            }
+            self.inner.pt_acquire(pa, sys, lvl, ph)
+        }
+        fn pt_read_guest(&mut self, hdl: u64, dst: &mut [u64]) -> bool {
+            self.inner.pt_read_guest(hdl, dst)
+        }
+        fn pt_read_host(&mut self, hdl: u64, idx: usize) -> u64 {
+            self.inner.pt_read_host(hdl, idx)
+        }
+        fn pt_write_host(&mut self, hdl: u64, idx: usize, val: u64) {
+            self.inner.pt_write_host(hdl, idx, val);
+        }
+        fn pt_finish(
+            &mut self, hdl: u64, parent_hdl: u64, is_sys_node: bool, has_sys_desc: bool,
+            set_hash: bool, new_hash: u64, hash_valid: bool, clear_child_dirty: bool, barrier: bool,
+        ) {
+            self.inner.pt_finish(
+                hdl, parent_hdl, is_sys_node, has_sys_desc, set_hash, new_hash, hash_valid,
+                clear_child_dirty, barrier,
+            );
+        }
+        fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)> {
+            if gpa >= 0x1000_0000_0000 {
+                return None;
+            }
+            self.inner.pin_gpa(gpa)
+        }
+        fn cond_resched(&mut self) {}
+        fn last_acquire_unusable(&self) -> bool {
+            self.unusable
+        }
+    }
+
+    const fn v1_pde(pa: u64, ap: u64) -> u64 {
+        ((pa >> 12) << 8) | (ap << 1)
+    }
+
+    /// PD3[0] -> PD2[0] -> PD1[0,1] -> PD0[0] -> small table with one good page.
+    fn holey_tree() -> (HoleyVasBackend, [u64; 4]) {
+        let mut g = BTreeMap::new();
+        let one = |e: &[(usize, u64)]| {
+            let mut v = alloc::vec![0u64; 512];
+            for &(i, x) in e {
+                v[i] = x;
+            }
+            v
+        };
+        g.insert((0x2_0000, false), one(&[(0, v1_pde(0x3_0000, 1))]));
+        g.insert((0x3_0000, false), one(&[(0, v1_pde(0x4_0000, 1)), (1, v1_pde(0x6_0000, 1))]));
+        g.insert((0x4_0000, false), one(&[(1, v1_pde(0x5_0000, 1))]));
+        g.insert((0x6_0000, false), one(&[(1, v1_pde(0x5_0000, 1))]));
+        g.insert((0x5_0000, false), one(&[(3, v1_pde(0x123_0000, 2) | 1)]));
+        let ops = HoleyVasBackend {
+            inner: RecVasBackend { guest_pages: g, nodes: BTreeMap::new(), pool: Vec::new() },
+            gone: alloc::collections::BTreeSet::new(),
+            no_memory: false,
+            unusable: false,
+        };
+        (ops, [v1_pde(0x2_0000, 1), 0, 0, 0])
+    }
+
+    fn holey_walk(ops: &mut HoleyVasBackend, root: &[u64; 4]) -> VasMirrorResult {
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512], g_pd2: [0; 512], g_pd1: [0; 512], g_pd0: [0; 512],
+            g_sml: [0; 512], g_big: [0; 32], tmp_big: [0; 32],
+        };
+        let sl = VramSlice { base: 0x1_0000_0000, size: 0x4000_0000 };
+        vas_mirror_pd3_v1(ops, sl, 0x1_0000, false, root, &[], &mut scratch)
+    }
+
+    fn holey_host(ops: &HoleyVasBackend, pa: u64, lvl: u8, idx: usize) -> u64 {
+        ops.inner
+            .nodes
+            .iter()
+            .find(|((p, _, l), _)| *p == pa && (*l & 0x7f) == lvl)
+            .map_or(0, |(_, &i)| ops.inner.pool[i].host_entries[idx])
+    }
+
+    fn holey_set(ops: &mut HoleyVasBackend, pa: u64, idx: usize, val: u64) {
+        ops.inner.guest_pages.get_mut(&(pa, false)).unwrap()[idx] = val;
+        for n in &mut ops.inner.pool {
+            n.dirty |= n.guest_pa == pa;
+            n.child_dirty = true;
+        }
+    }
+
+    #[test]
+    fn vas_mirror_junk_directory_entry_unmaps_only_itself_and_recovers() {
+        const GONE: u64 = 0x7f7_f7f7_f000;
+        // (table, level, index): PD2, PD1, PD0 small half, PD0 big half
+        for (pa, lvl, idx) in
+            [(0x2_0000u64, 2u8, 5usize), (0x3_0000, 1, 1), (0x4_0000, 0, 7), (0x4_0000, 0, 6)]
+        {
+            for ap in [1u64, 2, 3] {
+                let (mut ops, root) = holey_tree();
+                assert!(holey_walk(&mut ops, &root).ok);
+                let good = holey_host(&ops, 0x4_0000, 0, 1);
+                let before = holey_host(&ops, pa, lvl, idx);
+                assert_ne!(good, 0);
+
+                let is_big = lvl == 0 && idx % 2 == 0;
+                let vid_mask = if ap == 1 { 0x1f_ffff_ffffu64 } else { u64::MAX };
+                let gpa = GONE & vid_mask;
+                let e = if is_big { ((gpa >> 8) << 4) | (ap << 1) } else { v1_pde(gpa, ap) };
+                let saved = ops.inner.guest_pages[&(pa, false)][idx];
+                ops.gone.insert(gpa);
+                holey_set(&mut ops, pa, idx, e);
+                for _ in 0..3 {
+                    assert!(holey_walk(&mut ops, &root).ok, "L{lvl}[{idx}] ap {ap} ended the walk");
+                    assert_eq!(holey_host(&ops, pa, lvl, idx), 0, "junk entry stayed mapped");
+                    assert_eq!(holey_host(&ops, 0x4_0000, 0, 1), good, "a good mapping was lost");
+                    assert_ne!(holey_host(&ops, 0x5_0000, 4, 3), 0);
+                }
+                // The guest puts a proper entry back.
+                holey_set(&mut ops, pa, idx, saved);
+                assert!(holey_walk(&mut ops, &root).ok);
+                assert_eq!(holey_host(&ops, pa, lvl, idx), before);
+            }
+        }
+    }
+
+    #[test]
+    fn vas_mirror_child_lost_under_unchanged_directory_is_unmapped_then_restored() {
+        let (mut ops, root) = holey_tree();
+        // A second PD0 in system memory, so every walk visits it.
+        let pd0 = ops.inner.guest_pages[&(0x6_0000, false)].clone();
+        ops.inner.guest_pages.insert((0x6_0000, true), pd0);
+        ops.inner.guest_pages.get_mut(&(0x3_0000, false)).unwrap()[1] = v1_pde(0x6_0000, 2);
+        assert!(holey_walk(&mut ops, &root).ok);
+        let before = holey_host(&ops, 0x3_0000, 1, 1);
+        assert_ne!(before, 0);
+        // Same directory contents, but the page is no longer there: no stale entry may stay.
+        ops.gone.insert(0x6_0000);
+        assert!(holey_walk(&mut ops, &root).ok);
+        assert_eq!(holey_host(&ops, 0x3_0000, 1, 1), 0);
+        assert_ne!(holey_host(&ops, 0x3_0000, 1, 0), 0);
+        ops.gone.clear();
+        assert!(holey_walk(&mut ops, &root).ok);
+        assert_eq!(holey_host(&ops, 0x3_0000, 1, 1), before);
+    }
+
+    #[test]
+    fn vas_mirror_own_allocation_failure_and_bad_root_still_fail() {
+        let (mut ops, root) = holey_tree();
+        ops.no_memory = true;
+        assert!(!holey_walk(&mut ops, &root).ok);
+        ops.no_memory = false;
+        ops.gone.insert(0x1_0000);
+        assert!(!holey_walk(&mut ops, &root).ok);
     }
 }

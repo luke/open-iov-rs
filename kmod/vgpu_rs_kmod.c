@@ -412,6 +412,33 @@ static void publish_status_read_ptr(struct vgpu_rs_dev *d, u32 rp)
 	}
 }
 
+/* DIAG: on a GSP MMU-fault event, walk the faulting VA (deferred: we hold rpc_lock here). */
+void mdev_diag_walk_va_dev(struct vgpu_rs_dev *d, u64 va);
+struct vgpu_rs_dev *mdev_diag_parent_dev(void);
+static atomic64_t g_fault_walk_va = ATOMIC64_INIT(0);
+static void fault_walk_fn(struct work_struct *w)
+{
+	u64 va = (u64)atomic64_xchg(&g_fault_walk_va, 0);
+
+	if (va)
+		mdev_diag_walk_va_dev(mdev_diag_parent_dev(), va);
+}
+static DECLARE_WORK(g_fault_walk_work, fault_walk_fn);
+
+static void fault_walk_note(const char *txt)
+{
+	const char *p = strstr(txt, "MMU Fault");
+	unsigned long long hi = 0, lo = 0;
+
+	if (!p)
+		return;
+	p = strstr(p, "@ 0x");
+	if (!p || sscanf(p, "@ 0x%llx_%llx", &hi, &lo) != 2)
+		return;
+	atomic64_set(&g_fault_walk_va, (s64)((hi << 32) | lo));
+	schedule_work(&g_fault_walk_work);
+}
+
 static ptrdiff_t kmod_queue_poll_status(void *ctx, uint8_t *out, size_t cap)
 {
 	struct vgpu_rs_dev *d = ctx;
@@ -499,7 +526,25 @@ static ptrdiff_t kmod_queue_poll_status(void *ctx, uint8_t *out, size_t cap)
 			sbuf[slen] = '\0';
 			pr_warn("vgpu_rs: GSP_EVENT fn=%u(0x%x) res=0x%x len=%u w=[0x%x,0x%x,0x%x,0x%x] txt='%s'\n",
 				ev_fn, ev_fn, ev_res, ev_len, w0, w1, w2, w3, sbuf);
+			/* For POST_EVENT (0x1003) hex-dump the full record (hClient,hEvent,
+			 * notifyIndex,data,info16,status,eventDataSize,bNotifyList,payload)
+			 * so we capture notifier 139's 8-byte payload format. */
+			if (ev_fn == 0x1003u) {
+				u32 hw[8], hi;
+
+				for (hi = 0; hi < 8u; hi++)
+					hw[hi] = le32_to_cpu(*(const __le32 *)(out + 0x50 + hi * 4u));
+				pr_warn("vgpu_rs: POST_EVENT_HEX notifier=%u rec=[%08x %08x %08x %08x %08x %08x %08x %08x]\n",
+					w2, hw[0], hw[1], hw[2], hw[3], hw[4], hw[5], hw[6], hw[7]);
+			}
+			if (ev_fn == 0x1006u)
+				fault_walk_note(sbuf);
 		}
+		/* POST_EVENT (0x1003): async notification GSP addresses to a guest
+		 * client. Re-post it into the owning guest so its event handler fires
+		 * (Windows WDDM scheduler preemption/completion waits depend on this). */
+		if (ev_fn == 0x1003u)
+			mdev_forward_post_event(d, out, (size_t)elem_count * VGPU_PAGE_SIZE);
 	}
 
 	return (ptrdiff_t)((size_t)elem_count * VGPU_PAGE_SIZE);
@@ -1306,6 +1351,102 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	return rc;
 }
 
+/* Ask GSP-RM for the highest P-state for N seconds (write N; 0 clears it). Always a
+ * finite time, so it ends by itself even if nobody clears it. */
+static DEFINE_MUTEX(boost_lock);
+static struct vgpu_rs_dev *boost_dev;
+static unsigned int perf_boost;
+static bool perf_boost_auto;
+module_param(perf_boost_auto, bool, 0644);
+MODULE_PARM_DESC(perf_boost_auto, "Keep the GPU at its highest P-state while a VM submits work; ends within 10 s of the last work (default 0)");
+atomic_t vgpu_rs_boost_work_seen = ATOMIC_INIT(0);
+static void vgpu_rs_boost_fn(struct work_struct *w);
+static DECLARE_DELAYED_WORK(boost_work, vgpu_rs_boost_fn);
+
+static void vgpu_rs_boost_set_dev(struct vgpu_rs_dev *d)
+{
+	mutex_lock(&boost_lock);
+	boost_dev = d;
+	mutex_unlock(&boost_lock);
+	/* The worker only re-arms while boost_dev is set, so this ends it. */
+	if (d)
+		schedule_delayed_work(&boost_work, HZ);
+	else
+		cancel_delayed_work_sync(&boost_work);
+}
+
+static int vgpu_rs_boost_send(unsigned int secs, bool quiet);
+
+static int perf_boost_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int secs;
+	int rc = kstrtouint(val, 0, &secs);
+
+	if (rc)
+		return rc;
+	if (secs > 600u)
+		return -EINVAL;
+	mutex_lock(&boost_lock);
+	rc = vgpu_rs_boost_send(secs, false);
+	mutex_unlock(&boost_lock);
+	return rc;
+}
+
+/* Every 3 s: if work was submitted since the last look, ask for 10 more seconds. */
+static void vgpu_rs_boost_fn(struct work_struct *w)
+{
+	static bool logged;
+
+	mutex_lock(&boost_lock);
+	if (boost_dev) {
+		if (atomic_xchg(&vgpu_rs_boost_work_seen, 0) && READ_ONCE(perf_boost_auto)) {
+			(void)vgpu_rs_boost_send(10u, logged);
+			logged = true;
+		}
+		schedule_delayed_work(&boost_work, 3 * HZ);
+	}
+	mutex_unlock(&boost_lock);
+}
+
+/* boost_lock held */
+static int vgpu_rs_boost_send(unsigned int secs, bool quiet)
+{
+	static const u32 cmds[] = { 0x2080200au, 0x20800a9au };
+	u8 req[32], rsp[64];
+	unsigned int i;
+	int rc = -ENODEV;
+
+	for (i = 0; boost_dev && boost_dev->host_subdevice && i < ARRAY_SIZE(cmds); i++) {
+		u32 res = ~0u, st = ~0u;
+		size_t rlen = 0;
+
+		memset(req, 0, sizeof(req));
+		memset(rsp, 0, sizeof(rsp));
+		put_unaligned_le32(boost_dev->host_client, req);
+		put_unaligned_le32(boost_dev->host_subdevice, req + 4);
+		put_unaligned_le32(cmds[i], req + 8);
+		put_unaligned_le32(8u, req + 16);
+		put_unaligned_le32(secs ? 2u : 0u, req + 24); /* BOOST_TO_MAX : CLEAR */
+		put_unaligned_le32(secs, req + 28);
+		rc = vgpu_rs_host_raw_rpc(boost_dev, 76u, req, sizeof(req), &res, rsp, sizeof(rsp), &rlen);
+		if (rc == VGPU_OK && rlen >= 16u)
+			st = get_unaligned_le32(rsp + 12);
+		if (!quiet || rc != VGPU_OK || res || st)
+			pr_info_ratelimited("vgpu_rs: perf_boost %u s cmd=0x%x rc=%d rpc=0x%x status=0x%x\n",
+			secs, cmds[i], rc, res, st);
+		if (rc == VGPU_OK && res == 0u && st == 0u) {
+			perf_boost = secs;
+			break;
+		}
+		if (rc == VGPU_OK)
+			rc = -EIO;
+	}
+	return rc == VGPU_OK ? 0 : (rc < 0 ? rc : -EIO);
+}
+static const struct kernel_param_ops perf_boost_ops = { .set = perf_boost_set, .get = param_get_uint };
+module_param_cb(perf_boost, &perf_boost_ops, &perf_boost, 0644);
+MODULE_PARM_DESC(perf_boost, "Write N (max 600): ask GSP for the highest P-state for N seconds; 0 clears");
+
 int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 			      u32 h_dev, u32 h_subdev)
 {
@@ -1346,6 +1487,122 @@ int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 				 h_root, h_parent, h_object);
 	mutex_unlock(&d->rpc_lock);
 	return rc;
+}
+
+/* guest_compr: let the guest use compressed colour/depth memory (Y) or hide and strip it (N).
+ * Set it while no VM runs: the guest driver reads the capability once, at start. */
+static bool guest_compr;
+/* The card manages compression tags itself (raw mode). Set once, at start, from GSP-RM. Without
+ * it a tag line is a shared index that one VM could point at another VM's tags: never allowed. */
+static bool guest_compr_hw_ok;
+static int guest_compr_set(const char *val, const struct kernel_param *kp)
+{
+	struct vgpu_rs_dev *d = mdev_diag_parent_dev();
+	bool on;
+	int rc = kstrtobool(val, &on);
+
+	if (rc)
+		return rc;
+	/* The tags of a VM's memory are reset when the VM is created, and only if this is on. */
+	if (d)
+		mutex_lock(&d->mdev_lock);
+	if (d && on != guest_compr && d->vm_id_bitmap) {
+		rc = -EBUSY;
+	} else {
+		guest_compr = on;
+		vgpu_guest_compression_set(on && READ_ONCE(guest_compr_hw_ok));
+	}
+	if (d)
+		mutex_unlock(&d->mdev_lock);
+	return rc;
+}
+
+bool vgpu_rs_guest_compr_active(void)
+{
+	return READ_ONCE(guest_compr) && READ_ONCE(guest_compr_hw_ok);
+}
+
+/* NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG: byte 2 = bUseRawModeComptaglineAllocation,
+ * byte 3 = bDisableCompbitBacking. Any failure leaves compression off. */
+static void vgpu_rs_probe_comptag_mode(struct vgpu_rs_dev *d)
+{
+	u32 h[2][2] = { { d->host_client, d->host_subdevice },
+			{ d->static_info.h_internal_client, d->static_info.h_internal_subdevice } };
+	u8 req[24 + 40], rsp[24 + 40];
+	unsigned int i;
+	bool ok = false;
+
+	for (i = 0; i < ARRAY_SIZE(h) && !ok; i++) {
+		u32 res = ~0u, st = ~0u;
+		size_t rlen = 0;
+		int rc;
+
+		if (!h[i][0] || !h[i][1])
+			continue;
+		memset(req, 0, sizeof(req));
+		memset(rsp, 0, sizeof(rsp));
+		put_unaligned_le32(h[i][0], req);
+		put_unaligned_le32(h[i][1], req + 4);
+		put_unaligned_le32(0x20800a1cu, req + 8);
+		put_unaligned_le32(40u, req + 16);
+		rc = vgpu_rs_host_raw_rpc(d, 76u, req, sizeof(req), &res, rsp, sizeof(rsp), &rlen);
+		if (rc == VGPU_OK && rlen >= sizeof(rsp))
+			st = get_unaligned_le32(rsp + 12);
+		if (rc != VGPU_OK || res || st) {
+			pr_info("vgpu_rs: MEMSYS_GET_STATIC_CONFIG client 0x%x: rc=%d rpc=0x%x status=0x%x len=%zu\n",
+				h[i][0], rc, res, st, rlen);
+			continue;
+		}
+		ok = rsp[24 + 2] == 1u && rsp[24 + 3] == 0u;
+		pr_info("vgpu_rs: compression tags: one_to_one=%u one_to_four=%u raw=%u backing_off=%u page=0x%x -> guest compression %s\n",
+			rsp[24], rsp[25], rsp[26], rsp[27], get_unaligned_le32(rsp + 24 + 20),
+			ok ? "possible" : "not possible");
+		break;
+	}
+	WRITE_ONCE(guest_compr_hw_ok, ok);
+	vgpu_guest_compression_set(guest_compr && ok);
+}
+module_param(guest_compr_hw_ok, bool, 0444);
+MODULE_PARM_DESC(guest_compr_hw_ok, "the card manages compression tags itself, so guest_compr can take effect");
+static const struct kernel_param_ops guest_compr_ops = { .set = guest_compr_set, .get = param_get_bool };
+module_param_cb(guest_compr, &guest_compr_ops, &guest_compr, 0644);
+MODULE_PARM_DESC(guest_compr, "pass the guest's video memory compression through (default off; can only change while no VM exists)");
+static int guest_compr_kept_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "4k=%llu 64k=%llu 2m=%llu\n", vgpu_guest_compression_kept(0),
+			 vgpu_guest_compression_kept(1), vgpu_guest_compression_kept(2));
+}
+static const struct kernel_param_ops guest_compr_kept_ops = { .get = guest_compr_kept_get };
+module_param_cb(guest_compr_kept, &guest_compr_kept_ops, NULL, 0444);
+
+static bool idle_event_poll = true;
+module_param(idle_event_poll, bool, 0644);
+MODULE_PARM_DESC(idle_event_poll, "Read GSP events from the VM threads when no RPC is running, instead of only during the next RPC (default on)");
+
+/* Collect GSP events while no RPC is in flight. Called by each VM's thread about once
+ * per timer tick, so it stops with the last VM and needs no teardown of its own.
+ * Costs one memory read when the queue is empty. If rpc_lock is taken, its holder is
+ * either polling the queue already or resetting the GPU. No reply can be stolen here:
+ * an RPC holds rpc_lock from submit until its reply or timeout. */
+void vgpu_rs_host_poll_events(struct vgpu_rs_dev *d)
+{
+	const struct msgq_tx_hdr *tx;
+	u32 n;
+
+	if (!READ_ONCE(idle_event_poll) || !READ_ONCE(d->stat_linked))
+		return;
+	tx = chunk_page_va(&d->queue, VGPU_QUEUE_STAT_PAGE);
+	if (le32_to_cpu(READ_ONCE(tx->write_ptr)) == READ_ONCE(d->stat_rp))
+		return;
+	if (!mutex_trylock(&d->rpc_lock))
+		return;
+	if (d->gsp_booted && !READ_ONCE(d->pf_fatal_reset) && d->rpc_rx_buf) {
+		/* kmod_queue_poll_status() hands POST_EVENTs to the owning VM. */
+		for (n = 0; n < 16u; n++)
+			if (kmod_queue_poll_status(d, d->rpc_rx_buf, VGPU_RX_BUF_SIZE) <= 0)
+				break;
+	}
+	mutex_unlock(&d->rpc_lock);
 }
 
 /* Catastrophic hardware-backed DMA-stop escalation (Astra R9/R10 #10 & #11):
@@ -1403,6 +1660,7 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_CONFIRMED || !d->gsp_booted)
 		return 0;
 
+	vgpu_rs_boost_set_dev(NULL);
 	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
 		int32_t frc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
 						  d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
@@ -1591,6 +1849,7 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	d->host_client = 0xc1d00001u;
 	d->host_device = 0x00800001u;
 	d->host_subdevice = 0x20800001u;
+	vgpu_rs_boost_set_dev(d);
 
 	if (d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB) {
 		d->fb_bytes = 0;
@@ -1669,6 +1928,7 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	}
 	wpr_top = wpr_nonwpr_start & ~((2ULL << 20) - 1ULL);
 
+	vgpu_rs_probe_comptag_mode(d);
 	pr_info("vgpu_rs: M4 FB regions (%u entries, wpr_nonwpr_start=0x%llx):\n",
 		d->fb_regions.num_regions, wpr_nonwpr_start);
 	for (r = 0; r < d->fb_regions.num_regions; r++) {
@@ -2680,6 +2940,21 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 	}
 	gsp_fuse_raw = kmod_mmio_read32(d, d->chip.reg_gsp_ucode_fuse0 +
 					4u * (fwsec_desc.ucode_id - 1u));
+	{
+		u32 i;
+
+		d->host_ucode_fuse_valid = true;
+		for (i = 0; i < 16; i++) {
+			d->host_gsp_ucode_fuse[i] = kmod_mmio_read32(d, d->chip.reg_gsp_ucode_fuse0 + 4u * i);
+			d->host_sec2_ucode_fuse[i] = kmod_mmio_read32(d, d->chip.reg_sec2_ucode_fuse0 + 4u * i);
+			if ((d->host_gsp_ucode_fuse[i] & 0xffff0000u) == 0xbadf0000u ||
+			    (d->host_sec2_ucode_fuse[i] & 0xffff0000u) == 0xbadf0000u)
+				d->host_ucode_fuse_valid = false;
+		}
+		pr_info("vgpu_rs: host ucode fuses %s: gsp[%u]=0x%x sec2[0]=0x%x\n",
+			d->host_ucode_fuse_valid ? "captured" : "INVALID (guests keep GA102 seed)",
+			fwsec_desc.ucode_id, gsp_fuse_raw, d->host_sec2_ucode_fuse[0]);
+	}
 	d->fwsec_frts_size = fwsec_desc.image_size;
 	d->fwsec_frts_va = dma_alloc_coherent(&d->pdev->dev, d->fwsec_frts_size,
 					      &d->fwsec_frts_dma, GFP_KERNEL);
@@ -3139,6 +3414,19 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	if (rc)
 		return rc;
 
+	/* The PCI core defaults max_seg_size to 64 KiB, which stops dma_map_sgtable()
+	 * from coalescing the 2 MiB lazy runs and multi-page contiguous sysmem spans
+	 * (ALLOC_MEMORY NV01_MEMORY_LIST_SYSTEM, PHYSICALITY=CONTIGUOUS) into one
+	 * IOVA segment. Every page then falls back to a 4 KiB pin, and later
+	 * contiguous spans overlapping those pins are refused (Windows Code 43). */
+	{
+		unsigned int old_seg = dma_get_max_seg_size(&d->pdev->dev);
+
+		dma_set_max_seg_size(&d->pdev->dev, UINT_MAX);
+		pr_info("vgpu_rs: dma max_seg_size 0x%x -> 0x%x\n", old_seg,
+			dma_get_max_seg_size(&d->pdev->dev));
+	}
+
 	/* Rule #2: check clean board via Rust FSM BEFORE pci_set_master(). */
 	rc = vgpu_boot_init_profile(&d->boot, d->chip.profile_id);
 	if (rc != VGPU_OK)
@@ -3300,6 +3588,7 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 	pci_dev_put(d->sibling);
 	pci_dev_put(d->bridge);
 	pci_dev_put(d->pdev);
+	vgpu_rs_boost_set_dev(NULL);
 	kfree(d);
 }
 
@@ -3346,6 +3635,7 @@ static int __init vgpu_rs_init(void)
 
 	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));
 	if (!d->pdev) {
+		vgpu_rs_boost_set_dev(NULL);
 		kfree(d);
 		vgpu_rs_mdev_compat_exit();
 		return -ENODEV;
@@ -3357,6 +3647,7 @@ static int __init vgpu_rs_init(void)
 		pr_err("vgpu_rs: %s PCI %04x:%04x is not a supported GPU profile (rc=%d) — leaving bound driver untouched\n",
 		       pci_name(d->pdev), d->pdev->vendor, d->pdev->device, rc);
 		pci_dev_put(d->pdev);
+		vgpu_rs_boost_set_dev(NULL);
 		kfree(d);
 		vgpu_rs_mdev_compat_exit();
 		return rc;
@@ -3375,6 +3666,7 @@ static int __init vgpu_rs_init(void)
 		pci_dev_put(d->sibling);
 		pci_dev_put(d->bridge);
 		pci_dev_put(d->pdev);
+		vgpu_rs_boost_set_dev(NULL);
 		kfree(d);
 		vgpu_rs_mdev_compat_exit();
 		return -EBUSY;
@@ -3401,12 +3693,16 @@ static int __init vgpu_rs_init(void)
 	}
 
 	g_dev = d;
+	vgpu_rs_bench_init(d);
 	(void)vgpu_fault_test_init();
 	return 0;
 }
 
 static void __exit vgpu_rs_exit(void)
 {
+	vgpu_rs_bench_exit();
+	atomic64_set(&g_fault_walk_va, 0);
+	cancel_work_sync(&g_fault_walk_work);
 	vgpu_fault_test_exit();
 	cleanup_dev(g_dev);
 	g_dev = NULL;

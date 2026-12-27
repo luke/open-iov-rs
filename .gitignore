@@ -2,3 +2,4 @@
 **/*.rs.bk
 *.swp
 .DS_Store
+hw/tests/fixtures/ce_replay_input.txt

@@ -8,11 +8,16 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::doc_markdown, clippy::missing_errors_doc)]
 
+#[cfg(test)]
+mod ce_replay;
+pub mod ce_exact;
 pub mod chip;
+pub mod compr;
 pub mod fw;
 pub mod ga102;
 pub mod gb10;
 pub mod gb202;
+pub mod gsp_args;
 pub mod guest_boot;
 pub mod host_boot;
 pub mod mdev_ce;

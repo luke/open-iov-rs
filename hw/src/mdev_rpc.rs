@@ -565,6 +565,11 @@ fn handle_static_info<O: RpcMedOps>(
     } else if !patch_gsp_static_info(rsp_slice, cfg.slice.size) {
         ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
         return;
+    } else if crate::compr::enabled() {
+        // fbRegion[0].supportCompressed: let the guest driver allocate compressible surfaces.
+        if let Some(b) = rsp_slice.get_mut(344 + 36) {
+            *b = 1;
+        }
     }
     ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, 0, rpc_seq, rsp_slice);
 }
@@ -2022,6 +2027,28 @@ fn handle_rm_control<O: RpcMedOps>(
         }
     }
 
+    // 3b. FIFO_DISABLE_CHANNELS (0x2080110b): Windows uses it to preempt. GSP rejects guest
+    // client handles in hClientList[] with INVALID_CHANNEL, so the preemption never starts.
+    let dc_clients = ctrl_hdr.saturating_add(24);
+    if cmd == 0x2080_110b {
+        let num = rd_u32(tx_slice, ctrl_hdr.saturating_add(4)).unwrap_or(u32::MAX);
+        if num > 64 || tx_slice.len() < ctrl_hdr.saturating_add(536) {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        let num_u = usize::try_from(num).unwrap_or(0);
+        let mut k = 0usize;
+        while k < num_u {
+            let off = dc_clients.saturating_add(k.saturating_mul(4));
+            let Some(rh) = remap_guest_non_internal(ops, rd_u32(tx_slice, off).unwrap_or(0)) else {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            };
+            let _ = wr_u32(tx_slice, off, rh);
+            k = k.saturating_add(1);
+        }
+    }
+
     // 4. DEFERRED_API (0x50800101 / 0x50800102)
     if cmd == 0x5080_0101 || cmd == 0x5080_0102 {
         if tx_slice.len() < ctrl_hdr.saturating_add(48) {
@@ -2251,6 +2278,7 @@ fn handle_rm_control<O: RpcMedOps>(
         cmd,
         0xa06f_0104
             | 0xa06f_0103
+            | 0xa06c_0101
             | 0xa06c_0107
             | 0x2080_1207
             | 0x2080_1208
@@ -2328,6 +2356,13 @@ fn handle_rm_control<O: RpcMedOps>(
             ctrl_hdr.saturating_add(saved_gr_hc_off),
             saved_gr_hc,
         );
+    }
+    if cmd == 0x2080_110b {
+        // Give the guest its own client handles back.
+        let end = dc_clients.saturating_add(256);
+        if let (Some(dst), Some(src)) = (rsp_slice.get_mut(dc_clients..end), req.get(dc_clients..end)) {
+            copy_bytes(dst, src);
+        }
     }
     if cmd == 0x90f1_0106 && saved_vas_cnt > 0 {
         let vas_base = ctrl_hdr.saturating_add(40);
@@ -2438,7 +2473,10 @@ fn handle_rm_control<O: RpcMedOps>(
         }
     }
 
-    if matches!(cmd, 0xa06f_0103 | 0xa06f_0104 | 0xa06c_0107) && ctrl_ok {
+    // 0xa06c_0101 = NVA06C (TSG) GPFIFO_SCHEDULE; 0xa06c_0107 is SET_INTERLEAVE_LEVEL.
+    // Windows schedules its GR TSGs at TSG level, so without 0101 here their channels
+    // never get a VAS sync before scheduling nor a work-token re-query after it.
+    if matches!(cmd, 0xa06f_0103 | 0xa06f_0104 | 0xa06c_0101 | 0xa06c_0107) && ctrl_ok {
         ops.ctrl_query_unbound_tokens();
     }
     if cmd == 0xc36f_0108 || cmd == 0xc36f_0301 {
@@ -2808,6 +2846,20 @@ pub fn derive_guest_work_token(flags: u32, host_tok: u32) -> u32 {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::items_after_statements,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::unwrap_used,
+    clippy::bool_to_int_with_if
+)]
 mod tests {
     use super::*;
 
@@ -3596,6 +3648,115 @@ mod tests {
             assert_eq!(ok_ops.chan_commits, 1);
             assert_eq!(ok_ops.replied_res, 0);
             assert_eq!(ok_ops.replied_desc0_addr, 0x4000);
+        }
+    }
+
+    /// Windows preempts with DISABLE_CHANNELS (0x2080110b). Its client list must reach
+    /// GSP as host handles, and the guest must get its own handles back.
+    #[test]
+    fn disable_channels_translates_embedded_client_list() {
+        extern crate std;
+        use std::{vec, vec::Vec};
+        struct DcOps {
+            sent: Vec<u8>,
+            reply: Vec<u8>,
+            res: u32,
+        }
+        impl RpcMedOps for DcOps {
+            fn post_reply(&mut self, _: u32, res: u32, _: u32, p: &[u8]) {
+                self.res = res;
+                self.reply = p.to_vec();
+            }
+            fn host_raw_rpc(&mut self, _: u32, tx: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+                self.sent = tx.to_vec();
+                copy_bytes(rsp, tx);
+                Some((0, tx.len()))
+            }
+            fn remap_handle_in(&mut self, g: u32) -> Option<u32> {
+                Some(if g >> 16 == 0xc1d0 { 0xc1a1_0000 | (g & 0xffff) } else { g })
+            }
+            fn is_internal_handle(&mut self, h: u32) -> bool {
+                h == 0xc1d0_0001
+            }
+            fn copy_static_info_snapshot(&mut self, _: &mut [u8]) -> Option<usize> { None }
+            fn pin_gpa(&mut self, g: u64) -> Option<u64> { Some(0x8000_0000 + g) }
+            fn pin_contig_or_dma(&mut self, g: u64, _: u64) -> Option<u64> { Some(0x8000_0000 + g) }
+            fn snapshot_insts(&mut self, _: &mut [u64]) -> usize { 0 }
+            fn on_update_bar_pde(&mut self, _: u32, _: u64, _: u64) {}
+            fn on_unload_guest(&mut self) -> bool { true }
+            fn alloc_root_has_slot(&mut self) -> bool { true }
+            fn alloc_root_commit(&mut self, _: u32, _: u32, _: u32) -> bool { true }
+            fn alloc_chan_has_slot(&mut self) -> bool { true }
+            fn alloc_chan_commit(&mut self, _: &ChanAllocCommit) {}
+            fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn alloc_engine_pre(&mut self, _: u32, _: u32, _: u32, _: u32) -> EnginePreAction { EnginePreAction::Forward }
+            fn alloc_engine_post(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn ctrl_singleton_acquire(&mut self, _: u32) -> SingletonClaim { SingletonClaim::FailBusy }
+            fn ctrl_singleton_finish(&mut self, _: u32, _: bool, _: u32) {}
+            fn ctrl_vas_copy_reserved_pdes(&mut self, _: u64, _: &mut [VasReserveLevel]) -> bool { false }
+            fn ctrl_golden_promote_try(&mut self, _: u32, _: &[PromoteEntryMeta]) -> GoldenPromoteAction { GoldenPromoteAction::ProceedForward }
+            fn ctrl_golden_promote_record(&mut self, _: u16, _: bool, _: u64, _: u64, _: u64) -> Option<u64> { None }
+            fn ctrl_golden_promote_abort(&mut self, _: bool) {}
+            fn ctrl_sync_vas(&mut self, _: bool) {}
+            fn ctrl_query_unbound_tokens(&mut self) {}
+            fn ctrl_bind_work_token(&mut self, _: u32, _: u32, t: u32) -> Option<u32> { Some(t) }
+            fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
+            fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn unset_pd_commit(&mut self, _: u32, _: u32) {}
+        }
+        let cfg = RpcVmCfg {
+            profile: SupportedProfile::Ga102Rtx3090,
+            vm_id: 1,
+            handle_prefix: 0xc1a1_0000,
+            slice: VramSlice { base: 0x1000_0000, size: 0x4000_0000 },
+            guest_bar1_bytes: 256 << 20,
+            has_rusd: false,
+            rusd_dma: 0,
+        };
+        const HDR: usize = 24;
+        const PARAMS: usize = 0x218;
+        let build = |num: u32, clients: &[u32]| {
+            let mut r = vec![0u8; HDR + PARAMS];
+            for (off, v) in [(0, 0xc1d0_0002), (4, 0xff03_0000), (8, 0x2080_110b), (16, 0x218)] {
+                assert!(wr_u32(&mut r, off, v));
+            }
+            assert!(wr_u32(&mut r, HDR, 1));
+            assert!(wr_u32(&mut r, HDR + 4, num));
+            assert!(wr_u64(&mut r, HDR + 16, 0xffff_bf85_dd07_c900));
+            for (i, &c) in clients.iter().enumerate() {
+                assert!(wr_u32(&mut r, HDR + 24 + i * 4, c));
+                assert!(wr_u32(&mut r, HDR + 280 + i * 4, 0xc1d0_0100));
+            }
+            r
+        };
+        let mut insts = [0u64; RPC_MAX_CHAN_INSTS];
+        let mut run = |req: &[u8]| {
+            let mut ops = DcOps { sent: Vec::new(), reply: Vec::new(), res: 99 };
+            let (mut tx, mut rsp) = (vec![0u8; 4096], vec![0u8; 4096]);
+            mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 1, req, &mut tx, &mut rsp);
+            ops
+        };
+
+        // Two entries: both translated; event pointer and channel handles untouched.
+        let req = build(2, &[0xc1d0_0033, 0xc1d0_0041]);
+        let o = run(&req);
+        assert_eq!(o.res, 0);
+        assert_eq!(rd_u32(&o.sent, HDR + 24), Some(0xc1a1_0033));
+        assert_eq!(rd_u32(&o.sent, HDR + 28), Some(0xc1a1_0041));
+        assert_eq!(rd_u64(&o.sent, HDR + 16), Some(0xffff_bf85_dd07_c900));
+        assert_eq!(rd_u32(&o.sent, HDR + 280), Some(0xc1d0_0100));
+        assert_eq!(o.reply, req, "guest must get its own handles back");
+
+        // All 64 entries are accepted; 65, a short buffer and an internal handle never reach GSP.
+        assert_eq!(rd_u32(&run(&build(64, &[0xc1d0_0033; 64])).sent, HDR + 24 + 63 * 4), Some(0xc1a1_0033));
+        let mut short = build(1, &[0xc1d0_0033]);
+        short.truncate(HDR + 100);
+        for bad in [build(65, &[0xc1d0_0033; 64]), short, build(1, &[0xc1d0_0001])] {
+            let o = run(&bad);
+            assert!(o.sent.is_empty(), "invalid request must not be forwarded");
+            assert_eq!(o.res, NV_ERR_GENERIC);
         }
     }
 

@@ -273,7 +273,7 @@ All Ada Lovelace `AD10x` cards below use the `nvidia/ad102/gsp/*-570.144.bin` fi
 
 | PCI ID | Model | Form Factor | Status |
 | :---: | :--- | :---: | :---: |
-| `10de:2882` | GeForce RTX 4060 (8 GB) | Desktop | Experimental (Untested) |
+| `10de:2882` | GeForce RTX 4060 (8 GB) | Desktop | Community-tested (Windows + Linux), see [`ADA_RTX4060.md`](ADA_RTX4060.md) |
 | `10de:28a0` | GeForce RTX 4060 Laptop GPU | Mobile | Experimental (Untested) |
 | `10de:28a1` | GeForce RTX 4050 Laptop GPU | Mobile | Experimental (Untested) |
 | `10de:28a3` | GeForce RTX 3050 A Laptop GPU (AD107M) | Mobile | Experimental (Untested) |
