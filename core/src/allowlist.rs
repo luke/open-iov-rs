@@ -111,11 +111,12 @@ pub fn action_is_deny(a: Action) -> (r: bool)
 // Spec classifiers
 // ---------------------------------------------------------------------------
 
-/// Exact spec classification of a guest RPC function number (`Inventory B §2a/§5`
-/// plus live Linux 570.144 / Windows 572.83 mediated RPCs `fn=4, 66, 82`).
+/// Exact spec classification of a guest RPC function number (`Inventory B §2a/§5`).
+/// Host-only boot RPCs (`fn=66 GET_STATIC_INFO`, `fn=82 GSP_INIT_POST_OBJGPU`)
+/// are denied from untrusted guests so tenants cannot re-trigger live PF boot init.
 pub open spec fn spec_classify_rpc_fn(fn_id: u32) -> Action {
     match fn_id {
-        4 | 10 | 21 | 54 | 66 | 76 | 79 | 82 | 103 => Action::Forward,
+        4 | 10 | 21 | 54 | 76 | 79 | 103 => Action::Forward,
         1 | 47 | 65 | 70 | 71 | 72 | 73 => Action::Emulate,
         _ => Action::Deny,
     }
@@ -124,10 +125,22 @@ pub open spec fn spec_classify_rpc_fn(fn_id: u32) -> Action {
 /// Exact spec classification of RM_CONTROL commands permitted on GSP-RM's
 /// `hInternalClient` (OpenRM 570.144 / Windows 572.83 boot & UVM discovery).
 /// Only `NV0000` (`0x0000xxxx`), `NV0080` (`0x0080xxxx`), and `NV2080`
-/// (`0x2080xxxx`) classes are permitted; all other classes are denied.
+/// (`0x2080xxxx`) classes are permitted, excluding privileged physical-memory,
+/// register-exec, raw PTE/PDE, internal deferred-API, and FIFO/RC controls.
 pub open spec fn spec_classify_internal_ctrl(cmd: u32) -> Action {
     let cls = cmd & 0xffff_0000u32;
-    if cls == 0x2080_0000u32 || cls == 0x0080_0000u32 || cls == 0x0000_0000u32 {
+    if (cls == 0x2080_0000u32 || cls == 0x0080_0000u32 || cls == 0x0000_0000u32)
+        && cmd != 0x2080_0145u32
+        && cmd != 0x2080_0a74u32
+        && cmd != 0x2080_0a42u32
+        && cmd != 0x0080_1802u32
+        && cmd != 0x0080_1809u32
+        && cmd != 0x0080_180au32
+        && cmd != 0x0080_180bu32
+        && cmd != 0x2080_1101u32
+        && cmd != 0x2080_1105u32
+        && cmd != 0x2080_2201u32
+    {
         Action::Forward
     } else {
         Action::Deny
@@ -292,20 +305,21 @@ pub open spec fn spec_decide(mode: PolicyMode, strict_action: Action) -> Effecti
 
 /// Classify a guest RPC function number against the strict allow-list.
 ///
-/// Only `{1, 4, 10, 21, 47, 54, 65, 66, 70, 71, 72, 73, 76, 79, 82, 103}` are
-/// permitted; every other function id returns [`Action::Deny`].
+/// Only `{1, 4, 10, 21, 47, 54, 65, 70, 71, 72, 73, 76, 79, 103}` are
+/// permitted; host-only boot RPCs (`66`, `82`) and every other function id
+/// return [`Action::Deny`].
 pub fn classify_rpc_fn(fn_id: u32) -> (r: Action)
     ensures
         r == spec_classify_rpc_fn(fn_id),
         (r != Action::Deny) <==> (fn_id == 1 || fn_id == 4 || fn_id == 10 || fn_id == 21
-            || fn_id == 47 || fn_id == 54 || fn_id == 65 || fn_id == 66 || fn_id == 70
+            || fn_id == 47 || fn_id == 54 || fn_id == 65 || fn_id == 70
             || fn_id == 71 || fn_id == 72 || fn_id == 73 || fn_id == 76 || fn_id == 79
-            || fn_id == 82 || fn_id == 103),
+            || fn_id == 103),
 {
     match fn_id {
         RPC_FN_ALLOC_MEMORY | RPC_FN_FREE | RPC_FN_DUP_OBJECT | RPC_FN_SET_PAGE_DIRECTORY
-        | RPC_FN_GET_STATIC_INFO | RPC_FN_GSP_RM_CONTROL | RPC_FN_UNSET_PAGE_DIRECTORY
-        | RPC_FN_GSP_INIT_POST_OBJGPU | RPC_FN_GSP_RM_ALLOC => Action::Forward,
+        | RPC_FN_GSP_RM_CONTROL | RPC_FN_UNSET_PAGE_DIRECTORY
+        | RPC_FN_GSP_RM_ALLOC => Action::Forward,
         RPC_FN_SET_GUEST_SYSTEM_INFO | RPC_FN_UNLOADING_GUEST_DRIVER
         | RPC_FN_GET_GSP_STATIC_INFO | RPC_FN_UPDATE_BAR_PDE | RPC_FN_CONTINUATION_RECORD
         | RPC_FN_GSP_SET_SYSTEM_INFO | RPC_FN_SET_REGISTRY => Action::Emulate,
@@ -319,7 +333,18 @@ pub fn classify_internal_ctrl(cmd: u32) -> (r: Action)
         r == spec_classify_internal_ctrl(cmd),
 {
     let cls = cmd & 0xffff_0000u32;
-    if cls == 0x2080_0000u32 || cls == 0x0080_0000u32 || cls == 0x0000_0000u32 {
+    if (cls == 0x2080_0000u32 || cls == 0x0080_0000u32 || cls == 0x0000_0000u32)
+        && cmd != 0x2080_0145u32
+        && cmd != 0x2080_0a74u32
+        && cmd != 0x2080_0a42u32
+        && cmd != 0x0080_1802u32
+        && cmd != 0x0080_1809u32
+        && cmd != 0x0080_180au32
+        && cmd != 0x0080_180bu32
+        && cmd != 0x2080_1101u32
+        && cmd != 0x2080_1105u32
+        && cmd != 0x2080_2201u32
+    {
         Action::Forward
     } else {
         Action::Deny

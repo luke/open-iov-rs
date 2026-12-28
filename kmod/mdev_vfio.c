@@ -4165,16 +4165,18 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 				(u32)min_t(u64, VGPU_FBHEAP_MAX_SLICES, cnt);
 		}
 	}
-	mutex_lock(&g_singleton_lock);
-	memset(&g_sgl_0afe, 0, sizeof(g_sgl_0afe));
-	memset(&g_sgl_0a9f, 0, sizeof(g_sgl_0a9f));
-	mutex_unlock(&g_singleton_lock);
-	mutex_lock(&g_golden_lock);
-	g_golden_ctx_done = false;
-	g_golden_quarantined = false;
-	g_golden_owner_vm_id = 0;
-	memset(g_golden_bufs, 0, sizeof(g_golden_bufs));
-	mutex_unlock(&g_golden_lock);
+	mutex_lock(&d->singleton_lock);
+	memset(&d->sgl_0afe, 0, sizeof(d->sgl_0afe));
+	memset(&d->sgl_0a9f, 0, sizeof(d->sgl_0a9f));
+	mutex_unlock(&d->singleton_lock);
+	mutex_lock(&d->golden_lock);
+	d->golden_ctx_done = false;
+	d->golden_quarantined = false;
+	d->golden_owner_vm_id = 0;
+	memset(d->golden_bufs, 0, sizeof(d->golden_bufs));
+	memset(d->golden_retired, 0, sizeof(d->golden_retired));
+	d->golden_retired_cnt = 0;
+	mutex_unlock(&d->golden_lock);
 	INIT_LIST_HEAD(&d->mdev_list);
 	mutex_init(&d->mdev_lock);
 

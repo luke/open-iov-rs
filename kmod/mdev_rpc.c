@@ -8,16 +8,6 @@
 static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stopped);
 static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh);
 
-DEFINE_MUTEX(g_singleton_lock);
-struct vgpu_singleton_slot g_sgl_0afe;
-struct vgpu_singleton_slot g_sgl_0a9f;
-bool g_golden_ctx_done;
-bool g_golden_quarantined; /* firmware-visible buffers kept allocated until unload (Astra R3 #11) */
-u32 g_golden_owner_vm_id;
-DEFINE_MUTEX(g_golden_lock);
-/* Golden context capture buffer IDs: 9 = ctx header, 10 = zcull/pm, 11 = main ctx */
-struct vgpu_golden_buf g_golden_bufs[3];
-
 /* -------------------------------------------------------------------------
  * Guest RAM queue buffer helpers (via vfio_dma_rw + non-contiguous PTEs)
  * ------------------------------------------------------------------------- */
@@ -257,58 +247,81 @@ bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 	mutex_unlock(&m->map_lock);
 
 	/* Ordinary guest root cleanup NEVER forces release of firmware-visible
-	 * PF golden capture DMA (`force_hw_stopped=false` retains any `fw_visible`
-	 * slot until `vgpu_rs_mdev_release_golden` confirms PF stop, Astra R5 #11). */
-	mutex_lock(&g_golden_lock);
-	if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id) {
-		if (all_ok && !g_golden_quarantined) {
-			mdev_golden_reset_unlocked(m->parent, false);
-		} else {
+	 * PF golden capture DMA (`force_hw_stopped=false` retires or retains any
+	 * `fw_visible` slot until `vgpu_rs_mdev_release_golden` confirms PF stop). */
+	mutex_lock(&d->golden_lock);
+	if (!d->golden_ctx_done && d->golden_owner_vm_id == m->vm_id) {
+		if (!all_ok) {
 			u32 gk;
 			for (gk = 0; gk < 3u; gk++) {
-				if (g_golden_bufs[gk].pf_cpu || g_golden_bufs[gk].pf_vram_pa)
-					g_golden_bufs[gk].fw_visible = true;
+				if (d->golden_bufs[gk].pf_cpu || d->golden_bufs[gk].pf_vram_pa)
+					d->golden_bufs[gk].fw_visible = true;
 			}
-			g_golden_quarantined = true;
-			pr_warn("vgpu_rs[vm%u]: root cleanup failed or golden quarantined — retaining PF buffers until confirmed FW stop\n",
-				m->vm_id);
 		}
+		mdev_golden_reset_unlocked(d, false);
+		if (d->golden_quarantined)
+			pr_warn("vgpu_rs[vm%u]: golden capture quarantined — retaining PF buffers until confirmed FW stop\n",
+				m->vm_id);
 	}
-	mutex_unlock(&g_golden_lock);
+	mutex_unlock(&d->golden_lock);
 	return all_ok;
 }
 
-/* Helper: release PF-owned golden capture buffers under g_golden_lock.
+/* Helper: release or retire PF-owned golden capture buffers under d->golden_lock.
  * When `force_hw_stopped` is false, any buffer previously made visible to GSP
- * firmware (`fw_visible == true`) is NEVER freed (Astra R4 #11). */
+ * firmware (`fw_visible == true`) is NEVER freed (Astra R4 #11): SYS coherent
+ * buffers are retired into `d->golden_retired[]` (bounded) so an aborted VM1
+ * does not permanently DoS the PF, while fixed VRAM slots or budget exhaustion
+ * latch `d->golden_quarantined`. */
 static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stopped)
 {
 	u32 gk;
 	bool any_retained = false;
 
+	if (!d)
+		return;
 	for (gk = 0; gk < 3u; gk++) {
-		kvfree(g_golden_bufs[gk].data);
-		g_golden_bufs[gk].data = NULL;
-		g_golden_bufs[gk].snap_len = 0;
-		g_golden_bufs[gk].nz_dw = 0;
+		kvfree(d->golden_bufs[gk].data);
+		d->golden_bufs[gk].data = NULL;
+		d->golden_bufs[gk].snap_len = 0;
+		d->golden_bufs[gk].nz_dw = 0;
 
-		if (!force_hw_stopped && g_golden_bufs[gk].fw_visible &&
-		    (g_golden_bufs[gk].pf_cpu || g_golden_bufs[gk].pf_vram_pa)) {
-			g_golden_quarantined = true;
+		if (!force_hw_stopped && d->golden_bufs[gk].fw_visible &&
+		    (d->golden_bufs[gk].pf_cpu || d->golden_bufs[gk].pf_vram_pa)) {
+			if (d->golden_bufs[gk].pf_cpu && !d->golden_bufs[gk].pf_vram_pa &&
+			    d->golden_retired_cnt < VGPU_MAX_GOLDEN_RETIRED) {
+				d->golden_retired[d->golden_retired_cnt++] = d->golden_bufs[gk];
+				memset(&d->golden_bufs[gk], 0, sizeof(d->golden_bufs[gk]));
+				continue;
+			}
+			d->golden_quarantined = true;
 			any_retained = true;
 			continue;
 		}
-		if (g_golden_bufs[gk].pf_cpu && d && d->pdev)
-			dma_free_coherent(&d->pdev->dev, g_golden_bufs[gk].pf_sz,
-					  g_golden_bufs[gk].pf_cpu,
-					  g_golden_bufs[gk].pf_dma);
-		if (g_golden_bufs[gk].pf_vram_pa && g_golden_bufs[gk].pf_sz && d)
-			(void)vgpu_rs_phys_vram_zero(d, g_golden_bufs[gk].pf_vram_pa,
-						     g_golden_bufs[gk].pf_sz);
-		memset(&g_golden_bufs[gk], 0, sizeof(g_golden_bufs[gk]));
+		if (d->golden_bufs[gk].pf_cpu && d->pdev)
+			dma_free_coherent(&d->pdev->dev, d->golden_bufs[gk].pf_sz,
+					  d->golden_bufs[gk].pf_cpu,
+					  d->golden_bufs[gk].pf_dma);
+		if (d->golden_bufs[gk].pf_vram_pa && d->golden_bufs[gk].pf_sz)
+			(void)vgpu_rs_phys_vram_zero(d, d->golden_bufs[gk].pf_vram_pa,
+						     d->golden_bufs[gk].pf_sz);
+		memset(&d->golden_bufs[gk], 0, sizeof(d->golden_bufs[gk]));
+	}
+	if (force_hw_stopped) {
+		for (gk = 0; gk < d->golden_retired_cnt; gk++) {
+			if (d->golden_retired[gk].pf_cpu && d->pdev)
+				dma_free_coherent(&d->pdev->dev, d->golden_retired[gk].pf_sz,
+						  d->golden_retired[gk].pf_cpu,
+						  d->golden_retired[gk].pf_dma);
+			if (d->golden_retired[gk].pf_vram_pa && d->golden_retired[gk].pf_sz)
+				(void)vgpu_rs_phys_vram_zero(d, d->golden_retired[gk].pf_vram_pa,
+							     d->golden_retired[gk].pf_sz);
+			memset(&d->golden_retired[gk], 0, sizeof(d->golden_retired[gk]));
+		}
+		d->golden_retired_cnt = 0;
 	}
 	if (!any_retained)
-		g_golden_owner_vm_id = 0u;
+		d->golden_owner_vm_id = 0u;
 }
 
 static bool mdev_rpc_dispatch_allowed(struct vgpu_rs_mdev *m)
@@ -865,15 +878,17 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 	 * BEFORE submitting RPC_FN_GSP_RM_CONTROL to GSP-RM so a later cross-request
 	 * abort(false) can NEVER free DMA that firmware already received (Astra R4 #11). */
 	if (fn_num == RPC_FN_GSP_RM_CONTROL) {
-		mutex_lock(&g_golden_lock);
-		if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id) {
+		struct vgpu_rs_dev *gd = m->parent;
+
+		mutex_lock(&gd->golden_lock);
+		if (!gd->golden_ctx_done && gd->golden_owner_vm_id == m->vm_id) {
 			u32 gk;
 			for (gk = 0; gk < 3u; gk++) {
-				if (g_golden_bufs[gk].pf_cpu || g_golden_bufs[gk].pf_vram_pa)
-					g_golden_bufs[gk].fw_visible = true;
+				if (gd->golden_bufs[gk].pf_cpu || gd->golden_bufs[gk].pf_vram_pa)
+					gd->golden_bufs[gk].fw_visible = true;
 			}
 		}
-		mutex_unlock(&g_golden_lock);
+		mutex_unlock(&gd->golden_lock);
 	}
 	if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY) {
 		bool inject_cancel = (fn_num == RPC_FN_GSP_RM_ALLOC &&
@@ -1622,47 +1637,48 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 	     (m->parent->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 && hcls == 0xc797u) ||
 	     (m->parent->chip.profile_id == VGPU_PROFILE_TU102_RTX2080TI && hcls == 0xc597u)) &&
 	    hp == 0xbaba0045u) {
+		struct vgpu_rs_dev *d = m->parent;
 		u32 gk, expected_cnt = 0u, ok_cnt = 0u;
 		bool all_ok = true;
 
-		mutex_lock(&g_golden_lock);
-		if (!g_golden_ctx_done && !g_golden_quarantined &&
-		    g_golden_owner_vm_id == m->vm_id) {
+		mutex_lock(&d->golden_lock);
+		if (!d->golden_ctx_done && !d->golden_quarantined &&
+		    d->golden_owner_vm_id == m->vm_id) {
 			/* Only capture bid 10 (GLOBAL_BUNDLE_CB) and bid 11 (GLOBAL_PAGEPOOL);
 			 * bid 9 (PRIV_ACCESS_MAP) is zero on GA102 570.144 and never replayed. */
 			for (gk = 1u; gk < 3u; gk++) {
-				u64 sz = g_golden_bufs[gk].sz;
+				u64 sz = d->golden_bufs[gk].sz;
 				u32 nz = 0, w;
 				u32 *dw;
 				bool read_ok = false;
 
-				if (!sz || sz > (2ULL << 20) || !g_golden_bufs[gk].gpa) {
+				if (!sz || sz > (2ULL << 20) || !d->golden_bufs[gk].gpa) {
 					all_ok = false;
 					continue;
 				}
 				expected_cnt++;
-				kvfree(g_golden_bufs[gk].data);
-				g_golden_bufs[gk].data = NULL;
-				g_golden_bufs[gk].snap_len = 0;
-				g_golden_bufs[gk].nz_dw = 0;
-				g_golden_bufs[gk].data = kvzalloc(sz, GFP_KERNEL);
-				if (!g_golden_bufs[gk].data) {
+				kvfree(d->golden_bufs[gk].data);
+				d->golden_bufs[gk].data = NULL;
+				d->golden_bufs[gk].snap_len = 0;
+				d->golden_bufs[gk].nz_dw = 0;
+				d->golden_bufs[gk].data = kvzalloc(sz, GFP_KERNEL);
+				if (!d->golden_bufs[gk].data) {
 					all_ok = false;
 					continue;
 				}
-				dw = (u32 *)g_golden_bufs[gk].data;
+				dw = (u32 *)d->golden_bufs[gk].data;
 				/* Snapshot EXCLUSIVELY from PF-owned capture buffers unmapped from
 				 * VM 1 (zero guest provenance, Astra Round-2 #11), then mirror the
 				 * firmware-written template back to VM 1's guest buffer. */
-				if (g_golden_bufs[gk].is_sys && g_golden_bufs[gk].pf_cpu &&
-				    g_golden_bufs[gk].pf_sz == (size_t)sz) {
-					memcpy(g_golden_bufs[gk].data, g_golden_bufs[gk].pf_cpu, sz);
+				if (d->golden_bufs[gk].is_sys && d->golden_bufs[gk].pf_cpu &&
+				    d->golden_bufs[gk].pf_sz == (size_t)sz) {
+					memcpy(d->golden_bufs[gk].data, d->golden_bufs[gk].pf_cpu, sz);
 					read_ok = true;
-				} else if (!g_golden_bufs[gk].is_sys && g_golden_bufs[gk].pf_vram_pa &&
-					   g_golden_bufs[gk].pf_sz == (size_t)sz) {
-					if (vgpu_rs_phys_vram_rw(m->parent,
-								 g_golden_bufs[gk].pf_vram_pa,
-								 g_golden_bufs[gk].data,
+				} else if (!d->golden_bufs[gk].is_sys && d->golden_bufs[gk].pf_vram_pa &&
+					   d->golden_bufs[gk].pf_sz == (size_t)sz) {
+					if (vgpu_rs_phys_vram_rw(d,
+								 d->golden_bufs[gk].pf_vram_pa,
+								 d->golden_bufs[gk].data,
 								 sz, false) == 0)
 						read_ok = true;
 				}
@@ -1672,68 +1688,67 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 							nz++;
 				}
 				if (read_ok && nz > 0u) {
-					if (mdev_guest_mem_rw(m, g_golden_bufs[gk].gpa,
-							      g_golden_bufs[gk].is_sys,
-							      g_golden_bufs[gk].data,
+					if (mdev_guest_mem_rw(m, d->golden_bufs[gk].gpa,
+							      d->golden_bufs[gk].is_sys,
+							      d->golden_bufs[gk].data,
 							      sz, true) != 0) {
 						all_ok = false;
-						kvfree(g_golden_bufs[gk].data);
-						g_golden_bufs[gk].data = NULL;
+						kvfree(d->golden_bufs[gk].data);
+						d->golden_bufs[gk].data = NULL;
 						continue;
 					}
-					g_golden_bufs[gk].snap_len = (size_t)sz;
-					g_golden_bufs[gk].nz_dw = nz;
+					d->golden_bufs[gk].snap_len = (size_t)sz;
+					d->golden_bufs[gk].nz_dw = nz;
 					ok_cnt++;
 					pr_info("vgpu_rs[vm%u]: snapshotted PF-owned golden bid=%u sz=0x%llx nz_dw=%u\n",
-						m->vm_id, g_golden_bufs[gk].bid, sz, nz);
+						m->vm_id, d->golden_bufs[gk].bid, sz, nz);
 				} else {
-					kvfree(g_golden_bufs[gk].data);
-					g_golden_bufs[gk].data = NULL;
-					g_golden_bufs[gk].snap_len = 0;
-					g_golden_bufs[gk].nz_dw = 0;
+					kvfree(d->golden_bufs[gk].data);
+					d->golden_bufs[gk].data = NULL;
+					d->golden_bufs[gk].snap_len = 0;
+					d->golden_bufs[gk].nz_dw = 0;
 					all_ok = false;
 				}
 			}
-			/* Publish golden cache ONLY when BOTH bid 10 & 11 succeeded (Astra #11).
-			 * On failure after PROMOTE_CTX ran on firmware, quarantine PF buffers
-			 * until unload rather than freeing firmware-visible DMA (Astra R3 #11). */
+			/* Publish golden cache ONLY when BOTH bid 10 & 11 succeeded (Astra #11). */
 			if (all_ok && expected_cnt == 2u && ok_cnt == 2u &&
-			    g_golden_bufs[1].snap_len > 0 && g_golden_bufs[2].snap_len > 0) {
-				g_golden_ctx_done = true;
+			    d->golden_bufs[1].snap_len > 0 && d->golden_bufs[2].snap_len > 0) {
+				d->golden_ctx_done = true;
 			} else {
-				pr_warn("vgpu_rs[vm%u]: incomplete PF golden snapshot (ok=%u/%u) — quarantining PF buffers until unload\n",
+				pr_warn("vgpu_rs[vm%u]: incomplete PF golden snapshot (ok=%u/%u) — retiring/quarantining PF buffers\n",
 					m->vm_id, ok_cnt, expected_cnt);
-				g_golden_quarantined = true;
+				mdev_golden_reset_unlocked(d, false);
 			}
 		}
-		mutex_unlock(&g_golden_lock);
+		mutex_unlock(&d->golden_lock);
 	}
 }
 
 static uint32_t mdev_rpc_sgl_acquire_cb(void *vctx, uint32_t cmd)
 {
 	struct vgpu_rs_mdev *m = vctx;
-	struct vgpu_singleton_slot *slot = (cmd == 0x20800afeu) ? &g_sgl_0afe : &g_sgl_0a9f;
+	struct vgpu_rs_dev *d = m->parent;
+	struct vgpu_singleton_slot *slot = (cmd == 0x20800afeu) ? &d->sgl_0afe : &d->sgl_0a9f;
 	u32 waits;
 
 	for (waits = 0; waits < 1000u; waits++) {
-		mutex_lock(&g_singleton_lock);
+		mutex_lock(&d->singleton_lock);
 		if (slot->state == VGPU_SGL_ACTIVE) {
-			mutex_unlock(&g_singleton_lock);
+			mutex_unlock(&d->singleton_lock);
 			return VGPU_RPC_SGL_EMULATE_OK;
 		}
 		if (slot->state == VGPU_SGL_UNCLAIMED) {
 			slot->state = VGPU_SGL_PENDING;
 			slot->owner_vm_id = m->vm_id;
 			slot->owner_gen = m->generation;
-			mutex_unlock(&g_singleton_lock);
+			mutex_unlock(&d->singleton_lock);
 			return VGPU_RPC_SGL_CLAIMED;
 		}
 		if (slot->state == VGPU_SGL_QUARANTINED) {
-			mutex_unlock(&g_singleton_lock);
+			mutex_unlock(&d->singleton_lock);
 			return VGPU_RPC_SGL_FAIL_BUSY;
 		}
-		mutex_unlock(&g_singleton_lock);
+		mutex_unlock(&d->singleton_lock);
 		usleep_range(2000, 5000);
 	}
 	return VGPU_RPC_SGL_FAIL_BUSY;
@@ -1743,9 +1758,10 @@ static void mdev_rpc_sgl_finish_cb(void *vctx, uint32_t cmd, uint32_t transport_
 				   uint32_t ctrl_status)
 {
 	struct vgpu_rs_mdev *m = vctx;
-	struct vgpu_singleton_slot *slot = (cmd == 0x20800afeu) ? &g_sgl_0afe : &g_sgl_0a9f;
+	struct vgpu_rs_dev *d = m->parent;
+	struct vgpu_singleton_slot *slot = (cmd == 0x20800afeu) ? &d->sgl_0afe : &d->sgl_0a9f;
 
-	mutex_lock(&g_singleton_lock);
+	mutex_lock(&d->singleton_lock);
 	if (slot->owner_vm_id == m->vm_id && slot->state == VGPU_SGL_PENDING) {
 		if (!transport_ok) {
 			slot->state = VGPU_SGL_QUARANTINED;
@@ -1756,7 +1772,7 @@ static void mdev_rpc_sgl_finish_cb(void *vctx, uint32_t cmd, uint32_t transport_
 			slot->owner_vm_id = 0;
 		}
 	}
-	mutex_unlock(&g_singleton_lock);
+	mutex_unlock(&d->singleton_lock);
 }
 
 static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
@@ -1870,17 +1886,18 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 				       const struct vgpu_promote_entry_meta *entries, uint32_t cnt)
 {
 	struct vgpu_rs_mdev *m = vctx;
+	struct vgpu_rs_dev *d = m->parent;
 	u32 waits, k, copied = 0, expected = 0;
 	bool golden_emul = false, claimed = false, replay_ok = true;
 	bool seen_b10 = false, seen_b11 = false, replay_restore_failed = false;
 
 	for (waits = 0; waits < 1000u; waits++) {
-		mutex_lock(&g_golden_lock);
-		if (g_golden_quarantined) {
-			mutex_unlock(&g_golden_lock);
+		mutex_lock(&d->golden_lock);
+		if (d->golden_quarantined) {
+			mutex_unlock(&d->golden_lock);
 			return VGPU_RPC_GOLDEN_TIMEOUT;
 		}
-		if (g_golden_ctx_done) {
+		if (d->golden_ctx_done) {
 			void *orig_save[2] = { NULL, NULL };
 			u64 orig_gpa[2] = { 0, 0 };
 			bool orig_sys[2] = { false, false };
@@ -1910,9 +1927,9 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 					expected++;
 					if (!entries[k].gpa || !entries[k].esz ||
 					    entries[k].gpa + entries[k].esz < entries[k].gpa ||
-					    !g_golden_bufs[idx].data ||
-					    g_golden_bufs[idx].nz_dw == 0u ||
-					    g_golden_bufs[idx].snap_len != (size_t)entries[k].esz ||
+					    !d->golden_bufs[idx].data ||
+					    d->golden_bufs[idx].nz_dw == 0u ||
+					    d->golden_bufs[idx].snap_len != (size_t)entries[k].esz ||
 					    saved_cnt >= 2u) {
 						replay_ok = false;
 						break;
@@ -1952,8 +1969,8 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 						u32 idx = bid - 9u;
 						if (mdev_guest_mem_rw(m, entries[k].gpa,
 								      (entries[k].pattr & 0x3u) != 0u,
-								      g_golden_bufs[idx].data,
-								      g_golden_bufs[idx].snap_len, true) == 0) {
+								      d->golden_bufs[idx].data,
+								      d->golden_bufs[idx].snap_len, true) == 0) {
 							copied++;
 							widx++;
 						} else {
@@ -1972,19 +1989,19 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 			}
 			kvfree(orig_save[0]);
 			kvfree(orig_save[1]);
-			mutex_unlock(&g_golden_lock);
+			mutex_unlock(&d->golden_lock);
 			break;
 		}
-		if (g_golden_owner_vm_id == 0u || g_golden_owner_vm_id == m->vm_id) {
+		if (d->golden_owner_vm_id == 0u || d->golden_owner_vm_id == m->vm_id) {
 			bool any_fw_vis = false;
 			u32 gk;
 
-			if (g_golden_owner_vm_id == 0u) {
-				mdev_golden_reset_unlocked(m->parent, false);
+			if (d->golden_owner_vm_id == 0u) {
+				mdev_golden_reset_unlocked(d, false);
 			} else {
 				for (gk = 0; gk < 3u; gk++) {
-					if (g_golden_bufs[gk].fw_visible &&
-					    (g_golden_bufs[gk].pf_cpu || g_golden_bufs[gk].pf_vram_pa)) {
+					if (d->golden_bufs[gk].fw_visible &&
+					    (d->golden_bufs[gk].pf_cpu || d->golden_bufs[gk].pf_vram_pa)) {
 						any_fw_vis = true;
 						break;
 					}
@@ -1993,15 +2010,15 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 			if (any_fw_vis) {
 				/* Same VM already submitted firmware-visible capture buffers that
 				 * have not completed yet: refuse overlapping capture (Astra R4 #11). */
-				mutex_unlock(&g_golden_lock);
+				mutex_unlock(&d->golden_lock);
 				return VGPU_RPC_GOLDEN_TIMEOUT;
 			}
-			g_golden_owner_vm_id = m->vm_id;
+			d->golden_owner_vm_id = m->vm_id;
 			claimed = true;
-			mutex_unlock(&g_golden_lock);
+			mutex_unlock(&d->golden_lock);
 			break;
 		}
-		mutex_unlock(&g_golden_lock);
+		mutex_unlock(&d->golden_lock);
 		usleep_range(3000, 5000);
 	}
 	if (replay_restore_failed) {
@@ -2051,19 +2068,19 @@ static int32_t mdev_rpc_golden_rec_cb(void *vctx, uint16_t bid, uint32_t is_sys,
 	if (bid != 10u && bid != 11u)
 		return 0;
 	idx = bid - 9u;
-	mutex_lock(&g_golden_lock);
-	if (g_golden_quarantined) {
+	mutex_lock(&d->golden_lock);
+	if (d->golden_quarantined) {
 		rc = -EIO;
 		goto out_unlock;
 	}
-	if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id) {
+	if (!d->golden_ctx_done && d->golden_owner_vm_id == m->vm_id) {
 		if (!sz || sz > (2ULL << 20)) {
 			rc = -EINVAL;
 			goto out_unlock;
 		}
 		/* Never free a previously recorded PF capture buffer for the same bid
 		 * (prevents DMA UAF if a duplicate descriptor ever reached capture, Astra R3 #11). */
-		if (g_golden_bufs[idx].pf_cpu != NULL || g_golden_bufs[idx].pf_vram_pa != 0ULL) {
+		if (d->golden_bufs[idx].pf_cpu != NULL || d->golden_bufs[idx].pf_vram_pa != 0ULL) {
 			rc = -EEXIST;
 			goto out_unlock;
 		}
@@ -2077,9 +2094,9 @@ static int32_t mdev_rpc_golden_rec_cb(void *vctx, uint16_t bid, uint32_t is_sys,
 				goto out_unlock;
 			}
 			memset(pfcpu, 0, (size_t)sz);
-			g_golden_bufs[idx].pf_cpu = pfcpu;
-			g_golden_bufs[idx].pf_dma = pfdma;
-			g_golden_bufs[idx].pf_sz = (size_t)sz;
+			d->golden_bufs[idx].pf_cpu = pfcpu;
+			d->golden_bufs[idx].pf_dma = pfdma;
+			d->golden_bufs[idx].pf_sz = (size_t)sz;
 			if (out_pf_pa)
 				*out_pf_pa = (u64)pfdma;
 		} else {
@@ -2093,46 +2110,48 @@ static int32_t mdev_rpc_golden_rec_cb(void *vctx, uint16_t bid, uint32_t is_sys,
 				rc = -EIO;
 				goto out_unlock;
 			}
-			g_golden_bufs[idx].pf_vram_pa = pf_vram;
-			g_golden_bufs[idx].pf_sz = (size_t)sz;
+			d->golden_bufs[idx].pf_vram_pa = pf_vram;
+			d->golden_bufs[idx].pf_sz = (size_t)sz;
 			if (out_pf_pa)
 				*out_pf_pa = pf_vram;
 		}
-		g_golden_bufs[idx].bid = bid;
-		g_golden_bufs[idx].is_sys = (is_sys != 0u);
-		g_golden_bufs[idx].gpa = gpa;
-		g_golden_bufs[idx].host_dma = hdma;
-		g_golden_bufs[idx].sz = sz;
+		d->golden_bufs[idx].bid = bid;
+		d->golden_bufs[idx].is_sys = (is_sys != 0u);
+		d->golden_bufs[idx].gpa = gpa;
+		d->golden_bufs[idx].host_dma = hdma;
+		d->golden_bufs[idx].sz = sz;
 	}
 out_unlock:
-	mutex_unlock(&g_golden_lock);
+	mutex_unlock(&d->golden_lock);
 	return rc;
 }
 
 static void mdev_rpc_golden_abort_cb(void *vctx, uint32_t firmware_visible)
 {
 	struct vgpu_rs_mdev *m = vctx;
+	struct vgpu_rs_dev *d = m->parent;
 
-	mutex_lock(&g_golden_lock);
-	if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id) {
+	mutex_lock(&d->golden_lock);
+	if (!d->golden_ctx_done && d->golden_owner_vm_id == m->vm_id) {
 		if (firmware_visible != 0u) {
 			u32 gk;
-			/* Request was already sent to GSP-RM: mark all allocated capture slots
-			 * firmware-visible and quarantine until confirmed FW stop (Astra R4 #11). */
+			/* Request was already sent to GSP-RM: mark allocated capture slots
+			 * firmware-visible, then retire/quarantine without freeing live DMA. */
 			for (gk = 0; gk < 3u; gk++) {
-				if (g_golden_bufs[gk].pf_cpu || g_golden_bufs[gk].pf_vram_pa)
-					g_golden_bufs[gk].fw_visible = true;
+				if (d->golden_bufs[gk].pf_cpu || d->golden_bufs[gk].pf_vram_pa)
+					d->golden_bufs[gk].fw_visible = true;
 			}
-			g_golden_quarantined = true;
-			pr_warn("vgpu_rs[vm%u]: PROMOTE_CTX failed/ambiguous after firmware submit — quarantining PF golden buffers until confirmed FW stop\n",
-				m->vm_id);
+			mdev_golden_reset_unlocked(d, false);
+			if (d->golden_quarantined)
+				pr_warn("vgpu_rs[vm%u]: PROMOTE_CTX failed/ambiguous after firmware submit — quarantining PF golden buffers until confirmed FW stop\n",
+					m->vm_id);
 		} else {
 			/* Never free any slot previously marked firmware-visible by an earlier
 			 * request (Astra R4 #11). */
-			mdev_golden_reset_unlocked(m->parent, false);
+			mdev_golden_reset_unlocked(d, false);
 		}
 	}
-	mutex_unlock(&g_golden_lock);
+	mutex_unlock(&d->golden_lock);
 }
 
 static void mdev_rpc_sync_vas_cb(void *vctx, uint32_t mark_bar1_pts_dirty)
@@ -2692,14 +2711,43 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		u32 dup_hcs = get_unaligned_le32(payload + 12u);
 		u32 dup_hos = get_unaligned_le32(payload + 16u);
 		bool dup_tracked = false;
+		u32 ti;
 
 		mutex_lock(&m->chan_lock);
 		mutex_lock(&m->pin_lock);
-		if (m->rpc_alloc_untracked)
+		if (m->rpc_alloc_untracked || m->root_alloc_ambiguous)
 			dup_tracked = true;
 		mutex_unlock(&m->pin_lock);
+		if (!dup_tracked && (dup_hos == 0u || dup_hos == dup_hcs))
+			dup_tracked = true;
 		if (!dup_tracked && mdev_alloc_mem_find_locked(m, dup_hcs, dup_hos) != NULL)
 			dup_tracked = true;
+		/* Block duplicating tracked channels, channel parents/devices, TSGs,
+		 * VASpaces (set_pd3), and root clients so FREE of the original handle
+		 * can never drop inst_base protection or DMA-free a still-live object. */
+		for (ti = 0; !dup_tracked && ti < m->chan_hi_water; ti++) {
+			const struct vgpu_guest_chan *ch = &m->chans[ti];
+
+			if (!ch->active)
+				continue;
+			if (ch->hc == dup_hcs &&
+			    (ch->ho == dup_hos || ch->hp == dup_hos || ch->h_dev == dup_hos))
+				dup_tracked = true;
+		}
+		for (ti = 0; !dup_tracked && ti < ARRAY_SIZE(m->tsgs); ti++) {
+			if (m->tsgs[ti].active && m->tsgs[ti].hc == dup_hcs &&
+			    (m->tsgs[ti].ho == dup_hos || m->tsgs[ti].hp == dup_hos))
+				dup_tracked = true;
+		}
+		for (ti = 0; !dup_tracked && ti < ARRAY_SIZE(m->set_pd3); ti++) {
+			if (m->set_pd3[ti].active && m->set_pd3[ti].hc == dup_hcs &&
+			    (m->set_pd3[ti].hvas == dup_hos || m->set_pd3[ti].hd == dup_hos))
+				dup_tracked = true;
+		}
+		for (ti = 0; !dup_tracked && ti < ARRAY_SIZE(m->root_clients); ti++) {
+			if (m->root_clients[ti] && m->root_clients[ti] == dup_hos)
+				dup_tracked = true;
+		}
 		mutex_unlock(&m->chan_lock);
 		if (dup_tracked) {
 			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
@@ -3060,9 +3108,6 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 	}
 }
 
-static DEFINE_SPINLOCK(g_nonstall_lock);
-static struct vgpu_rs_mdev *g_active_mdevs[32];
-
 static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 {
 	unsigned long flags;
@@ -3071,7 +3116,7 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 	if (!d || !d->bar0_lo)
 		return;
 
-	spin_lock_irqsave(&g_nonstall_lock, flags);
+	spin_lock_irqsave(&d->nonstall_lock, flags);
 	l0 = vgpu_rs_phys_read32(d, 0x00b81000u);
 	l1 = vgpu_rs_phys_read32(d, 0x00b81004u);
 	if (l0)
@@ -3079,8 +3124,8 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 	if (l1)
 		vgpu_rs_phys_write32(d, 0x00b81004u, l1);
 	if (l0 || l1) {
-		for (i = 0; i < ARRAY_SIZE(g_active_mdevs); i++) {
-			struct vgpu_rs_mdev *vm = g_active_mdevs[i];
+		for (i = 0; i < ARRAY_SIZE(d->active_mdevs); i++) {
+			struct vgpu_rs_mdev *vm = d->active_mdevs[i];
 			unsigned long bflags;
 			int inj;
 
@@ -3094,18 +3139,19 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 				mdev_inject_irq(vm, 0);
 		}
 	}
-	spin_unlock_irqrestore(&g_nonstall_lock, flags);
+	spin_unlock_irqrestore(&d->nonstall_lock, flags);
 }
 
 int vgpu_rs_gsp_thread(void *data)
 {
 	struct vgpu_rs_mdev *m = data;
+	struct vgpu_rs_dev *d = m->parent;
 	unsigned long ns_flags;
 
-	spin_lock_irqsave(&g_nonstall_lock, ns_flags);
-	if (m->vm_id < ARRAY_SIZE(g_active_mdevs))
-		g_active_mdevs[m->vm_id] = m;
-	spin_unlock_irqrestore(&g_nonstall_lock, ns_flags);
+	spin_lock_irqsave(&d->nonstall_lock, ns_flags);
+	if (m->vm_id < ARRAY_SIZE(d->active_mdevs))
+		d->active_mdevs[m->vm_id] = m;
+	spin_unlock_irqrestore(&d->nonstall_lock, ns_flags);
 
 	pr_info("vgpu_rs[vm%u]: GSP proxy kthread started\n", m->vm_id);
 	while (!kthread_should_stop()) {
@@ -3222,10 +3268,10 @@ int vgpu_rs_gsp_thread(void *data)
 			READ_ONCE(m->pending_rmargs_gpa) != 0,
 			msecs_to_jiffies(1));
 	}
-	spin_lock_irqsave(&g_nonstall_lock, ns_flags);
-	if (m->vm_id < ARRAY_SIZE(g_active_mdevs) && g_active_mdevs[m->vm_id] == m)
-		g_active_mdevs[m->vm_id] = NULL;
-	spin_unlock_irqrestore(&g_nonstall_lock, ns_flags);
+	spin_lock_irqsave(&d->nonstall_lock, ns_flags);
+	if (m->vm_id < ARRAY_SIZE(d->active_mdevs) && d->active_mdevs[m->vm_id] == m)
+		d->active_mdevs[m->vm_id] = NULL;
+	spin_unlock_irqrestore(&d->nonstall_lock, ns_flags);
 	pr_info("vgpu_rs[vm%u]: GSP proxy kthread stopped\n", m->vm_id);
 	return 0;
 }
@@ -3235,15 +3281,15 @@ void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean)
 {
 	if (!d)
 		return;
-	mutex_lock(&g_golden_lock);
+	mutex_lock(&d->golden_lock);
 	if (hw_stopped_clean) {
 		mdev_golden_reset_unlocked(d, true);
-		g_golden_ctx_done = false;
-		g_golden_quarantined = false;
+		d->golden_ctx_done = false;
+		d->golden_quarantined = false;
 	} else {
 		mdev_golden_reset_unlocked(d, false);
-		if (g_golden_quarantined)
+		if (d->golden_quarantined || d->golden_retired_cnt > 0u)
 			pr_err("vgpu_rs: GSP teardown failed/incomplete — retaining firmware-visible PF golden DMA to prevent UAF\n");
 	}
-	mutex_unlock(&g_golden_lock);
+	mutex_unlock(&d->golden_lock);
 }

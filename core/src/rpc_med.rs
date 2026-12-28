@@ -60,6 +60,9 @@ pub enum CtrlLocalAction {
     /// Board-wide clock, fan, or power-limit mutation shared by all tenants:
     /// return `NV_ERR_NOT_SUPPORTED` (`0x56`) inside CTRL status without forwarding.
     BoardSettingNotSupported,
+    /// Privileged physical-memory, register-exec, raw PTE/PDE, diagnostic, I2C,
+    /// BINAPI, or PF-wide FIFO/RC control denied to untrusted guests.
+    PrivilegedDenied,
     /// Forward (with normal allowlist/handle/buffer mediation) to host GSP-RM.
     Forward,
 }
@@ -85,7 +88,39 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
             || cmd == 0x2080_c531u32
             || cmd == 0x2080_e61eu32)
             <==> matches!(r, CtrlLocalAction::BoardSettingNotSupported),
+        ((cmd & 0xffff_0000u32) == 0x208f_0000u32
+            || (cmd & 0xffff_0000u32) == 0x402c_0000u32
+            || (cmd & 0xffff_0000u32) == 0x2081_0000u32
+            || (cmd & 0xffff_0000u32) == 0x2082_0000u32
+            || cmd == 0x2080_0145u32
+            || cmd == 0x2080_0a74u32
+            || cmd == 0x2080_0a42u32
+            || cmd == 0x0080_1802u32
+            || cmd == 0x0080_1809u32
+            || cmd == 0x0080_180au32
+            || cmd == 0x0080_180bu32
+            || cmd == 0x2080_1101u32
+            || cmd == 0x2080_1105u32
+            || cmd == 0x2080_2201u32)
+            <==> matches!(r, CtrlLocalAction::PrivilegedDenied),
 {
+    let cls = cmd & 0xffff_0000u32;
+    proof {
+        assert((0x2080_0a4bu32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_0a01u32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_0a9bu32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_0a9du32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_0a1du32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_0a9cu32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_0a9eu32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_0a1eu32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_1360u32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_0a24u32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_d031u32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_a801u32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_c531u32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_e61eu32 & 0xffff_0000u32) == 0x2080_0000u32) by (bit_vector);
+    }
     if cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32 {
         CtrlLocalAction::DisplaylessNotSupported
     } else if cmd == 0x2080_0a9bu32
@@ -105,6 +140,22 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
         || cmd == 0x2080_e61eu32
     {
         CtrlLocalAction::BoardSettingNotSupported
+    } else if cls == 0x208f_0000u32
+        || cls == 0x402c_0000u32
+        || cls == 0x2081_0000u32
+        || cls == 0x2082_0000u32
+        || cmd == 0x2080_0145u32
+        || cmd == 0x2080_0a74u32
+        || cmd == 0x2080_0a42u32
+        || cmd == 0x0080_1802u32
+        || cmd == 0x0080_1809u32
+        || cmd == 0x0080_180au32
+        || cmd == 0x0080_180bu32
+        || cmd == 0x2080_1101u32
+        || cmd == 0x2080_1105u32
+        || cmd == 0x2080_2201u32
+    {
+        CtrlLocalAction::PrivilegedDenied
     } else {
         CtrlLocalAction::Forward
     }
@@ -122,6 +173,9 @@ pub enum AllocClassKind {
     /// that MUST be explicitly rejected before firmware submission rather than
     /// falling through to generic `Other` forwarding (Astra PR #4 Round-2 #7).
     DeniedChannel,
+    /// Privileged physical-memory, diagnostic, I2C, or BINAPI classes denied to
+    /// untrusted guests (`0x00c2`, `0x0071`, `0x208f`, `0x402c`, `0x2081`, `0x2082`).
+    DeniedPrivileged,
     Event,
     ReturnClient,
     EngineGr,
@@ -145,6 +199,14 @@ pub open spec fn spec_classify_alloc_class(hcls: u32) -> AllocClassKind {
         AllocClassKind::Channel
     } else if (hcls & 0xffu32) == 0x6fu32 {
         AllocClassKind::DeniedChannel
+    } else if hcls == 0x00c2u32
+        || hcls == 0x0071u32
+        || hcls == 0x208fu32
+        || hcls == 0x402cu32
+        || hcls == 0x2081u32
+        || hcls == 0x2082u32
+    {
+        AllocClassKind::DeniedPrivileged
     } else if hcls == 0x0005u32
         || hcls == 0x0078u32
         || hcls == 0x0079u32
@@ -208,6 +270,14 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
         AllocClassKind::Channel
     } else if (hcls & 0xffu32) == 0x6fu32 {
         AllocClassKind::DeniedChannel
+    } else if hcls == 0x00c2u32
+        || hcls == 0x0071u32
+        || hcls == 0x208fu32
+        || hcls == 0x402cu32
+        || hcls == 0x2081u32
+        || hcls == 0x2082u32
+    {
+        AllocClassKind::DeniedPrivileged
     } else if hcls == 0x0005u32
         || hcls == 0x0078u32
         || hcls == 0x0079u32

@@ -3416,6 +3416,9 @@ static int __init vgpu_rs_init(void)
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
 	mutex_init(&d->ce_scrub_lock);
+	mutex_init(&d->singleton_lock);
+	mutex_init(&d->golden_lock);
+	spin_lock_init(&d->nonstall_lock);
 	spin_lock_init(&d->pramin_lock);
 
 	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));

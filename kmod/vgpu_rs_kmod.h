@@ -69,6 +69,38 @@ enum vgpu_pf_stop_state {
 };
 
 struct vgpu_host_ce_scrub;
+struct vgpu_rs_mdev;
+
+enum vgpu_singleton_state {
+	VGPU_SGL_UNCLAIMED = 0,
+	VGPU_SGL_PENDING = 1,
+	VGPU_SGL_ACTIVE = 2,
+	VGPU_SGL_QUARANTINED = 3,
+};
+
+struct vgpu_singleton_slot {
+	enum vgpu_singleton_state state;
+	u32 owner_vm_id;
+	u64 owner_gen;
+};
+
+struct vgpu_golden_buf {
+	u16 bid;
+	bool is_sys;
+	u64 gpa;
+	u64 host_dma;
+	u64 sz;
+	void *pf_cpu;      /* PF-owned coherent buffer for SYS golden capture (never mapped to VM) */
+	dma_addr_t pf_dma;
+	u64 pf_vram_pa;    /* PF-owned VRAM capture address outside FbHeap (never mapped to VM) */
+	size_t pf_sz;
+	bool fw_visible;   /* true once sent to GSP-RM; never freed until confirmed FW stop (Astra R4 #11) */
+	u32 nz_dw;         /* non-zero dword count; 0 means leave guest buffer intact */
+	size_t snap_len;   /* immutable allocated byte length of data (Astra #7) */
+	void *data;
+};
+
+#define VGPU_MAX_GOLDEN_RETIRED 12u /* up to 4 aborted captures x 3 slots retained until PF stop */
 
 struct vgpu_rs_dev {
 	struct pci_dev *pdev;
@@ -241,6 +273,20 @@ struct vgpu_rs_dev {
 	/* Host-only physical Copy Engine MEMSET VRAM scrubber (#34) */
 	struct mutex ce_scrub_lock;
 	struct vgpu_host_ce_scrub *ce_scrub;
+
+	/* Per-PF singleton RM control, golden context capture, and non-stall IRQ dispatch state */
+	struct mutex singleton_lock;
+	struct vgpu_singleton_slot sgl_0afe;
+	struct vgpu_singleton_slot sgl_0a9f;
+	struct mutex golden_lock;
+	bool golden_ctx_done;
+	bool golden_quarantined;
+	u32 golden_owner_vm_id;
+	struct vgpu_golden_buf golden_bufs[3];
+	struct vgpu_golden_buf golden_retired[VGPU_MAX_GOLDEN_RETIRED];
+	u32 golden_retired_cnt;
+	spinlock_t nonstall_lock;
+	struct vgpu_rs_mdev *active_mdevs[32];
 };
 
 /* Host GPU helpers implemented in vgpu_rs_kmod.c */
