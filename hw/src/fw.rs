@@ -1376,3 +1376,351 @@ pub fn encode_sb_cmd() -> [u8; 24] {
     let _ = wr_u32(&mut out, 20, FWSEC_READ_VBIOS_FLAGS);
     out
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation
+)]
+mod tests {
+    use super::*;
+    extern crate alloc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn put_u16(buf: &mut [u8], off: usize, v: u16) {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn build_synthetic_gsp_elf(sig_name: &[u8], fwimage_len: usize, sig_len: usize) -> Vec<u8> {
+        let mut shstrtab = Vec::new();
+        shstrtab.push(0);
+        let fw_name_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".fwimage\0");
+        let sig_name_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(sig_name);
+        shstrtab.push(0);
+        let strtab_name_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let shoff = 64usize;
+        let shnum = 4u16; // null, .fwimage, .fwsignature_*, .shstrtab
+        let shentsize = 64u16;
+        let strtab_off = shoff + usize::from(shnum) * usize::from(shentsize);
+        let fw_off = (strtab_off + shstrtab.len() + 15) & !15;
+        let sig_off = (fw_off + fwimage_len + 15) & !15;
+        let total = sig_off + sig_len;
+        let mut elf = vec![0u8; total];
+
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELF_CLASS_64;
+        elf[5] = ELF_DATA_LSB;
+        put_u16(&mut elf, 18, ELF_MACHINE_RISCV);
+        put_u64(&mut elf, 40, shoff as u64);
+        put_u16(&mut elf, 58, shentsize);
+        put_u16(&mut elf, 60, shnum);
+        put_u16(&mut elf, 62, 3); // shstrndx = 3
+
+        // Section 1: .fwimage
+        let s1 = shoff + 64;
+        put_u32(&mut elf, s1, fw_name_off);
+        put_u64(&mut elf, s1 + 24, fw_off as u64);
+        put_u64(&mut elf, s1 + 32, fwimage_len as u64);
+
+        // Section 2: sig
+        let s2 = shoff + 128;
+        put_u32(&mut elf, s2, sig_name_off);
+        put_u64(&mut elf, s2 + 24, sig_off as u64);
+        put_u64(&mut elf, s2 + 32, sig_len as u64);
+
+        // Section 3: .shstrtab
+        let s3 = shoff + 192;
+        put_u32(&mut elf, s3, strtab_name_off);
+        put_u64(&mut elf, s3 + 24, strtab_off as u64);
+        put_u64(&mut elf, s3 + 32, shstrtab.len() as u64);
+
+        elf[strtab_off..strtab_off + shstrtab.len()].copy_from_slice(&shstrtab);
+        elf
+    }
+
+    #[test]
+    fn parse_elf_gsp_sections_valid_and_malformed() {
+        let elf = build_synthetic_gsp_elf(b".fwsignature_ga10x", 0x200, GSP_SIGNATURE_SIZE);
+        let parsed = parse_elf_gsp_sections(&elf).unwrap();
+        assert_eq!(parsed.fwimage_size, 0x200);
+        assert_eq!(parsed.sig_size, GSP_SIGNATURE_SIZE as u64);
+
+        // Wrong signature section name -> BadProtocol
+        assert_eq!(
+            parse_elf_gsp_sections_for_sig(&elf, b".fwsignature_gb20x"),
+            Err(HwError::BadProtocol)
+        );
+
+        // Truncated ELF header
+        assert_eq!(parse_elf_gsp_sections(&elf[..32]), Err(HwError::BadProtocol));
+
+        // Bad ELF magic
+        let mut bad = elf.clone();
+        bad[0] = 0x00;
+        assert_eq!(parse_elf_gsp_sections(&bad), Err(HwError::BadProtocol));
+
+        // Wrong machine (not RISC-V)
+        let mut bad_arch = elf.clone();
+        put_u16(&mut bad_arch, 18, 0x3e);
+        assert_eq!(parse_elf_gsp_sections(&bad_arch), Err(HwError::BadProtocol));
+
+        // OOB shoff / shnum * shentsize overflow
+        let mut bad_shoff = elf.clone();
+        put_u64(&mut bad_shoff, 40, u64::MAX - 16);
+        assert_eq!(parse_elf_gsp_sections(&bad_shoff), Err(HwError::BadProtocol));
+
+        // Wrong signature size (must be 0x1000)
+        let short_sig = build_synthetic_gsp_elf(b".fwsignature_ga10x", 0x200, 0x800);
+        assert_eq!(parse_elf_gsp_sections(&short_sig), Err(HwError::BadProtocol));
+
+        // Zero-length .fwimage rejected
+        let zero_fw = build_synthetic_gsp_elf(b".fwsignature_ga10x", 0, GSP_SIGNATURE_SIZE);
+        assert_eq!(parse_elf_gsp_sections(&zero_fw), Err(HwError::BadProtocol));
+    }
+
+    fn build_synthetic_nvfw_booter(num_sigs: u32, num_apps: u32) -> Vec<u8> {
+        let hoff = 0x20u32;
+        let patch_loc_off = 0x50u32;
+        let patch_sig_off = 0x54u32;
+        let num_sig_off = 0x58u32;
+        let meta_off = 0x60u32;
+        let load_off = 0x80u32;
+        let sig_off = 0x100u32;
+        let sig_total = num_sigs.saturating_mul(HSFW_RSA3K_SIG_SIZE);
+        let doff = sig_off + sig_total;
+        let dsz = 0x600u32; // 0x200 IMEM + 0x400 DMEM (holds 384-byte sig at +0x200)
+        let mut blob = vec![0u8; (doff + dsz) as usize];
+
+        put_u32(&mut blob, 0, HSFW_NVFW_MAGIC);
+        put_u32(&mut blob, 12, hoff);
+        put_u32(&mut blob, 16, doff);
+        put_u32(&mut blob, 20, dsz);
+
+        let h = hoff as usize;
+        put_u32(&mut blob, h, sig_off);
+        put_u32(&mut blob, h + 4, sig_total);
+        put_u32(&mut blob, h + 8, patch_loc_off);
+        put_u32(&mut blob, h + 12, patch_sig_off);
+        put_u32(&mut blob, h + 16, meta_off);
+        put_u32(&mut blob, h + 20, 12);
+        put_u32(&mut blob, h + 24, num_sig_off);
+        put_u32(&mut blob, h + 28, load_off);
+        put_u32(&mut blob, h + 32, 28);
+
+        put_u32(&mut blob, patch_loc_off as usize, 0x200); // start of os_data
+        put_u32(&mut blob, patch_sig_off as usize, 0);
+        put_u32(&mut blob, num_sig_off as usize, num_sigs);
+
+        put_u32(&mut blob, meta_off as usize, 1); // fuse_ver
+        put_u32(&mut blob, meta_off as usize + 4, 0x0400); // engine_id_mask
+        put_u32(&mut blob, meta_off as usize + 8, 3); // ucode_id
+
+        put_u32(&mut blob, load_off as usize, 0); // os_code_off
+        put_u32(&mut blob, load_off as usize + 4, 0x100); // os_code_size
+        put_u32(&mut blob, load_off as usize + 8, 0x200); // os_data_off
+        put_u32(&mut blob, load_off as usize + 12, 0x400); // os_data_size
+        put_u32(&mut blob, load_off as usize + 16, num_apps);
+        put_u32(&mut blob, load_off as usize + 20, 0x100); // app_code_off
+        put_u32(&mut blob, load_off as usize + 24, 0x100); // app_code_size
+
+        for s in 0..num_sigs {
+            let start = (sig_off + s * HSFW_RSA3K_SIG_SIZE) as usize;
+            let end = start + HSFW_RSA3K_SIG_SIZE as usize;
+            blob[start..end].fill((0xa0u32 + s) as u8);
+        }
+        blob
+    }
+
+    #[test]
+    fn parse_and_stage_nvfw_booter_valid_and_malformed() {
+        let blob = build_synthetic_nvfw_booter(2, 1);
+        let b = parse_nvfw_booter(&blob).unwrap();
+        assert_eq!(b.num_sigs, 2);
+        assert_eq!(b.sig_size, HSFW_RSA3K_SIG_SIZE);
+        assert_eq!(b.aligned_image_size(), Some(0x600));
+        assert_eq!(booter_sig_index(2, 0).unwrap(), 1);
+        assert_eq!(booter_sig_index(2, 1).unwrap(), 0);
+        assert_eq!(booter_sig_index(2, 2), Err(HwError::UnsupportedHardware));
+
+        // Stage image and verify selected RSA3K signature patched at patch_loc
+        let mut staged = vec![0u8; 0x600];
+        let (params, idx) = build_nvfw_booter_image(&blob, &b, 0, &mut staged).unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(params.sig_dmem_addr, 0);
+        assert_eq!(params.ucode_id, 3);
+        assert!(staged[0x200..0x200 + HSFW_RSA3K_SIG_SIZE as usize].iter().all(|&x| x == 0xa1));
+
+        // Staging buffer too small rejected
+        let mut tiny = vec![0u8; 0x100];
+        assert_eq!(
+            build_nvfw_booter_image(&blob, &b, 1, &mut tiny),
+            Err(HwError::BufferTooSmall)
+        );
+
+        // Truncated / bad magic / num_apps != 1 / num_sigs == 0 rejected
+        assert_eq!(parse_nvfw_booter(&blob[..16]), Err(HwError::BadProtocol));
+        let mut bad_magic = blob.clone();
+        put_u32(&mut bad_magic, 0, 0xdead_beef);
+        assert_eq!(parse_nvfw_booter(&bad_magic), Err(HwError::BadProtocol));
+        assert_eq!(
+            parse_nvfw_booter(&build_synthetic_nvfw_booter(2, 2)),
+            Err(HwError::BadProtocol)
+        );
+        assert_eq!(
+            parse_nvfw_booter(&build_synthetic_nvfw_booter(0, 1)),
+            Err(HwError::BadProtocol)
+        );
+    }
+
+    #[test]
+    fn parse_riscv_bootloader_valid_and_malformed() {
+        let hoff = 0x20u32;
+        let doff = 0x80u32;
+        let dsz = 0x1000u32;
+        let mut blob = vec![0u8; (doff + dsz) as usize];
+        put_u32(&mut blob, 0, HSFW_NVFW_MAGIC);
+        put_u32(&mut blob, 12, hoff);
+        put_u32(&mut blob, 16, doff);
+        put_u32(&mut blob, 20, dsz);
+
+        let h = hoff as usize;
+        put_u32(&mut blob, h, 4); // version >= 4
+        put_u32(&mut blob, h + 4, 0x000); // bootloader_off
+        put_u32(&mut blob, h + 8, 0x100); // bootloader_size
+        put_u32(&mut blob, h + 12, 0x100); // param_off
+        put_u32(&mut blob, h + 16, 0x100); // param_size
+        put_u32(&mut blob, h + 20, 0x200); // elf_off
+        put_u32(&mut blob, h + 24, 0x200); // elf_size
+        put_u32(&mut blob, h + 28, 7); // app_version
+        put_u32(&mut blob, h + 32, 0x400); // manifest_off
+        put_u32(&mut blob, h + 36, 0x100); // manifest_size
+        put_u32(&mut blob, h + 40, 0x500); // monitor_data_off
+        put_u32(&mut blob, h + 44, 0x200); // monitor_data_size
+        put_u32(&mut blob, h + 48, 0x700); // monitor_code_off
+        put_u32(&mut blob, h + 52, 0x300); // monitor_code_size
+        put_u32(&mut blob, h + 56, 1); // monitor_enabled
+
+        let desc = parse_riscv_bootloader(&blob).unwrap();
+        assert_eq!(desc.version, 4);
+        assert_eq!(desc.monitor_code_off, 0x700);
+        assert_eq!(desc.image_off, doff);
+        assert_eq!(desc.image_size, dsz);
+
+        // Version < 4 rejected
+        let mut old_ver = blob.clone();
+        put_u32(&mut old_ver, h, 3);
+        assert_eq!(parse_riscv_bootloader(&old_ver), Err(HwError::BadProtocol));
+
+        // OOB monitor_code range rejected
+        let mut oob = blob.clone();
+        put_u32(&mut oob, h + 52, 0x2000);
+        assert_eq!(parse_riscv_bootloader(&oob), Err(HwError::BadProtocol));
+
+        // Truncated header rejected
+        assert_eq!(parse_riscv_bootloader(&blob[..20]), Err(HwError::BadProtocol));
+    }
+
+    #[test]
+    fn parse_stage_and_patch_fwsec_v3_and_cmds() {
+        let desc_off = 0x100u32;
+        let desc_size = HSFW_FWSEC_DESC_V3_SIZE + 2 * HSFW_RSA3K_SIG_SIZE;
+        let imem_size = 0x200u32;
+        let dmem_size = 0x400u32;
+        let stored_size = imem_size + dmem_size;
+        let img_start = (desc_off + desc_size) as usize;
+        let mut rom = vec![0u8; img_start + stored_size as usize];
+
+        let o = desc_off as usize;
+        let vdesc = 1u32 | (FWSEC_DESC_V3 << 8) | (desc_size << 16);
+        put_u32(&mut rom, o, vdesc);
+        put_u32(&mut rom, o + 4, stored_size);
+        put_u32(&mut rom, o + 8, 0x100); // pkc_data_off in DMEM
+        put_u32(&mut rom, o + 12, 0x000); // interface_off in DMEM
+        put_u32(&mut rom, o + 16, 0); // imem_phys_base
+        put_u32(&mut rom, o + 20, imem_size);
+        put_u32(&mut rom, o + 24, 0x1000); // imem_virt_base
+        put_u32(&mut rom, o + 28, 0); // dmem_phys_base
+        put_u32(&mut rom, o + 32, dmem_size);
+        put_u16(&mut rom, o + 36, 0x0400); // engine_id_mask
+        rom[o + 38] = 5; // ucode_id
+        rom[o + 39] = 2; // sig_count
+        put_u16(&mut rom, o + 40, 0b0101); // sig_versions: fuse 0 and fuse 2
+
+        // Fill sig 0 with 0x11 and sig 1 (fuse 2) with 0x22
+        let sig0 = (desc_off + HSFW_FWSEC_DESC_V3_SIZE) as usize;
+        let sig1 = sig0 + HSFW_RSA3K_SIG_SIZE as usize;
+        rom[sig0..sig1].fill(0x11);
+        rom[sig1..sig1 + HSFW_RSA3K_SIG_SIZE as usize].fill(0x22);
+
+        // Populate DMEM interface table at img_start + imem_size + 0
+        let dmem0 = img_start + imem_size as usize;
+        rom[dmem0 + 3] = 2; // entry_count = 2
+        put_u32(&mut rom, dmem0 + 4, 1); // other iface
+        put_u32(&mut rom, dmem0 + 8, 0x40);
+        put_u32(&mut rom, dmem0 + 12, FWSEC_IFACE_ID_DMEMMAPPER);
+        put_u32(&mut rom, dmem0 + 16, 0x40); // mapper_off = 0x40
+        // DMEM mapper struct at dmem + 0x40 (64 bytes): cmd_in_off = 0x2c0, cmd_in_size = 0x80
+        put_u32(&mut rom, dmem0 + 0x40 + 8, 0x2c0);
+        put_u32(&mut rom, dmem0 + 0x40 + 12, 0x80);
+
+        let desc = parse_fwsec_v3_desc(&rom, desc_off, FWSEC_APP_ID_PROD, 0).unwrap();
+        assert_eq!(desc.sig_count, 2);
+        assert_eq!(
+            fwsec_v3_sig_offset(desc.sig_versions, 0, HSFW_RSA3K_SIG_SIZE, desc.sig_total).unwrap(),
+            0
+        );
+        assert_eq!(
+            fwsec_v3_sig_offset(desc.sig_versions, 2, HSFW_RSA3K_SIG_SIZE, desc.sig_total).unwrap(),
+            HSFW_RSA3K_SIG_SIZE
+        );
+        assert_eq!(
+            fwsec_v3_sig_offset(desc.sig_versions, 1, HSFW_RSA3K_SIG_SIZE, desc.sig_total),
+            Err(HwError::UnsupportedHardware)
+        );
+
+        let mut staged = vec![0u8; desc.image_size as usize];
+        let (brom, sig_rel) = stage_fwsec_v3_image(&rom, &desc, 2, &mut staged).unwrap();
+        assert_eq!(sig_rel, HSFW_RSA3K_SIG_SIZE);
+        assert_eq!(brom.sig_dmem_addr, 0x100);
+        let patch_start = (imem_size + 0x100) as usize;
+        assert!(staged[patch_start..patch_start + HSFW_RSA3K_SIG_SIZE as usize].iter().all(|&x| x == 0x22));
+
+        let frts = encode_frts_cmd(0x1_2345_0000);
+        assert_eq!(rd_u32(&frts, 32), Some(0x0012_3450));
+        let sb = encode_sb_cmd();
+        assert_eq!(rd_u32(&sb, 20), Some(FWSEC_READ_VBIOS_FLAGS));
+
+        let cmd_off = patch_fwsec_dmem_cmd(&mut staged, &desc, 0x15, &frts).unwrap();
+        assert_eq!(cmd_off, 0x2c0);
+        assert_eq!(rd_u32(&staged, (imem_size + 0x40 + 44) as usize), Some(0x15));
+        assert_eq!(&staged[(imem_size + 0x2c0) as usize..(imem_size + 0x2c0) as usize + 48], &frts);
+
+        // Wrong descriptor version -> UnsupportedHardware
+        let mut bad_ver = rom.clone();
+        put_u32(&mut bad_ver, o, 1u32 | (2u32 << 8) | (desc_size << 16));
+        assert_eq!(
+            parse_fwsec_v3_desc(&bad_ver, desc_off, FWSEC_APP_ID_PROD, 0),
+            Err(HwError::UnsupportedHardware)
+        );
+
+        // Truncated ROM -> BadProtocol
+        assert_eq!(
+            parse_fwsec_v3_desc(&rom[..img_start + 16], desc_off, FWSEC_APP_ID_PROD, 0),
+            Err(HwError::BadProtocol)
+        );
+    }
+}

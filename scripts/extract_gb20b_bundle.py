@@ -24,11 +24,15 @@ Bundle layout ("FGB1", little-endian):
 
 import argparse
 import glob
+import gzip
 import hashlib
+import lzma
 import os
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 
 MAGIC = 0x31424746  # "FGB1"
@@ -46,16 +50,42 @@ REQ_SYMS = {
 
 def find_default_nvidia_ko() -> str:
     uname_r = os.uname().release
-    candidates = [
-        f"/lib/modules/{uname_r}/kernel/nvidia-580-open/nvidia.ko",
-        f"/lib/modules/{uname_r}/updates/dkms/nvidia.ko",
-    ]
-    candidates.extend(sorted(glob.glob(f"/lib/modules/{uname_r}/**/nvidia.ko", recursive=True)))
-    candidates.extend(sorted(glob.glob("/lib/modules/*/kernel/nvidia-*-open/nvidia.ko")))
+    exts = ("nvidia.ko", "nvidia.ko.zst", "nvidia.ko.xz", "nvidia.ko.gz")
+    candidates: list[str] = []
+    for name in exts:
+        candidates.append(f"/lib/modules/{uname_r}/kernel/nvidia-580-open/{name}")
+        candidates.append(f"/lib/modules/{uname_r}/updates/dkms/{name}")
+    for name in exts:
+        candidates.extend(sorted(glob.glob(f"/lib/modules/{uname_r}/**/{name}", recursive=True)))
+    for name in exts:
+        candidates.extend(sorted(glob.glob(f"/lib/modules/*/kernel/nvidia-*-open/{name}")))
     for path in candidates:
         if os.path.isfile(path):
             return path
-    raise FileNotFoundError("Could not locate installed nvidia.ko; pass --input <path>")
+    raise FileNotFoundError("Could not locate installed nvidia.ko{,.zst,.xz,.gz}; pass --input <path>")
+
+
+def materialize_elf_ko(ko_path: str, tmpdir: str) -> str:
+    """Decompress .zst/.xz/.gz kernel modules into tmpdir before running readelf."""
+    if ko_path.endswith(".zst"):
+        out_path = os.path.join(tmpdir, "nvidia.ko")
+        zstd_bin = shutil.which("zstd") or shutil.which("unzstd")
+        if not zstd_bin:
+            raise RuntimeError(f"Cannot decompress {ko_path}: 'zstd' command not found in PATH")
+        with open(out_path, "wb") as out_f:
+            subprocess.check_call([zstd_bin, "-dc", ko_path], stdout=out_f)
+        return out_path
+    if ko_path.endswith(".xz"):
+        out_path = os.path.join(tmpdir, "nvidia.ko")
+        with lzma.open(ko_path, "rb") as src_f, open(out_path, "wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f)
+        return out_path
+    if ko_path.endswith(".gz"):
+        out_path = os.path.join(tmpdir, "nvidia.ko")
+        with gzip.open(ko_path, "rb") as src_f, open(out_path, "wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f)
+        return out_path
+    return ko_path
 
 
 def read_elf_symbols(ko_path: str) -> dict[str, bytes]:
@@ -71,10 +101,16 @@ def read_elf_symbols(ko_path: str) -> dict[str, bytes]:
         idx_str = line[1:rb].strip()
         if not idx_str.isdigit():
             continue
+        idx = int(idx_str)
+        if idx == 0:
+            continue
         fields = line[rb + 1 :].split()
+        # Standard readelf -SW columns after "[Nr]": Name Type Addr Off Size ...
         if len(fields) >= 4:
-            # name, type, addr, off, ...
-            secs[int(idx_str)] = int(fields[3], 16)
+            try:
+                secs[idx] = int(fields[3], 16)
+            except ValueError:
+                continue
 
     want_names = set(REQ_SYMS.values())
     found: dict[str, tuple[int, int]] = {}
@@ -86,9 +122,12 @@ def read_elf_symbols(ko_path: str) -> dict[str, bytes]:
         name = parts[7]
         if name not in want_names:
             continue
+        ndx_str = parts[6]
+        if not ndx_str.isdigit():
+            continue
         val = int(parts[1], 16)
         size = int(parts[2], 0)
-        ndx = int(parts[6])
+        ndx = int(ndx_str)
         if ndx not in secs:
             raise ValueError(f"Section index {ndx} for {name} not found")
         found[name] = (secs[ndx] + val, size)
@@ -109,18 +148,32 @@ def read_elf_symbols(ko_path: str) -> dict[str, bytes]:
     return blobs
 
 
-def maybe_inflate(blob: bytes, min_expected_len: int) -> bytes:
-    if len(blob) >= min_expected_len:
-        return blob
+def decompress_bindata(blob: bytes) -> bytes:
+    """Decompress an NVIDIA bindata blob, checking standard compression headers first."""
+    if blob.startswith(b"\x1f\x8b"):
+        return gzip.decompress(blob)
+    if blob.startswith(b"\xfd7zXZ\x00"):
+        return lzma.decompress(blob)
+    if blob.startswith(b"\x28\xb5\x2f\xfd"):
+        zstd_bin = shutil.which("zstd") or shutil.which("unzstd")
+        if not zstd_bin:
+            raise RuntimeError("Bindata blob is zstd-compressed but 'zstd' is not in PATH")
+        return subprocess.check_output([zstd_bin, "-dc"], input=blob)
     try:
         return zlib.decompress(blob, -15)
     except zlib.error:
         return zlib.decompress(blob)
 
 
+def maybe_inflate(blob: bytes, min_expected_len: int) -> bytes:
+    if len(blob) >= min_expected_len and not blob.startswith((b"\x1f\x8b", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd")):
+        return blob
+    return decompress_bindata(blob)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--input", "-i", help="Path to nvidia.ko (auto-detected if omitted)")
+    ap.add_argument("--input", "-i", help="Path to nvidia.ko{,.zst,.xz,.gz} (auto-detected if omitted)")
     ap.add_argument(
         "--output",
         "-o",
@@ -130,7 +183,9 @@ def main() -> int:
     args = ap.parse_args()
 
     ko_path = args.input or find_default_nvidia_ko()
-    blobs = read_elf_symbols(ko_path)
+    with tempfile.TemporaryDirectory(prefix="gb20b-ko-") as tmpdir:
+        elf_path = materialize_elf_ko(ko_path, tmpdir)
+        blobs = read_elf_symbols(elf_path)
 
     cot_hash = blobs["hash"]
     cot_sig = blobs["sig"]
@@ -148,19 +203,26 @@ def main() -> int:
 
     # Verify SHA-384(fmc_img) matches embedded COT hash (inflate if compressed)
     if hashlib.sha384(fmc_img).digest() != cot_hash:
-        fmc_img = zlib.decompress(fmc_img, -15)
+        fmc_img = decompress_bindata(fmc_img)
         if hashlib.sha384(fmc_img).digest() != cot_hash:
             raise ValueError("SHA-384 of GB20B FMC image does not match COT hash")
 
     desc_words = struct.unpack_from("<15I", boot_desc, 0)
     desc_ver = desc_words[0]
+    if desc_ver < 1 or desc_ver > 4:
+        raise ValueError(f"Unexpected RM_RISCV_UCODE_DESC version: {desc_ver}")
     app_ver = desc_words[7]
     manifest_off = desc_words[8]
     data_off = desc_words[10]
     code_off = desc_words[12]
 
-    if code_off >= len(boot_img) or data_off >= len(boot_img) or manifest_off >= len(boot_img):
-        boot_img = zlib.decompress(boot_img, -15)
+    if (
+        boot_img.startswith((b"\x1f\x8b", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd"))
+        or code_off >= len(boot_img)
+        or data_off >= len(boot_img)
+        or manifest_off >= len(boot_img)
+    ):
+        boot_img = decompress_bindata(boot_img)
         if code_off >= len(boot_img) or data_off >= len(boot_img) or manifest_off >= len(boot_img):
             raise ValueError("Bootloader descriptor offsets exceed bootloader image size")
 
@@ -179,11 +241,17 @@ def main() -> int:
 
     out_dir = os.path.dirname(os.path.abspath(args.output))
     os.makedirs(out_dir, exist_ok=True)
-    tmp_path = args.output + ".tmp"
-    with open(tmp_path, "wb") as f:
-        f.write(bundle)
-    os.chmod(tmp_path, 0o644)
-    os.replace(tmp_path, args.output)
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(dir=out_dir, prefix=".gb20b_bundle.", delete=False) as f:
+            tmp_path = f.name
+            f.write(bundle)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, args.output)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
     print(
         f"Wrote {args.output} ({len(bundle)} B) from {ko_path}: "

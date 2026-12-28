@@ -58,8 +58,17 @@ WIN_DIR="/tmp/vgpu-rs-vm/win"
 mkdir -p "$WIN_DIR/unattend"
 cd "$WIN_DIR"
 
+# Generate an ephemeral Administrator password unless WIN_ADMIN_PASS is supplied by caller.
+if [[ -z "${WIN_ADMIN_PASS:-}" ]]; then
+  WIN_ADMIN_PASS="$(python3 -c 'import secrets, string; alphabet = string.ascii_letters + string.digits + "!@#%^&*"; print("Vg1!" + "".join(secrets.choice(alphabet) for _ in range(18)))')"
+fi
+umask 077
+printf '%s\n' "$WIN_ADMIN_PASS" > "$WIN_DIR/admin.pass"
+chmod 600 "$WIN_DIR/admin.pass"
+WIN_ADMIN_PASS_XML="$(WIN_ADMIN_PASS="$WIN_ADMIN_PASS" python3 -c 'import os, xml.sax.saxutils as x; print(x.escape(os.environ["WIN_ADMIN_PASS"]), end="")')"
+
 # 1. Create autounattend.xml for UEFI GPT install of Windows Server 2022 Standard Desktop Experience (index 2)
-cat > "$WIN_DIR/unattend/autounattend.xml" <<'XML'
+cat > "$WIN_DIR/unattend/autounattend.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend">
   <settings pass="windowsPE">
@@ -123,12 +132,12 @@ cat > "$WIN_DIR/unattend/autounattend.xml" <<'XML'
       </OOBE>
       <UserAccounts>
         <AdministratorPassword>
-          <Value>VgpuWin2026!</Value>
+          <Value>${WIN_ADMIN_PASS_XML}</Value>
           <PlainText>true</PlainText>
         </AdministratorPassword>
       </UserAccounts>
       <AutoLogon>
-        <Password><Value>VgpuWin2026!</Value><PlainText>true</PlainText></Password>
+        <Password><Value>${WIN_ADMIN_PASS_XML}</Value><PlainText>true</PlainText></Password>
         <Enabled>true</Enabled>
         <LogonCount>5</LogonCount>
         <Username>Administrator</Username>
@@ -150,21 +159,24 @@ cat > "$WIN_DIR/unattend/autounattend.xml" <<'XML'
 </unattend>
 XML
 
-# Embed SSH public key so we can SSH passwordlessly into Windows Administrator!
-PUBKEY=$(cat /tmp/vgpu-rs-vm/id_ed25519.pub)
+# Embed SSH public key safely via base64 so we can SSH passwordlessly into Windows Administrator.
+PUBKEY_FILE="${PUBKEY_FILE:-/tmp/vgpu-rs-vm/id_ed25519.pub}"
+[[ -r "$PUBKEY_FILE" ]] || { echo "error: SSH public key not found at '$PUBKEY_FILE'" >&2; exit 2; }
+PUBKEY_B64="$(base64 -w0 "$PUBKEY_FILE")"
 cat > "$WIN_DIR/unattend/bootstrap.ps1" <<PS1
 Start-Transcript -Path C:\bootstrap.log -Append
 try {
-    # Disable firewall on private/public for lab SSH
-    netsh advfirewall set allprofiles state off
     # Install OpenSSH Server capability (offline or online)
     Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction SilentlyContinue
+    # Allow only inbound TCP/22 for OpenSSH instead of disabling Windows Firewall globally
+    netsh advfirewall firewall add rule name="OpenSSH-Server-In-TCP" dir=in action=allow protocol=TCP localport=22
     Start-Service sshd -ErrorAction SilentlyContinue
     Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
-    # Configure authorized_keys for Administrator
+    # Configure authorized_keys for Administrator (decoded from base64 to avoid shell/PS interpolation)
     \$sshDir = "C:\ProgramData\ssh"
     New-Item -ItemType Directory -Force -Path \$sshDir | Out-Null
-    Set-Content -Path "\$sshDir\administrators_authorized_keys" -Value "$PUBKEY" -Encoding Ascii
+    \$pubKeyText = [System.Text.Encoding]::ASCII.GetString([System.Convert]::FromBase64String('${PUBKEY_B64}'))
+    Set-Content -Path "\$sshDir\administrators_authorized_keys" -Value \$pubKeyText -Encoding Ascii
     icacls "\$sshDir\administrators_authorized_keys" /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F"
     # Restart sshd to ensure key auth picks up
     Restart-Service sshd -ErrorAction SilentlyContinue
@@ -220,7 +232,7 @@ s.close()
 done
 echo "Sent boot keystrokes; waiting for unattended Windows Setup + OpenSSH on 127.0.0.1:2295..."
 for i in $(seq 1 90); do
-  if ssh -n -i /tmp/vgpu-rs-vm/id_ed25519 -o StrictHostKeyChecking=no -o ConnectTimeout=3 -o BatchMode=yes -p 2295 Administrator@127.0.0.1 'echo WIN_SSH_READY' 2>/dev/null; then
+  if ssh -n -i /tmp/vgpu-rs-vm/id_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=3 -o BatchMode=yes -p 2295 Administrator@127.0.0.1 'echo WIN_SSH_READY' 2>/dev/null; then
     echo "WINDOWS SERVER 2022 INSTALL + OPENSSH READY after $((i*10))s!"
     exit 0
   fi

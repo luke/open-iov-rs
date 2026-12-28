@@ -42,8 +42,12 @@ jobs:
       - name: Run Clippy (all targets, deny warnings)
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Validate shell scripts syntax
-        run: bash -n scripts/*.sh
+      - name: Validate shell scripts syntax & tests
+        run: |
+          bash -n scripts/*.sh
+          bash scripts/test-probe.sh
+          bash scripts/test-live-compute-bench.sh
+          python3 -m py_compile scripts/extract_gb20b_bundle.py
 
       - name: Install nightly Rust toolchain (no_std staticlib)
         uses: dtolnay/rust-toolchain@nightly
@@ -62,6 +66,21 @@ jobs:
           set -euo pipefail
           readelf -h kmod/vgpu_rs_rust.o_shipped | tee /tmp/rust_elf.txt
           grep -Fq "${{ matrix.elf_machine }}" /tmp/rust_elf.txt
+
+      - name: Audit aarch64 Rust object for forbidden x18 / FP / SIMD instructions
+        if: matrix.arch == 'aarch64'
+        run: |
+          set -euo pipefail
+          objdump -d kmod/vgpu_rs_rust.o_shipped > /tmp/rust_dis.s
+          if awk '/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/ {
+                sub(/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, "");
+                sub(/[0-9a-f]+[[:space:]]+<[^>]*>/, "");
+                sub(/<[^>]*>/, ""); sub(/\/\/.*/, ""); print
+              }' /tmp/rust_dis.s | grep -Eq '\b([xw]18|[bhsdqvz]([0-9]|[12][0-9]|3[01])|p([0-9]|1[0-5])|fpsr|fpcr|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|scvtf|ucvtf)\b'; then
+            echo "ERROR: forbidden ARM64 x18 (SCS) or FP/SIMD instruction found in vgpu_rs_rust.o_shipped!" >&2
+            exit 1
+          fi
+          echo "=== aarch64 x18/FP/SIMD audit PASS ==="
 
       - name: Package DKMS source bundle
         run: |
@@ -98,7 +117,8 @@ jobs:
           cp include/vgpu_rs.h "${PKG_DIR}/include/vgpu_rs.h"
           cp scripts/vgpu-rs-ctl.sh "${PKG_DIR}/scripts/vgpu-rs-ctl.sh"
           cp scripts/probe-gpu.sh "${PKG_DIR}/scripts/probe-gpu.sh"
-          chmod +x "${PKG_DIR}/scripts/vgpu-rs-ctl.sh" "${PKG_DIR}/scripts/probe-gpu.sh"
+          cp scripts/extract_gb20b_bundle.py "${PKG_DIR}/scripts/extract_gb20b_bundle.py"
+          chmod +x "${PKG_DIR}/scripts/vgpu-rs-ctl.sh" "${PKG_DIR}/scripts/probe-gpu.sh" "${PKG_DIR}/scripts/extract_gb20b_bundle.py"
           cp LICENSE README.md "${PKG_DIR}/"
 
           # Verify no fault-injection C source snuck into the production DKMS tarball

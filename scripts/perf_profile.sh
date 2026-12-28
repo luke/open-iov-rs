@@ -11,6 +11,10 @@ set -euo pipefail
 
 PORT="${1:-2291}"
 LABEL="${2:-VM1}"
+if [[ ! "$LABEL" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+  echo "error: invalid LABEL '$LABEL' (allowed: [A-Za-z0-9_.-]+)" >&2
+  exit 2
+fi
 VMDIR="${VMDIR:-/tmp/vgpu-rs-vm}"
 KEY="${KEY:-$VMDIR/id_ed25519}"
 SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
@@ -172,7 +176,8 @@ ssh "${SSH_OPTS[@]}" -p "$PORT" root@127.0.0.1 \
   "cat > /usr/local/bin/perf_profile.cu && nvcc -O3 -arch=sm_86 /usr/local/bin/perf_profile.cu -lcublas -o /usr/local/bin/perf_profile && sync" \
   <<< "$SRC"
 
-ssh -n "${SSH_OPTS[@]}" -p "$PORT" root@127.0.0.1 "/usr/local/bin/perf_profile '$LABEL'"
+printf -v LABEL_Q '%q' "$LABEL"
+ssh -n "${SSH_OPTS[@]}" -p "$PORT" root@127.0.0.1 "/usr/local/bin/perf_profile ${LABEL_Q}"
 ssh -n "${SSH_OPTS[@]}" -p "$PORT" root@127.0.0.1 \
   "sed 's/int frames = 30/int frames = 300/' /opt/vgpu-demos/gl3d.c > /tmp/gl3d_300.c && gcc -O2 /tmp/gl3d_300.c -lEGL -lGL -lm -o /tmp/gl3d_300 && /tmp/gl3d_300 /tmp/gl3d_300.ppm | grep -E 'FPS=|GL_ERR'"
 ssh -n "${SSH_OPTS[@]}" -p "$PORT" root@127.0.0.1 "/opt/vgpu-demos/cuda_suite | grep -E 'vectorAdd|matrixMul'"

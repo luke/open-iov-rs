@@ -40,7 +40,7 @@ Every module in `core/src/` is imported by live runtime code in `vgpu-hw` or `vg
 - **`ce_shadow.rs` (`1,466` LoC):** Circular pushbuffer + GPE lease allocator for host-owned shadow Copy Engine channels. Proves PB slot disjointness across live and pending leases, strict `submit_seq` monotonicity, abort rollback, and `hw_isolated`-gated reset.
 - **`ce_precopy.rs` (`1,415` LoC):** Shadow PB header decoder, host/CE semaphore VA-hole checks, blocklinear span sizing, physical-VRAM copy bounds (`VramSlice` + `inst_base` exclusion), monotonic PTE precopy validator (`0 -> valid` only), and non-overlapping `PreCopyRangeLog` (capped at 64 ranges).
 - **`arch.rs` (`1,213` LoC):** Multi-family policy tables (`Tu102`, `Ga102`, `Ad102`, `Gb202`, `Gb20b`). Proves fail-closed denial on unknown profile IDs and SEC2/OOB runlist rejection.
-- **`gmmu_v3.rs` (`1,188` LoC), `gmmu_ga102.rs` (`897` LoC), `gmmu.rs` (`425` LoC), `leaf.rs` (`725` LoC):** 49-bit GMMU v2 and 57-bit GMMU v3 PDE/PTE decoders/encoders, full-size `VramSlice` + `inst_base` leaf relocation/sanitization helpers, ancestor-chain dirty propagation, and shadow VA-hole `[0x60_0000_0000, 0x80_0000_0000)` checks.
+- **`gmmu_v3.rs` (`1,188` LoC), `gmmu_ga102.rs` (`897` LoC), `gmmu.rs` (`425` LoC), `leaf.rs` (`725` LoC):** 49-bit GMMU v2 and 57-bit GMMU v3 PDE/PTE decoders/encoders, full-size `VramSlice` + `inst_base` leaf relocation/sanitization helpers, ancestor-chain dirty propagation (`propagate_child_dirty_chain`, proved in `core/` while `hw/src/mdev_mmu.rs` implements its own multi-parent walk tracking), and shadow VA-hole `[0x00FF_E000_0000, 0x0100_0000_0000)` checks.
 - **`rpc_med.rs` (`803` LoC):** Per-VM `chid`/`upg` bank disjointness (`vm_id >= 1`), work-token prefix locking, exact static-info / PCI-BAR1 byte patching, alloc/promote bounds checks, and channel privilege flags (`DENY_PHYSICAL_MODE_CE`, `DENY_AUTH_LEVEL_PRIV`).
 - **`submission.rs` (`756` LoC):** Doorbell commit ticket state machine (`ChannelSubmitState`), 16-slot `FenceQueue` with sticky overflow, `spec_gp_reached`-backed `evaluate_fence_progress`, and `Bar1SyncState` quarantine on failed sync.
 - **`release.rs` (`735` LoC):** 9-state VM teardown FSM (`Active` through `Scrubbed` / `Quarantined`), proving unpin requires `VasFreed` and reuse requires every teardown witness.
@@ -82,9 +82,10 @@ Issue #44 closed the earlier self-audit spec/wiring gaps (`submission.rs`, `gmmu
 
 ## 6. Continuous Verification
 
-GitHub Actions (`.github/workflows/ci.yml`) runs three gates on every push and pull request to `main`:
-1. **`rust-and-scripts`:** `cargo test --locked`, `cargo clippy --locked --all-targets -- -D warnings`, and `bash -n scripts/*.sh`.
-2. **`verus`:** Verifies `0` `assume`/`admit`/`external_body`/`external_fn_specification`/`#[verifier::external]` in `core/src/` and runs Verus `0.2026.11.29.f823b28` on `core/src/lib.rs` (`780` verified, `0` errors).
-3. **`kani`:** Runs `cargo kani -p vgpu-ffi` (`Kani 0.68.0`, all `43` harnesses).
+GitHub Actions (`.github/workflows/ci.yml`) runs four gates on every push and pull request to `main`:
+1. **`rust-and-scripts`:** `cargo test --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `bash -n scripts/*.sh`, `scripts/test-probe.sh`, `scripts/test-live-compute-bench.sh`, and `python3 -m py_compile scripts/extract_gb20b_bundle.py`.
+2. **`rust-obj-check`:** Runs `make -C kmod rust-obj-check` (`panic-never` ELF relocation gate + 3/3 negative controls on `TCB_SYMS`).
+3. **`verus`:** Verifies `0` `assume`/`admit`/`external_body`/`external_fn_specification`/`#[verifier::external]` in `core/src/` and runs Verus `0.2026.11.29.f823b28` on `core/src/lib.rs`.
+4. **`kani`:** Runs `cargo kani -p vgpu-ffi` (`Kani 0.68.0`, all `43` harnesses).
 
-Release builds (`.github/workflows/release.yml`) additionally enforce the `85`-symbol `panic-never` ELF relocation check and 3 negative controls on both `x86_64` and `aarch64`.
+Release builds (`.github/workflows/release.yml`) additionally enforce `rust-obj-check` on both `x86_64` and `aarch64` plus the `aarch64` `x18`/FP/SIMD `objdump` audit on `vgpu_rs_rust.o_shipped`.

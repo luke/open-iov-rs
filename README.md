@@ -135,7 +135,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 
 **What has been tested**
 
-- Three GPU models: GeForce RTX 3090 (GA102, 24 GiB, `x86_64`), GeForce RTX 5090 (GB202, 32 GiB, `x86_64`), and NVIDIA DGX Spark GB10 (GB20B, `0FB` unified sysmem, `aarch64`).
+- Four GPU models: GeForce RTX 2080 SUPER Max-Q (TU104, 8 GiB, `x86_64`), GeForce RTX 3090 (GA102, 24 GiB, `x86_64`), GeForce RTX 5090 (GB202, 32 GiB, `x86_64`), and NVIDIA DGX Spark GB10 (GB20B, `0FB` unified sysmem, `aarch64`).
 - Linux `7.0` hosts: Proxmox VE `7.0` (`7.0.14-25/28-pve`, RTX 3090 bare metal), Ubuntu `7.0` (`7.0.0-44-generic`, RTX 5090 inside a nested VFIO L1 test host), and DGX OS / Ubuntu `7.0` (`7.0.0-1019-nvidia` `aarch64`, DGX Spark bare metal).
 - Linux guests running unmodified NVIDIA `570.144` (GA102/GB202) and `580.178.04` (GB10 `aarch64`, up to 9 concurrent VMs covering CUDA `sm_121`, Vulkan `1.4.312`, and OpenGL `4.6.0`).
 - Windows Server 2022 guests running the unmodified NVIDIA `572.83` WDDM driver on both RTX 3090 and RTX 5090 (including concurrent Windows + Linux dual-OS runs on both GPUs).
@@ -198,7 +198,7 @@ See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/VERIFICATION_
 Pre-releases ship multi-arch `vgpu_rs-<version>-<arch>-dkms.tar.gz` (`x86_64` & `aarch64`) containing the Kbuild C sources plus the prebuilt, `panic-never`-verified `vgpu_rs_rust.o_shipped` object so Proxmox VE and Ubuntu (`>= 6.13`) rebuild `vgpu_rs.ko` automatically across kernel upgrades:
 
 ```bash
-VER="0.7.0-alpha.3"
+VER="0.8.0-alpha.1"
 ARCH="$(uname -m)"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/SHA256SUMS"

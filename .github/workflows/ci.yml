@@ -29,6 +29,26 @@ jobs:
       - name: Validate shell scripts syntax
         run: bash -n scripts/*.sh
 
+      - name: Run shell script unit tests & Python syntax check
+        run: |
+          bash scripts/test-probe.sh
+          bash scripts/test-live-compute-bench.sh
+          python3 -m py_compile scripts/extract_gb20b_bundle.py
+
+  rust-obj-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly Rust toolchain (no_std staticlib)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+          components: rust-src
+
+      - name: Run panic-never TCB_SYMS link gate & negative controls
+        run: make -C kmod rust-obj-check
+
   verus:
     runs-on: ubuntu-latest
     env:

@@ -52,11 +52,15 @@ if [ "$missing" -ne 0 ]; then
   exit 1
 fi
 echo "    verified ${count}/${count} TCB_SYMS exports exist in ffi/src/*.rs"
-if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+if [ "$(uname -s)" = "Linux" ] && { [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "aarch64" ]; }; then
   make -C kmod rust-obj-check
   if [ -f kmod/vgpu_rs.ko ]; then
     make -C kmod elf-audit
+  elif [ "$STRICT_VERIFY" = "1" ]; then
+    echo "ERROR: kmod/vgpu_rs.ko missing under STRICT_VERIFY=1; build module before elf-audit" >&2
+    exit 1
   fi
 elif [ "$STRICT_VERIFY" = "1" ]; then
-  echo "    (Linux x86_64 target-link rust-obj-check & elf-audit run on build host via 'make -C kmod rust-obj-check elf-audit')"
+  echo "ERROR: Linux x86_64/aarch64 host required for rust-obj-check & elf-audit under STRICT_VERIFY=1" >&2
+  exit 1
 fi

@@ -5,7 +5,7 @@ members = ["core", "hw", "ffi", "staticlib"]
 [workspace.package]
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [profile.dev]
 overflow-checks = true
@@ -44,3 +44,7 @@ mem_forget = "deny"
 std_instead_of_core = "deny"
 alloc_instead_of_core = "deny"
 float_arithmetic = "deny"
+# Style lints newly activated by bumping MSRV to 1.88 (Verus blocks cannot use let-chains).
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
+chunks_exact_to_as_chunks = "allow"

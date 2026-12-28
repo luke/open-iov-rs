@@ -15,8 +15,9 @@ KMOD_DIR="${KMOD_DIR:-/tmp/vgpu-rs-build-pr4/kmod}"
 BDF="${BDF:-0000:c6:00.0}"
 VM_DIR="${VM_DIR:-/tmp/vgpu-rs-vm}"
 STRESS_DIR="${STRESS_DIR:-/tmp/vgpu-rs-stress}"
-SSH_OPT="-i ${VM_DIR}/id_ed25519 -o StrictHostKeyChecking=no -o ConnectTimeout=5 -o BatchMode=yes"
+SSH_OPT=(-i "${VM_DIR}/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o BatchMode=yes)
 FT_DIR="/sys/kernel/debug/vgpu_rs_fault_test"
+MDEV_TRACK_FILE="${STRESS_DIR}/created_mdevs.list"
 
 mkdir -p "${STRESS_DIR}"
 
@@ -26,9 +27,12 @@ kill_test_vms() {
     pgrep -f "[q]emu-system.*iso-vm" >/dev/null 2>&1 || break
     sleep 1
   done
-  for d in /sys/bus/mdev/devices/*; do
-    [ -e "$d/remove" ] && echo 1 > "$d/remove" || true
-  done
+  if [ -f "${MDEV_TRACK_FILE}" ]; then
+    while IFS= read -r u; do
+      [ -n "$u" ] && [ -e "/sys/bus/mdev/devices/${u}/remove" ] && echo 1 > "/sys/bus/mdev/devices/${u}/remove" || true
+    done < "${MDEV_TRACK_FILE}"
+    rm -f "${MDEV_TRACK_FILE}"
+  fi
   rm -f "${STRESS_DIR}"/iso_vm*.qcow2 "${STRESS_DIR}"/iso_vm*.log
 }
 
@@ -65,6 +69,7 @@ create_mdev() {
   local u
   u=$(cat /proc/sys/kernel/random/uuid)
   echo "$u" > "/sys/bus/pci/devices/${BDF}/mdev_supported_types/pci-${ty}/create"
+  echo "$u" >> "${MDEV_TRACK_FILE}"
   echo "$u"
 }
 
@@ -88,7 +93,7 @@ start_lin_vm() {
     -qmp "unix:${STRESS_DIR}/${name}.qmp,server,nowait" \
     -vga std -display none -serial "file:${STRESS_DIR}/${name}.log" -daemonize
   for _ in $(seq 1 30); do
-    if timeout 8 ssh $SSH_OPT -p "$port" root@127.0.0.1 \
+    if timeout 8 ssh "${SSH_OPT[@]}" -p "$port" root@127.0.0.1 \
       "nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader" 2>/dev/null; then
       return 0
     fi
@@ -105,7 +110,7 @@ ft_val() {
 
 run_cuda_check() {
   local port="$1" iters="${2:-5}" sz="${3:-4194304}"
-  timeout 60 ssh $SSH_OPT -p "$port" root@127.0.0.1 "python3 - <<'PY'
+  timeout 60 ssh "${SSH_OPT[@]}" -p "$port" root@127.0.0.1 "python3 - <<'PY'
 import ctypes, time
 cu = ctypes.CDLL('libcuda.so.1')
 assert cu.cuInit(0) == 0
@@ -202,7 +207,7 @@ echo "=== [Test 2d] Same-VM Tracked Partial VFIO Unmap While In-Flight Shadow Ch
 # 4. Assert: QMP returned 0 errors and size dropped >= 200 MiB, kernel observed
 #    partial_unmap_survived >= 1, and Context A finished continuously with 0 faults!
 rm -f "${STRESS_DIR}/test2d_out"
-timeout 90 ssh $SSH_OPT -p 12050 root@127.0.0.1 "rm -f /tmp/t2d_stop && python3 - <<'PY'
+timeout 90 ssh "${SSH_OPT[@]}" -p 12050 root@127.0.0.1 "rm -f /tmp/t2d_stop && python3 - <<'PY'
 import ctypes, os, time
 libc = ctypes.CDLL('libc.so.6', use_errno=True)
 nm0 = ctypes.c_ulong(1 << 0)
@@ -243,7 +248,7 @@ done
 grep -q "INFLIGHT_RUNNING" "${STRESS_DIR}/test2d_out" || { cat "${STRESS_DIR}/test2d_out"; exit 1; }
 # Run Helper B (while Context A keeps nvidia.ko open on node 0!) to pin 16 MiB of node1
 # virtio-mem GPAs via cuMemHostRegister_v2 + cuMemcpyHtoD_v2, verified via /proc/self/pagemap!
-timeout 60 ssh $SSH_OPT -p 12050 root@127.0.0.1 "python3 - <<'PY'
+timeout 60 ssh "${SSH_OPT[@]}" -p 12050 root@127.0.0.1 "python3 - <<'PY'
 import ctypes, glob, mmap, os, struct
 blocks = sorted(glob.glob('/sys/devices/system/node/node1/memory[0-9]*'))
 assert blocks, 'no virtio-mem blocks found on node1'
@@ -292,8 +297,8 @@ buf.close()
 print('VMEM_PINNED_OK')
 PY"
 # Shrink virtio-mem-pci to 0 via QMP WHILE Context A is actively transferring on node 0!
-python3 - <<'PY'
-import json, socket, time
+STRESS_DIR="${STRESS_DIR}" python3 - <<'PY'
+import json, os, socket, time
 class Qmp:
     def __init__(self, path):
         self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -316,7 +321,7 @@ class Qmp:
     def close(self):
         self.f.close()
         self.s.close()
-q = Qmp("/tmp/vgpu-rs-stress/iso-vm1.qmp")
+q = Qmp(os.path.join(os.environ["STRESS_DIR"], "iso-vm1.qmp"))
 before = q.cmd("qom-get", {"path": "/machine/peripheral/vmem0", "property": "size"})
 assert before == 256 * 1024 * 1024, f"unexpected initial vmem size={before}"
 q.cmd("qom-set", {"path": "/machine/peripheral/vmem0", "property": "requested-size", "value": 0})
@@ -331,7 +336,7 @@ print(f"QMP_VMEM_UNPLUG_CONFIRMED before={before} after={after} unplugged={befor
 assert before - after >= 200 * 1024 * 1024, f"virtio-mem did not unplug >=200MiB (before={before} after={after})"
 PY
 sleep 1
-ssh $SSH_OPT -p 12050 root@127.0.0.1 "touch /tmp/t2d_stop"
+ssh "${SSH_OPT[@]}" -p 12050 root@127.0.0.1 "touch /tmp/t2d_stop"
 wait "$T2D_PID"
 cat "${STRESS_DIR}/test2d_out"
 cat "${FT_DIR}/status"
@@ -362,7 +367,7 @@ start_lin_vm iso-vm2 12051 "$U2"
 
 # Keep an active CUDA context + live shadow channels + pinned sysmem open on VM1
 # so hard-kill leaves REAL residual DMA, shadow storage, and GSP-RM roots!
-ssh $SSH_OPT -p 12050 root@127.0.0.1 "python3 - <<'PY'
+ssh "${SSH_OPT[@]}" -p 12050 root@127.0.0.1 "python3 - <<'PY'
 import ctypes, time
 cu = ctypes.CDLL('libcuda.so.1')
 assert cu.cuInit(0) == 0
@@ -425,7 +430,7 @@ echo "PASS [Test 4b]: scrub_readback_fail quarantined VM3 slice & ID (reusable=$
 U4=$(create_mdev 2g)
 start_lin_vm iso-vm4 12053 "$U4"
 echo "4 0 reconcile_fail" > "${FT_DIR}/arm"
-timeout 25 ssh $SSH_OPT -p 12053 root@127.0.0.1 "python3 - <<'PY'
+timeout 25 ssh "${SSH_OPT[@]}" -p 12053 root@127.0.0.1 "python3 - <<'PY'
 import ctypes
 cu = ctypes.CDLL('libcuda.so.1')
 assert cu.cuInit(0) == 0
@@ -442,7 +447,7 @@ PY" >/dev/null 2>&1 || true
 RQ=$(ft_val reconcile_quarantined)
 [ "$RQ" -ge 1 ] || { echo "FAIL: reconcile_fail did not quarantine VM4 (rq=$RQ)" >&2; exit 1; }
 # Subsequent CUDA on quarantined VM4 MUST fail closed (bounded timeout since doorbells are blocked)!
-if timeout 15 ssh $SSH_OPT -p 12053 root@127.0.0.1 "python3 - <<'PY'
+if timeout 15 ssh "${SSH_OPT[@]}" -p 12053 root@127.0.0.1 "python3 - <<'PY'
 import ctypes
 cu = ctypes.CDLL('libcuda.so.1')
 assert cu.cuInit(0) == 0
@@ -481,7 +486,7 @@ start_lin_vm iso-vm5 12054 "$U5"
 # 4. Hard-kill & remove VM5 -> tracked root_B free resolves the child shadow via
 #    VM-local isolation (pf_esc=0, usc_after=0) while sibling VM2 stays 100% healthy!
 rm -f "${STRESS_DIR}/vm5_unrel.out" "${STRESS_DIR}/vm5_ambig.out"
-ssh $SSH_OPT -p 12054 root@127.0.0.1 "rm -f /tmp/vm5_free_unrel /tmp/vm5_go /tmp/vm5_hit /tmp/vm5_done && cat > /tmp/vm5_shim.c <<'CEOF'
+ssh "${SSH_OPT[@]}" -p 12054 root@127.0.0.1 "rm -f /tmp/vm5_free_unrel /tmp/vm5_go /tmp/vm5_hit /tmp/vm5_done && cat > /tmp/vm5_shim.c <<'CEOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -539,7 +544,7 @@ int ioctl(int fd, unsigned long req, ...) {
 }
 CEOF
 gcc -shared -fPIC -O2 /tmp/vm5_shim.c -o /tmp/vm5_shim.so -ldl"
-ssh $SSH_OPT -p 12054 root@127.0.0.1 "python3 - <<'PY'
+ssh "${SSH_OPT[@]}" -p 12054 root@127.0.0.1 "python3 - <<'PY'
 import ctypes, os, time
 nvml = ctypes.CDLL('libnvidia-ml.so.1')
 assert nvml.nvmlInit_v2() == 0
@@ -559,7 +564,7 @@ done
 grep -q "UNREL_READY" "${STRESS_DIR}/vm5_unrel.out" || { cat "${STRESS_DIR}/vm5_unrel.out"; exit 1; }
 # Start Process B, let cuInit(0) finish cleanly BEFORE arming ambig_chan_alloc,
 # then arm ambig_chan_alloc right before cuCtxCreate_v2 + cuMemcpyHtoD_v2 triggers the shimmed COPY0 alloc!
-ssh $SSH_OPT -p 12054 root@127.0.0.1 "LD_PRELOAD=/tmp/vm5_shim.so python3 - <<'PY'
+ssh "${SSH_OPT[@]}" -p 12054 root@127.0.0.1 "LD_PRELOAD=/tmp/vm5_shim.so python3 - <<'PY'
 import ctypes, os, time
 cu = ctypes.CDLL('libcuda.so.1')
 assert cu.cuInit(0) == 0
@@ -585,15 +590,15 @@ for _ in $(seq 1 100); do
 done
 grep -q "PROCB_READY" "${STRESS_DIR}/vm5_ambig.out" || { cat "${STRESS_DIR}/vm5_ambig.out"; exit 1; }
 echo "5 0 ambig_chan_alloc" > "${FT_DIR}/arm"
-ssh $SSH_OPT -p 12054 root@127.0.0.1 "touch /tmp/vm5_go"
+ssh "${SSH_OPT[@]}" -p 12054 root@127.0.0.1 "touch /tmp/vm5_go"
 for _ in $(seq 1 100); do
-  ssh $SSH_OPT -p 12054 root@127.0.0.1 "test -f /tmp/vm5_hit" 2>/dev/null && break
+  ssh "${SSH_OPT[@]}" -p 12054 root@127.0.0.1 "test -f /tmp/vm5_hit" 2>/dev/null && break
   sleep 0.2
 done
-ssh $SSH_OPT -p 12054 root@127.0.0.1 "test -f /tmp/vm5_hit" || { cat "${STRESS_DIR}/vm5_ambig.out"; exit 1; }
+ssh "${SSH_OPT[@]}" -p 12054 root@127.0.0.1 "test -f /tmp/vm5_hit" || { cat "${STRESS_DIR}/vm5_ambig.out"; exit 1; }
 # Process B's root_B is STILL OPEN while its unresolved shadow sits in shadow_unresolved_free!
 # Now release Process A's completely unrelated NVML objects & RM root client!
-ssh $SSH_OPT -p 12054 root@127.0.0.1 "touch /tmp/vm5_free_unrel"
+ssh "${SSH_OPT[@]}" -p 12054 root@127.0.0.1 "touch /tmp/vm5_free_unrel"
 wait "$VM5_UNREL_PID"
 cat "${STRESS_DIR}/vm5_unrel.out"
 grep -q "UNREL_FREED" "${STRESS_DIR}/vm5_unrel.out" || {
@@ -649,7 +654,7 @@ echo "=================================================================="
 load_mod "${KMOD_DIR}/vgpu_rs_fault_test.ko"
 U1=$(create_mdev 2g)
 start_lin_vm iso-vm1 12050 "$U1"
-ssh $SSH_OPT -p 12050 root@127.0.0.1 "python3 - <<'PY'
+ssh "${SSH_OPT[@]}" -p 12050 root@127.0.0.1 "python3 - <<'PY'
 import ctypes, time
 cu = ctypes.CDLL('libcuda.so.1')
 assert cu.cuInit(0) == 0
@@ -683,7 +688,7 @@ echo "=================================================================="
 load_mod "${KMOD_DIR}/vgpu_rs_fault_test.ko"
 U1=$(create_mdev 2g)
 start_lin_vm iso-vm1 12050 "$U1"
-ssh $SSH_OPT -p 12050 root@127.0.0.1 "python3 - <<'PY'
+ssh "${SSH_OPT[@]}" -p 12050 root@127.0.0.1 "python3 - <<'PY'
 import ctypes, time
 cu = ctypes.CDLL('libcuda.so.1')
 assert cu.cuInit(0) == 0
