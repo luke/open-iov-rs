@@ -698,9 +698,7 @@ pub fn propagate_child_dirty_chain(
     }
 }
 
-/// Full-avalanche 64-bit hash over a slice of `u64` entries (used for PT dirty-skip).
-/// Mixes high bits downward on every word so high-byte changes (such as `KIND` in
-/// bits `[63:56]`) spread across all 64 bits rather than remaining trapped in 8 bits.
+/// Full-avalanche 64-bit hash over a slice of `u64` entries (legacy helper).
 pub fn fnv1a_u64s(entries: &[u64]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325u64;
     let mut i: usize = 0;
@@ -715,6 +713,169 @@ pub fn fnv1a_u64s(entries: &[u64]) -> u64 {
     }
     h = h.wrapping_mul(0x94d0_49bb_1331_11ebu64);
     h ^ (h >> 31)
+}
+
+#[inline]
+#[allow(clippy::manual_rotate)]
+fn sip_rotl(x: u64, r: u64) -> u64
+    requires
+        1 <= r && r <= 63,
+{
+    (x << r) | (x >> (64u64 - r))
+}
+
+#[inline]
+fn sip_round(v0: u64, v1: u64, v2: u64, v3: u64) -> (u64, u64, u64, u64) {
+    let mut a = v0.wrapping_add(v1);
+    let mut b = sip_rotl(v1, 13u64) ^ a;
+    a = sip_rotl(a, 32u64);
+    let mut c = v2.wrapping_add(v3);
+    let mut d = sip_rotl(v3, 16u64) ^ c;
+    c = c.wrapping_add(b);
+    b = sip_rotl(b, 17u64) ^ c;
+    c = sip_rotl(c, 32u64);
+    a = a.wrapping_add(d);
+    d = sip_rotl(d, 21u64) ^ a;
+    (a, b, c, d)
+}
+
+/// Keyed SipHash-2-4 over a `u64` slice (with per-boot secret keys `k0, k1`).
+///
+/// Must remain bit-for-bit identical to C `mdev_vas_table_hash_u64s()` in
+/// `kmod/mdev_mmu.c`. Replaces unkeyed invertible permutations so untrusted
+/// guests cannot forge collisions against BAR1 or VAS PT dirty-skip caches.
+pub fn siphash24_u64s(k0: u64, k1: u64, entries: &[u64]) -> u64 {
+    let mut v0: u64 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1: u64 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2: u64 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3: u64 = 0x7465_6462_7974_6573u64 ^ k1;
+    let mut i: usize = 0;
+    while i < entries.len()
+        invariant
+            i <= entries@.len(),
+        decreases entries@.len() - i,
+    {
+        let m = entries[i];
+        v3 ^= m;
+        let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3);
+        let (b0, b1, b2, b3) = sip_round(a0, a1, a2, a3);
+        v0 = b0 ^ m;
+        v1 = b1;
+        v2 = b2;
+        v3 = b3;
+        i += 1;
+    }
+    let b: u64 = (entries.len() as u64) << 56u64;
+    v3 ^= b;
+    let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3);
+    let (b0, b1, b2, b3) = sip_round(a0, a1, a2, a3);
+    v0 = b0 ^ b;
+    v1 = b1;
+    v2 = b2 ^ 0xffu64;
+    v3 = b3;
+    let (c0, c1, c2, c3) = sip_round(v0, v1, v2, v3);
+    let (d0, d1, d2, d3) = sip_round(c0, c1, c2, c3);
+    let (e0, e1, e2, e3) = sip_round(d0, d1, d2, d3);
+    let (f0, f1, f2, f3) = sip_round(e0, e1, e2, e3);
+    f0 ^ f1 ^ f2 ^ f3
+}
+
+/// Keyed SipHash-2-4 over two slices (`a`, `b`) prefixed by `(domain, extra)`,
+/// guaranteed non-zero (`!= 0`) so `0` can never collide with an uncached/invalidated
+/// BAR1 `pt_hash` sentinel.
+#[allow(clippy::many_single_char_names)]
+pub fn siphash24_u64s_tag_nonzero(
+    k0: u64,
+    k1: u64,
+    domain: u64,
+    extra: u64,
+    a: &[u64],
+    b: &[u64],
+) -> (r: u64)
+    ensures
+        r != 0u64,
+{
+    let mut v0: u64 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1: u64 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2: u64 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3: u64 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    // Absorb domain tag.
+    v3 ^= domain;
+    let (t0, t1, t2, t3) = sip_round(v0, v1, v2, v3);
+    let (u0, u1, u2, u3) = sip_round(t0, t1, t2, t3);
+    v0 = u0 ^ domain;
+    v1 = u1;
+    v2 = u2;
+    v3 = u3;
+
+    // Absorb extra metadata word.
+    v3 ^= extra;
+    let (t0, t1, t2, t3) = sip_round(v0, v1, v2, v3);
+    let (u0, u1, u2, u3) = sip_round(t0, t1, t2, t3);
+    v0 = u0 ^ extra;
+    v1 = u1;
+    v2 = u2;
+    v3 = u3;
+
+    // Absorb slice `a` and its length delimiter.
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            i <= a@.len(),
+        decreases a@.len() - i,
+    {
+        let m = a[i];
+        v3 ^= m;
+        let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3);
+        let (b0, b1, b2, b3) = sip_round(a0, a1, a2, a3);
+        v0 = b0 ^ m;
+        v1 = b1;
+        v2 = b2;
+        v3 = b3;
+        i += 1;
+    }
+    let sep: u64 = (a.len() as u64) ^ ((b.len() as u64) << 32u64);
+    v3 ^= sep;
+    let (t0, t1, t2, t3) = sip_round(v0, v1, v2, v3);
+    let (u0, u1, u2, u3) = sip_round(t0, t1, t2, t3);
+    v0 = u0 ^ sep;
+    v1 = u1;
+    v2 = u2;
+    v3 = u3;
+
+    // Absorb slice `b`.
+    let mut j: usize = 0;
+    while j < b.len()
+        invariant
+            j <= b@.len(),
+        decreases b@.len() - j,
+    {
+        let m = b[j];
+        v3 ^= m;
+        let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3);
+        let (b0, b1, b2, b3) = sip_round(a0, a1, a2, a3);
+        v0 = b0 ^ m;
+        v1 = b1;
+        v2 = b2;
+        v3 = b3;
+        j += 1;
+    }
+
+    let fin: u64 = ((a.len() as u64).wrapping_add(b.len() as u64)) << 56u64;
+    v3 ^= fin;
+    let (a0, a1, a2, a3) = sip_round(v0, v1, v2, v3);
+    let (b0, b1, b2, b3) = sip_round(a0, a1, a2, a3);
+    v0 = b0 ^ fin;
+    v1 = b1;
+    v2 = b2 ^ 0xffu64;
+    v3 = b3;
+    let (c0, c1, c2, c3) = sip_round(v0, v1, v2, v3);
+    let (d0, d1, d2, d3) = sip_round(c0, c1, c2, c3);
+    let (e0, e1, e2, e3) = sip_round(d0, d1, d2, d3);
+    let (f0, f1, f2, f3) = sip_round(e0, e1, e2, e3);
+    let h = f0 ^ f1 ^ f2 ^ f3;
+    if h == 0u64 { 1u64 } else { h }
 }
 
 /// Decoded GA102 `PD0.big` entry — strictly discriminates leaf (`bit 0 == 1`)

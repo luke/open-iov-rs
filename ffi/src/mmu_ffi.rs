@@ -158,6 +158,8 @@ pub struct VgpuBar1MirrorOpsC {
     pub note_pt_bloom: Option<VgpuNoteAddrFn>,
     pub note_mapped_4k: Option<VgpuNoteAddrFn>,
     pub note_mapped_2m: Option<VgpuNoteAddrFn>,
+    pub hash_key0: u64,
+    pub hash_key1: u64,
 }
 
 #[repr(C)]
@@ -186,9 +188,14 @@ struct CBar1Ops {
     note_pt_bloom: VgpuNoteAddrFn,
     note_mapped_4k: VgpuNoteAddrFn,
     note_mapped_2m: VgpuNoteAddrFn,
+    hash_key0: u64,
+    hash_key1: u64,
 }
 
 impl Bar1MirrorOps for CBar1Ops {
+    fn hash_keys(&self) -> (u64, u64) {
+        (self.hash_key0, self.hash_key1)
+    }
     fn read_guest_u64s(&mut self, pa: u64, is_sys: bool, dst: &mut [u64]) -> bool {
         let Some(bytes) = dst.len().checked_mul(8) else {
             return false;
@@ -296,6 +303,8 @@ pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v1(
         note_pt_bloom: npb,
         note_mapped_4k: nm4,
         note_mapped_2m: nm2,
+        hash_key0: cops.hash_key0,
+        hash_key1: cops.hash_key1,
     };
     // SAFETY: Slices are caller-owned, aligned, and valid for `u64_len` elements.
     let g_pd0_sl = unsafe { slice::from_raw_parts(g_pd0, u64_len) };
@@ -356,6 +365,8 @@ pub struct VgpuVasPtInfoC {
     pub gcopy_valid: u32,
     pub hash_valid: u32,
     pub reserved_slot: i32,
+    pub reserved_slot_host_owned: u32,
+    pub reserved_pad: u32,
     pub last_hash: u64,
 }
 
@@ -403,6 +414,8 @@ pub struct VgpuVasMirrorOpsC {
     pub pt_finish: Option<VgpuVasFinishFn>,
     pub pin_gpa: Option<VgpuVasPinGpaFn>,
     pub cond_resched: Option<VgpuVasCondReschedFn>,
+    pub hash_key0: u64,
+    pub hash_key1: u64,
 }
 
 #[repr(C)]
@@ -434,9 +447,15 @@ struct CVasOps {
     pt_finish: VgpuVasFinishFn,
     pin_gpa: VgpuVasPinGpaFn,
     cond_resched: VgpuVasCondReschedFn,
+    hash_key0: u64,
+    hash_key1: u64,
 }
 
 impl VasMirrorOps for CVasOps {
+    fn hash_keys(&self) -> (u64, u64) {
+        (self.hash_key0, self.hash_key1)
+    }
+
     fn pt_acquire(
         &mut self,
         guest_pa: u64,
@@ -453,6 +472,8 @@ impl VasMirrorOps for CVasOps {
             gcopy_valid: 0,
             hash_valid: 0,
             reserved_slot: -1,
+            reserved_slot_host_owned: 0,
+            reserved_pad: 0,
             last_hash: 0,
         };
         // SAFETY: Caller guarantees `pt_acquire` and `ctx` remain valid.
@@ -479,6 +500,7 @@ impl VasMirrorOps for CVasOps {
             hash_valid: info.hash_valid != 0,
             last_hash: info.last_hash,
             reserved_slot: info.reserved_slot,
+            reserved_slot_host_owned: info.reserved_slot_host_owned != 0,
         })
     }
 
@@ -606,6 +628,8 @@ pub unsafe extern "C" fn vgpu_vas_mirror_pd3_v1(
         pt_finish: fin,
         pin_gpa: pin,
         cond_resched: resched,
+        hash_key0: cops.hash_key0,
+        hash_key1: cops.hash_key1,
     };
     // SAFETY: `g_pd3` points to 4 aligned u64 entries.
     let pd3_arr: [u64; 4] = unsafe { ptr::read(g_pd3.cast::<[u64; 4]>()) };
@@ -821,6 +845,8 @@ pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v3_ept(
         note_pt_bloom: npb,
         note_mapped_4k: nm4,
         note_mapped_2m: nm2,
+        hash_key0: cops.hash_key0,
+        hash_key1: cops.hash_key1,
     };
     // SAFETY: Slices are caller-owned, aligned, and valid for `u64_len` elements.
     let g_pd0_sl = unsafe { slice::from_raw_parts(g_pd0, u64_len) };
@@ -935,6 +961,8 @@ pub unsafe extern "C" fn vgpu_vas_mirror_pd4_v3(
         pt_finish: fin,
         pin_gpa: pin,
         cond_resched: resched,
+        hash_key0: cops.hash_key0,
+        hash_key1: cops.hash_key1,
     };
     // SAFETY: `g_pd4` points to 2 aligned u64 entries.
     let pd4_arr: [u64; 2] = unsafe { ptr::read(g_pd4.cast::<[u64; 2]>()) };

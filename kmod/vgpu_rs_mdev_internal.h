@@ -38,6 +38,7 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/rbtree.h>
+#include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -346,6 +347,7 @@ struct vgpu_rs_mdev {
 	/* Per-mdev channel & SET_PAGE_DIR lock (protects chans[] and set_pd3[] across RPC + VFIO) */
 	struct mutex chan_lock;
 	spinlock_t pdb_lock; /* leaf spinlock for inst+0x200 PDB & inst-overlap checks */
+	struct rw_semaphore inst_wr_sem; /* serializes PRAMIN/BAR1 VRAM writes vs inst_base publication */
 	/* Tracked guest channels (physical CE + virtual user channels) */
 	struct vgpu_guest_chan {
 		bool active;
@@ -670,6 +672,7 @@ struct vgpu_pt_node {
 	bool has_sys_desc;
 	bool multi_parent;
 	s32 reserved_slot; /* >= 0: slot index owned by GSP-RM via 0x90f10106 */
+	bool reserved_slot_host_owned; /* true once host mirror writes to reserved_slot */
 	bool hash_valid;
 	u64 last_hash;
 	u64 hdma_min; /* pt_lock: sound bounding box of live SYS leaf host DMAs in cpu[] */
@@ -794,6 +797,8 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m);
 void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d);
 void vgpu_hw_bar1_init(struct vgpu_rs_dev *d);
 bool mdev_revoke_bar1_hw(struct vgpu_rs_mdev *m);
+bool mdev_zero_bar1_slot_pts_locked(struct vgpu_rs_dev *d,
+				    const struct vgpu_bar1_slot *bslot);
 void mdev_mark_bar1_mapped_pts_dirty(struct vgpu_rs_mdev *m);
 int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m);
 int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry);

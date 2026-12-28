@@ -2353,6 +2353,8 @@ unsafe extern "C" fn kani_vas_acquire(
                 gcopy_valid: 0,
                 hash_valid: 0,
                 reserved_slot: -1,
+                reserved_slot_host_owned: 0,
+                reserved_pad: 0,
                 last_hash: 0,
             },
         );
@@ -2403,6 +2405,8 @@ fn prove_bar1_and_vas_mirror_v1_v3_abi() {
         note_pt_bloom: Some(kani_bar1_note),
         note_mapped_4k: Some(kani_bar1_note),
         note_mapped_2m: Some(kani_bar1_note),
+        hash_key0: 0x0123_4567_89ab_cdef,
+        hash_key1: 0xfedc_ba98_7654_3210,
     };
     let g_pd0 = [0u64; 2];
     let mut pd0_cache = [0u64; 2];
@@ -2494,6 +2498,8 @@ fn prove_bar1_and_vas_mirror_v1_v3_abi() {
         pt_finish: Some(kani_vas_finish),
         pin_gpa: Some(kani_vas_pin_gpa),
         cond_resched: Some(kani_vas_resched),
+        hash_key0: 0x0123_4567_89ab_cdef,
+        hash_key1: 0xfedc_ba98_7654_3210,
     };
     let g_pd3 = [0u64; 4];
     let g_pd4 = [0u64; 2];

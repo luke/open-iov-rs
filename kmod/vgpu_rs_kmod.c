@@ -29,6 +29,7 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/random.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
@@ -3417,6 +3418,7 @@ static int __init vgpu_rs_init(void)
 	mutex_init(&d->mmu_inv_lock);
 	mutex_init(&d->ce_scrub_lock);
 	spin_lock_init(&d->pramin_lock);
+	get_random_bytes(d->pt_hash_key, sizeof(d->pt_hash_key));
 
 	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));
 	if (!d->pdev) {

@@ -1122,6 +1122,8 @@ fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
         note_pt_bloom: Some(dummy_note),
         note_mapped_4k: Some(dummy_note),
         note_mapped_2m: Some(dummy_note),
+        hash_key0: 0x0123_4567_89ab_cdef,
+        hash_key1: 0xfedc_ba98_7654_3210,
     };
     let g_pd0 = [0u64; 4];
     let mut pd0_cache = [0u64; 4];

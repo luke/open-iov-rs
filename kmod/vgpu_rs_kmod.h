@@ -80,6 +80,7 @@ struct vgpu_rs_dev {
 	void __iomem *bar0_hi;   /* BAR0 [0x800000 .. 0x1000000) UC */
 	struct vgpu_chip_info_v1 chip;
 	bool chip_detected;
+	u64 pt_hash_key[2]; /* per-boot secret SipHash-2-4 keys for BAR1/VAS PT dirty-skip */
 	struct vgpu_host_boot boot;
 	bool region_req;
 	bool dev_enabled;

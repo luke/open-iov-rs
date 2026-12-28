@@ -857,6 +857,8 @@ struct vgpu_bar1_mirror_ops {
     vgpu_note_addr_fn      note_pt_bloom;
     vgpu_note_addr_fn      note_mapped_4k;
     vgpu_note_addr_fn      note_mapped_2m;
+    uint64_t               hash_key0;
+    uint64_t               hash_key1;
 };
 
 struct vgpu_bar1_mirror_stats {
@@ -888,6 +890,8 @@ struct vgpu_vas_pt_info {
     uint32_t gcopy_valid;
     uint32_t hash_valid;
     int32_t  reserved_slot;
+    uint32_t reserved_slot_host_owned;
+    uint32_t reserved_pad;
     uint64_t last_hash;
 };
 
@@ -908,6 +912,8 @@ struct vgpu_vas_mirror_ops {
     vgpu_vas_finish_fn       pt_finish;
     vgpu_vas_pin_gpa_fn      pin_gpa;
     vgpu_vas_cond_resched_fn cond_resched;
+    uint64_t                 hash_key0;
+    uint64_t                 hash_key1;
 };
 
 struct vgpu_vas_mirror_result {

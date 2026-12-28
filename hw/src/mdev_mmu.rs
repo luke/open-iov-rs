@@ -24,8 +24,8 @@ use vgpu_core::gmmu_ga102::{
     CANONICAL_SPARSE, Ga102LeafTarget, Ga102PdeTarget, Pd0BigEntry, SHADOW_VA_HOLE_PD1,
     SHADOW_VA_HOLE_PD2, SHADOW_VA_HOLE_PD3, decode_ga102_leaf, decode_ga102_pd0_big,
     decode_ga102_pde, encode_sys_pde_big, encode_sys_pde4k, encode_vram_pde_big,
-    encode_vram_pde4k, fnv1a_u64s, ga102_va_indices, overlaps_any_inst, translate_bar1_vid_leaf,
-    translate_vas_vid_leaf,
+    encode_vram_pde4k, ga102_va_indices, overlaps_any_inst, siphash24_u64s,
+    siphash24_u64s_tag_nonzero, translate_bar1_vid_leaf, translate_vas_vid_leaf,
 };
 use vgpu_core::gmmu_v3::{
     V3_CANONICAL_SPARSE_PDE, V3_CANONICAL_SPARSE_PTE, V3_SYS_ADDR_MASK, V3LeafTarget,
@@ -689,6 +689,10 @@ pub trait Bar1MirrorOps {
     fn note_pt_bloom(&mut self, pa: u64);
     fn note_mapped_4k(&mut self, gpa: u64);
     fn note_mapped_2m(&mut self, gpa: u64);
+    /// Per-boot secret 128-bit SipHash-2-4 keys for BAR1 PT dirty-skip tags.
+    fn hash_keys(&self) -> (u64, u64) {
+        (0x736f_6d65_7073_6575u64, 0x646f_7261_6e64_6f6du64)
+    }
 }
 
 /// Maximum PD0 slots supported by [`Bar1MirrorScratch`] staging (128 × 2 MiB = 256 MiB BAR1).
@@ -793,12 +797,13 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
         return;
     };
 
+    let (hk0, hk1) = ops.hash_keys();
     let inst_cnt = insts.len();
     let g_sml_present = sml_tbl.is_some();
     let g_sml_hash: u64 = if let Some(tbl) = sml_tbl {
-        fnv1a_u64s(tbl) ^ 0x5a5a_0001u64
+        siphash24_u64s_tag_nonzero(hk0, hk1, 0x5a5a_0001u64, 0u64, tbl, insts)
     } else if g_sml_sparse {
-        0x5a5a_0009u64
+        siphash24_u64s_tag_nonzero(hk0, hk1, 0x5a5a_0009u64, 0u64, &[], insts)
     } else {
         0
     };
@@ -849,8 +854,14 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
                     }
                     j = j.saturating_add(1);
                 }
-                big_pt_hash =
-                    fnv1a_u64s(tbl) ^ 0xa5a5_0002u64 ^ (u64::from(split_big_mask) << 32);
+                big_pt_hash = siphash24_u64s_tag_nonzero(
+                    hk0,
+                    hk1,
+                    0xa5a5_0002u64,
+                    u64::from(split_big_mask),
+                    tbl,
+                    insts,
+                );
                 let cached_hash = pt_hash.get(idx_big).copied().unwrap_or(0);
                 let mut big_write_ok = true;
                 if cached_hash != big_pt_hash {
@@ -918,13 +929,20 @@ fn bar1_mirror_slot<F: GmmuFmt, O: Bar1MirrorOps>(
     // 3. Materialize PT_SMALL (native 4K leaves + any split 64K/2M windows excluding inst_base).
     let h_sml: u64;
     if g_sml_present || split_2m || split_big_mask != 0 {
-        let mut sml_key = g_sml_hash;
-        if split_2m {
-            sml_key ^= g_big ^ 0x2000_0001u64;
-        }
-        if split_big_mask != 0 {
-            sml_key ^= big_pt_hash ^ 0x6400_0001u64;
-        }
+        let sml_meta = [
+            g_sml_hash,
+            if split_2m { g_big } else { 0u64 },
+            if split_big_mask != 0 { big_pt_hash } else { 0u64 },
+            u64::from(split_big_mask) | (u64::from(split_2m) << 32) | (u64::from(g_sml_sparse) << 33),
+        ];
+        let sml_key = siphash24_u64s_tag_nonzero(
+            hk0,
+            hk1,
+            0x5a5a_0003u64,
+            u64::from(g_sml_present),
+            &sml_meta,
+            insts,
+        );
         let cached_sml = pt_hash.get(idx_sml).copied().unwrap_or(0);
         if cached_sml != sml_key {
             if let Some(tbl) = sml_tbl {
@@ -1434,6 +1452,7 @@ pub struct VasPtNodeInfo {
     pub hash_valid: bool,
     pub last_hash: u64,
     pub reserved_slot: i32,
+    pub reserved_slot_host_owned: bool,
 }
 
 /// Thin kernel adapter callbacks for VAS mirroring.
@@ -1464,6 +1483,10 @@ pub trait VasMirrorOps {
     /// Pin guest 4 KiB GPA -> `Some((host_dma, in_2m_contig_run))`.
     fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)>;
     fn cond_resched(&mut self);
+    /// Per-boot secret 128-bit SipHash-2-4 keys for VAS table fingerprints.
+    fn hash_keys(&self) -> (u64, u64) {
+        (0x736f_6d65_7073_6575u64, 0x646f_7261_6e64_6f6du64)
+    }
 }
 
 /// Caller-owned per-VM heap scratch buffers for VAS mirroring (~20.5 KiB, zero stack).
@@ -1595,43 +1618,11 @@ fn mirror_vas_leaf<F: GmmuFmt, O: VasMirrorOps>(
     }
 }
 
-/// Fast 4-way parallel non-cryptographic 64-bit table fingerprint for VAS
-/// change detection. Must stay bit-for-bit identical to C
-/// `mdev_vas_table_hash_u64s()` in `kmod/mdev_mmu.c`.
-fn vas_table_hash_u64s(entries: &[u64]) -> u64 {
-    let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h1: u64 = 0x8422_2325_cbf2_9ce4;
-    let mut h2: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h3: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mut i: usize = 0;
-    let n4 = entries.len() & !3usize;
-    while i < n4 {
-        let w0 = entries.get(i).copied().unwrap_or(0);
-        let w1 = entries.get(i.wrapping_add(1)).copied().unwrap_or(0);
-        let w2 = entries.get(i.wrapping_add(2)).copied().unwrap_or(0);
-        let w3 = entries.get(i.wrapping_add(3)).copied().unwrap_or(0);
-        h0 = (h0 ^ w0).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h0 ^= h0 >> 31;
-        h1 = (h1 ^ w1).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h1 ^= h1 >> 31;
-        h2 = (h2 ^ w2).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h2 ^= h2 >> 31;
-        h3 = (h3 ^ w3).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h3 ^= h3 >> 31;
-        i = i.wrapping_add(4);
-    }
-    let mut h = h0
-        ^ h1.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
-        ^ h2.wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31)
-        ^ h3.wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(47);
-    while i < entries.len() {
-        let w = entries.get(i).copied().unwrap_or(0);
-        h = (h ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 31;
-        i = i.wrapping_add(1);
-    }
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
+/// Keyed SipHash-2-4 64-bit table fingerprint for VAS change detection.
+/// Must stay bit-for-bit identical to C `mdev_vas_table_hash_u64s()` in
+/// `kmod/mdev_mmu.c`.
+fn vas_table_hash_u64s_keyed(k0: u64, k1: u64, entries: &[u64]) -> u64 {
+    siphash24_u64s(k0, k1, entries)
 }
 
 fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
@@ -1645,6 +1636,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
     vid_cnt: &mut u32,
     sys_cnt: &mut u32,
 ) -> Option<(u64, bool)> {
+    let (hk0, hk1) = ops.hash_keys();
     let node = ops.pt_acquire(pd0_pa, pd0_sys, 0, parent_hdl)?;
     if !pd0_sys && node.gcopy_valid && !node.dirty && !node.child_dirty && !node.has_sys_desc {
         return Some((node.host_dma, node.has_sys_desc));
@@ -1653,7 +1645,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
     if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd0) {
         return None;
     }
-    let pd0_hash = vas_table_hash_u64s(&scratch.g_pd0);
+    let pd0_hash = vas_table_hash_u64s_keyed(hk0, hk1, &scratch.g_pd0);
     let pd0_unchanged = node.hash_valid && node.last_hash == pd0_hash;
     let mut node_has_sys_desc = false;
     let mut pd0_pin_fail = false;
@@ -1668,7 +1660,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         };
         let g_big = scratch.g_pd0.get(idx_big).copied().unwrap_or(0);
         let g_sml = scratch.g_pd0.get(idx_sml).copied().unwrap_or(0);
-        if i32::try_from(i).ok() == Some(node.reserved_slot) {
+        if !node.reserved_slot_host_owned && i32::try_from(i).ok() == Some(node.reserved_slot) {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
             let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
             let prev_has_server = (prev_big & 6u64) == 2u64
@@ -1715,7 +1707,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                         return None;
                     }
                     g_sml_loaded = true;
-                    let h = vas_table_hash_u64s(&scratch.g_sml);
+                    let h = vas_table_hash_u64s_keyed(hk0, hk1, &scratch.g_sml);
                     native_sml_hash = h ^ 0x51a7_0001u64;
                     if !snode.hash_valid || snode.last_hash != h {
                         slot_dirty = true;
@@ -1783,7 +1775,8 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                     .and_then(|off| pd0_pa.checked_add(off))
                     .and_then(|v| v.checked_add(1))?;
                 let snode_synth = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
-                let want_2m_hash = g_big ^ native_sml_hash ^ 0x2020_0001u64;
+                let want_2m_hash =
+                    siphash24_u64s(hk0, hk1, &[0x2020_0001u64, g_big, native_sml_hash]);
                 if native_sml_ok
                     && snode_synth.hash_valid
                     && snode_synth.last_hash == want_2m_hash
@@ -1819,7 +1812,8 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                     let snode_synth = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
                     let synth_hdl = snode_synth.hdl;
                     h_sml = F::encode_sys_pde4k(0, snode_synth.host_dma);
-                    let want_2m_hash = g_big ^ native_sml_hash ^ 0x2020_0001u64;
+                    let want_2m_hash =
+                    siphash24_u64s(hk0, hk1, &[0x2020_0001u64, g_big, native_sml_hash]);
                     if native_sml_ok
                         && snode_synth.hash_valid
                         && snode_synth.last_hash == want_2m_hash
@@ -1919,7 +1913,11 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                 .and_then(|off| pd0_pa.checked_add(off))
                                 .and_then(|v| v.checked_add(1))?;
                             let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
-                            let want_synth = bnode.last_hash ^ native_sml_hash ^ 0x6464_0001u64;
+                            let want_synth = siphash24_u64s(
+                                hk0,
+                                hk1,
+                                &[0x6464_0001u64, bnode.last_hash, native_sml_hash],
+                            );
                             if native_sml_ok && snode.hash_valid && snode.last_hash == want_synth {
                                 h_sml = F::encode_sys_pde4k(0, snode.host_dma);
                                 h_big = 0;
@@ -1931,7 +1929,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                         if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
                             return None;
                         }
-                        let b_mixed = vas_table_hash_u64s(&scratch.g_big);
+                        let b_mixed = vas_table_hash_u64s_keyed(hk0, hk1, &scratch.g_big);
                         let b_tag_nosplit = b_mixed | 1u64;
                         let b_tag_split = b_mixed & !1u64;
                         if bnode.hash_valid && bnode.last_hash == b_tag_nosplit {
@@ -2011,7 +2009,11 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                 let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
                                 let synth_hdl = snode.hdl;
                                 h_sml = F::encode_sys_pde4k(0, snode.host_dma);
-                                let want_synth = b_tag_split ^ native_sml_hash ^ 0x6464_0001u64;
+                                let want_synth = siphash24_u64s(
+                                    hk0,
+                                    hk1,
+                                    &[0x6464_0001u64, b_tag_split, native_sml_hash],
+                                );
                                 if !(native_sml_ok
                                     && snode.hash_valid
                                     && snode.last_hash == want_synth)
@@ -2228,7 +2230,8 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
     if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd1) {
         return None;
     }
-    let dir_hash = vas_table_hash_u64s(&scratch.g_pd1);
+    let (hk0, hk1) = ops.hash_keys();
+    let dir_hash = vas_table_hash_u64s_keyed(hk0, hk1, &scratch.g_pd1);
     let dir_unchanged = node.hash_valid && node.last_hash == dir_hash && !hole_needs_strip;
     let mut node_has_sys_desc = false;
 
@@ -2248,11 +2251,12 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
             continue;
         }
         let e = scratch.g_pd1.get(i).copied().unwrap_or(0);
-        // Preserve GSP-RM server-reserved slot when host already holds a firmware-populated
+        // Preserve GSP-RM server-reserved slot only when NOT overwritten by our own
+        // host mirror (`!reserved_slot_host_owned`) and host holds a firmware-populated
         // server PDE (VID_MEM=2 on discrete GPUs; SYS_COH=4 only on 0FB GB10 where sl.size == 0)
-        // or guest has no PDE. On discrete GPUs a SYS_COH PDE in that slot is our own mirrored
-        // PD0 and must keep being walked (#55).
-        if i32::try_from(i).ok() == Some(node.reserved_slot) {
+        // or guest has no PDE. Once our mirror writes to `reserved_slot`, updates and
+        // unmaps (`e == 0`) continue to take effect cleanly on both discrete and 0FB GPUs.
+        if !node.reserved_slot_host_owned && i32::try_from(i).ok() == Some(node.reserved_slot) {
             let prev_h = ops.pt_read_host(node.hdl, i);
             let is_server_pde =
                 (prev_h & 6u64) == 2u64 || (sl.size == 0 && (prev_h & 6u64) == 4u64);
@@ -2320,7 +2324,8 @@ fn mirror_pd2<F: GmmuFmt, O: VasMirrorOps>(
     if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd2) {
         return None;
     }
-    let dir_hash = vas_table_hash_u64s(&scratch.g_pd2);
+    let (hk0, hk1) = ops.hash_keys();
+    let dir_hash = vas_table_hash_u64s_keyed(hk0, hk1, &scratch.g_pd2);
     let dir_unchanged = node.hash_valid && node.last_hash == dir_hash;
     let mut node_has_sys_desc = false;
 
@@ -2386,7 +2391,8 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
     if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd3) {
         return None;
     }
-    let dir_hash = vas_table_hash_u64s(&scratch.g_pd3);
+    let (hk0, hk1) = ops.hash_keys();
+    let dir_hash = vas_table_hash_u64s_keyed(hk0, hk1, &scratch.g_pd3);
     let dir_unchanged = node.hash_valid && node.last_hash == dir_hash;
     let mut node_has_sys_desc = false;
 
@@ -2732,6 +2738,7 @@ mod tests {
         gcopy_valid: bool,
         hash_valid: bool,
         reserved_slot: i32,
+        reserved_slot_host_owned: bool,
         last_hash: u64,
     }
 
@@ -2767,6 +2774,7 @@ mod tests {
                     gcopy_valid: false,
                     hash_valid: false,
                     reserved_slot: -1,
+                    reserved_slot_host_owned: false,
                     last_hash: 0,
                 });
                 self.nodes.insert(key, i);
@@ -2782,6 +2790,7 @@ mod tests {
                 gcopy_valid: n.gcopy_valid,
                 hash_valid: n.hash_valid,
                 reserved_slot: n.reserved_slot,
+                reserved_slot_host_owned: n.reserved_slot_host_owned,
                 last_hash: n.last_hash,
             })
         }
@@ -2804,7 +2813,14 @@ mod tests {
         }
         fn pt_write_host(&mut self, hdl: u64, idx: usize, val: u64) {
             let ni = (hdl as usize).saturating_sub(1);
-            self.pool[ni].host_entries[idx] = val;
+            let n = &mut self.pool[ni];
+            n.host_entries[idx] = val;
+            if let Ok(rs) = usize::try_from(n.reserved_slot) {
+                // PD0 uses dual slots (2*rs, 2*rs+1); PD1 uses single slot rs.
+                if idx == rs || idx == rs.saturating_mul(2) || idx == rs.saturating_mul(2).saturating_add(1) {
+                    n.reserved_slot_host_owned = true;
+                }
+            }
         }
         fn pt_finish(
             &mut self,
@@ -3703,36 +3719,43 @@ mod tests {
 
     #[test]
     fn vas_table_hash_4way_detects_single_bit_flips_all_lanes() {
+        let (k0, k1) = (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64);
         let mut tbl32 = [0u64; 32];
-        let base32 = vas_table_hash_u64s(&tbl32);
+        let base32 = vas_table_hash_u64s_keyed(k0, k1, &tbl32);
         for idx in 0..tbl32.len() {
             for bit in 0u32..64 {
                 tbl32[idx] ^= 1u64 << bit;
-                let h = vas_table_hash_u64s(&tbl32);
+                let h = vas_table_hash_u64s_keyed(k0, k1, &tbl32);
                 assert_ne!(h & !1u64, base32 & !1u64, "32-word hash (PT_BIG masked) missed flip at idx={idx} bit={bit}");
                 tbl32[idx] ^= 1u64 << bit;
             }
         }
         let mut tbl512 = [0u64; 512];
-        let base512 = vas_table_hash_u64s(&tbl512);
+        let base512 = vas_table_hash_u64s_keyed(k0, k1, &tbl512);
         for idx in [0usize, 1, 2, 3, 255, 256, 508, 509, 510, 511] {
             for bit in 0u32..64 {
                 tbl512[idx] ^= 1u64 << bit;
-                assert_ne!(vas_table_hash_u64s(&tbl512), base512, "512-word hash missed flip at idx={idx} bit={bit}");
+                assert_ne!(vas_table_hash_u64s_keyed(k0, k1, &tbl512), base512, "512-word hash missed flip at idx={idx} bit={bit}");
                 tbl512[idx] ^= 1u64 << bit;
             }
         }
         // Non-multiple-of-4 remainder path
         let mut tbl7 = [0x11u64, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
-        let base7 = vas_table_hash_u64s(&tbl7);
+        let base7 = vas_table_hash_u64s_keyed(k0, k1, &tbl7);
         for idx in 0..tbl7.len() {
             for bit in 0u32..64 {
                 tbl7[idx] ^= 1u64 << bit;
-                assert_ne!(vas_table_hash_u64s(&tbl7), base7, "7-word hash missed flip at idx={idx} bit={bit}");
+                assert_ne!(vas_table_hash_u64s_keyed(k0, k1, &tbl7), base7, "7-word hash missed flip at idx={idx} bit={bit}");
                 tbl7[idx] ^= 1u64 << bit;
             }
         }
-        assert_eq!(vas_table_hash_u64s(&tbl7), base7);
+        assert_eq!(vas_table_hash_u64s_keyed(k0, k1, &tbl7), base7);
+        // Key sensitivity: distinct keys produce distinct fingerprints.
+        assert_ne!(
+            vas_table_hash_u64s_keyed(k0 ^ 1, k1, &tbl7),
+            base7,
+            "keyed SipHash-2-4 must depend on secret boot key"
+        );
     }
 
     #[test]
@@ -4026,5 +4049,147 @@ mod tests {
             b_0fb.pool[idx_0fb].host_entries[0], stale_sys_pde,
             "0FB PD1 reserved_slot holding firmware SYS_COH PDE must be preserved"
         );
+    }
+
+    #[test]
+    fn bar1_mirror_pt_hash_nonzero_and_invalidates_on_inst_change() {
+        struct MockBar1 {
+            guest_sml: [u64; 512],
+            vram_writes: u32,
+            last_vram_sml: [u64; 512],
+        }
+        impl Bar1MirrorOps for MockBar1 {
+            fn read_guest_u64s(&mut self, _pa: u64, _is_sys: bool, dst: &mut [u64]) -> bool {
+                for (d, s) in dst.iter_mut().zip(self.guest_sml.iter()) {
+                    *d = *s;
+                }
+                true
+            }
+            fn write_vram_u64s(&mut self, _vram_pa: u64, src: &[u64]) -> bool {
+                self.vram_writes += 1;
+                for (d, s) in self.last_vram_sml.iter_mut().zip(src.iter()) {
+                    *d = *s;
+                }
+                true
+            }
+            fn note_pt_bloom(&mut self, _pa: u64) {}
+            fn note_mapped_4k(&mut self, _gpa: u64) {}
+            fn note_mapped_2m(&mut self, _gpa: u64) {}
+            fn hash_keys(&self) -> (u64, u64) {
+                (0xdead_beef_cafe_1234, 0x0123_4567_89ab_cdef)
+            }
+        }
+
+        let sl = VramSlice {
+            base: 0x0200_0000,
+            size: 0x4000_0000,
+        };
+        let mut ops = MockBar1 {
+            guest_sml: [0u64; 512],
+            vram_writes: 0,
+            last_vram_sml: [0u64; 512],
+        };
+        // Valid 4K VID PTE at guest offset 0x0010_0000.
+        ops.guest_sml[0] = ((0x0010_0000u64 >> 12) << 8) | 1u64;
+        // PD0[0].sml points to VID PT_SMALL at 0x2000.
+        let g_pd0 = [0u64, encode_vram_pde4k(0, true, 0x2000)];
+        let mut pd0_cache = [0u64; 2];
+        let mut pt_hash = [0u64; 2];
+        let mut scr = Bar1MirrorScratch::zeroed();
+
+        // Pass 1: insts = [] -> maps page 0x10_0000 and writes non-zero pt_hash[1].
+        let st1 = bar1_mirror_pd0_v1(
+            &mut ops, sl, &g_pd0, 1, 0x10_0000, 0x20_0000, 256, &[], &mut pd0_cache, &mut pt_hash,
+            &mut scr,
+        );
+        assert!(st1.ok);
+        assert_eq!(ops.vram_writes, 1);
+        assert_ne!(pt_hash[1], 0, "pt_hash must never be 0 sentinel");
+        assert_ne!(ops.last_vram_sml[0], 0);
+
+        // Pass 2: unchanged -> cache hit, no VRAM rewrite.
+        let st2 = bar1_mirror_pd0_v1(
+            &mut ops, sl, &g_pd0, 1, 0x10_0000, 0x20_0000, 256, &[], &mut pd0_cache, &mut pt_hash,
+            &mut scr,
+        );
+        assert!(st2.ok);
+        assert_eq!(ops.vram_writes, 1);
+
+        // Pass 3: inst_base = 0x0010_0000 added WITHOUT clearing pt_hash -> MUST invalidate & strip!
+        let st3 = bar1_mirror_pd0_v1(
+            &mut ops,
+            sl,
+            &g_pd0,
+            1,
+            0x10_0000,
+            0x20_0000,
+            256,
+            &[0x0010_0000],
+            &mut pd0_cache,
+            &mut pt_hash,
+            &mut scr,
+        );
+        assert!(st3.ok);
+        assert_eq!(ops.vram_writes, 2, "inst_base change must force BAR1 PT rewrite");
+        assert_eq!(ops.last_vram_sml[0], 0, "inst_base page must be stripped from BAR1 PT");
+    }
+
+    #[test]
+    fn reserved_slot_host_owned_unmaps_cleanly_on_0fb_and_discrete() {
+        let pd3_pa = 0x10_0000u64;
+        let pd2_pa = 0x11_0000u64;
+        let pd1_pa = 0x12_0000u64;
+        let pd0_pa = 0x13_0000u64;
+        let pde_sys = |pa: u64| ((pa >> 12) << 8) | (2u64 << 1);
+
+        for sl in [
+            VramSlice { base: 0, size: 0 },
+            VramSlice { base: 0x0200_0000, size: 0x4000_0000 },
+        ] {
+            let mut b = RecVasBackend {
+                guest_pages: BTreeMap::new(),
+                nodes: BTreeMap::new(),
+                pool: Vec::new(),
+            };
+            let mut pd2 = alloc::vec![0u64; 512];
+            pd2[0] = pde_sys(pd1_pa);
+            let mut pd1 = alloc::vec![0u64; 512];
+            pd1[0] = pde_sys(pd0_pa);
+            let pd0 = alloc::vec![0u64; 512];
+            b.guest_pages.insert((pd2_pa, true), pd2);
+            b.guest_pages.insert((pd1_pa, true), pd1);
+            b.guest_pages.insert((pd0_pa, true), pd0);
+
+            // PD1 has reserved_slot = 0 with empty host entry (firmware wrote nothing there).
+            let _ = b.pt_acquire(pd1_pa, true, 1, 0);
+            let idx = *b.nodes.get(&(pd1_pa, true, 1)).unwrap();
+            b.pool[idx].reserved_slot = 0;
+            let g_pd3 = [pde_sys(pd2_pa), 0, 0, 0];
+            let mut scratch = VasMirrorScratch {
+                g_pd3: [0; 512],
+                g_pd2: [0; 512],
+                g_pd1: [0; 512],
+                g_pd0: [0; 512],
+                g_sml: [0; 512],
+                g_big: [0; 32],
+                tmp_big: [0; 32],
+            };
+
+            // Pass 1: guest maps PD1[0] -> host mirror writes SYS_COH PDE & marks host_owned=true.
+            let r1 = vas_mirror_pd3_v1(&mut b, sl, pd3_pa, true, &g_pd3, &[], &mut scratch);
+            assert!(r1.ok);
+            assert_ne!(b.pool[idx].host_entries[0], 0);
+            assert!(b.pool[idx].reserved_slot_host_owned);
+
+            // Pass 2: guest unmaps PD1[0] -> MUST clear host_entries[0] to 0 (not stay frozen!).
+            b.guest_pages.get_mut(&(pd1_pa, true)).unwrap()[0] = 0;
+            let r2 = vas_mirror_pd3_v1(&mut b, sl, pd3_pa, true, &g_pd3, &[], &mut scratch);
+            assert!(r2.ok);
+            assert_eq!(
+                b.pool[idx].host_entries[0], 0,
+                "host-mirrored entry in reserved_slot must clear on guest unmap (sl.size={})",
+                sl.size
+            );
+        }
     }
 }

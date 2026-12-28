@@ -180,6 +180,7 @@ struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 	node->dirty = true;
 	node->child_dirty = true;
 	node->reserved_slot = -1;
+	node->reserved_slot_host_owned = false;
 	node->hdma_min = U64_MAX;
 	node->hdma_max = 0ULL;
 	hlist_add_head(&node->hnode, &m->pt_ht[bkt]);
@@ -724,6 +725,8 @@ static int32_t mdev_vas_acquire_cb(void *ctx, uint64_t guest_pa, uint32_t is_sys
 	out_info->gcopy_valid = node->gcopy_valid ? 1u : 0u;
 	out_info->hash_valid = node->hash_valid ? 1u : 0u;
 	out_info->reserved_slot = node->reserved_slot;
+	out_info->reserved_slot_host_owned = node->reserved_slot_host_owned ? 1u : 0u;
+	out_info->reserved_pad = 0u;
 	out_info->last_hash = node->last_hash;
 	return 0;
 }
@@ -768,38 +771,46 @@ static bool mdev_apply_ce_pre_overlays_locked(struct vgpu_rs_mdev *m, u64 guest_
 	return any_overlaid;
 }
 
-/* Fast 4-way parallel 64-bit table fingerprint — bit-for-bit identical to
- * Rust `vas_table_hash_u64s()` in `hw/src/mdev_mmu.rs`. */
-static u64 mdev_vas_table_hash_u64s(const u64 *entries, size_t count)
-{
-	u64 h0 = 0xcbf29ce484222325ULL;
-	u64 h1 = 0x84222325cbf29ce4ULL;
-	u64 h2 = 0x517cc1b727220a95ULL;
-	u64 h3 = 0x9e3779b97f4a7c15ULL;
-	size_t i = 0;
-	size_t n4 = count & ~(size_t)3u;
-	u64 h;
+#define VGPU_SIPROUND(v0, v1, v2, v3) do { \
+	(v0) += (v1); (v1) = rol64((v1), 13); (v1) ^= (v0); (v0) = rol64((v0), 32); \
+	(v2) += (v3); (v3) = rol64((v3), 16); (v3) ^= (v2); \
+	(v2) += (v1); (v1) = rol64((v1), 17); (v1) ^= (v2); (v2) = rol64((v2), 32); \
+	(v0) += (v3); (v3) = rol64((v3), 21); (v3) ^= (v0); \
+} while (0)
 
-	for (; i < n4; i += 4) {
-		h0 = (h0 ^ entries[i + 0]) * 0xbf58476d1ce4e5b9ULL;
-		h0 ^= h0 >> 31;
-		h1 = (h1 ^ entries[i + 1]) * 0x94d049bb133111ebULL;
-		h1 ^= h1 >> 31;
-		h2 = (h2 ^ entries[i + 2]) * 0xbf58476d1ce4e5b9ULL;
-		h2 ^= h2 >> 31;
-		h3 = (h3 ^ entries[i + 3]) * 0x94d049bb133111ebULL;
-		h3 ^= h3 >> 31;
+/* Keyed SipHash-2-4 64-bit table fingerprint — bit-for-bit identical to
+ * Rust `siphash24_u64s()` in `core/src/gmmu_ga102.rs`. */
+static u64 mdev_vas_table_hash_u64s(const struct vgpu_rs_dev *d,
+				    const u64 *entries, size_t count)
+{
+	u64 k0 = d ? d->pt_hash_key[0] : 0ULL;
+	u64 k1 = d ? d->pt_hash_key[1] : 0ULL;
+	u64 v0 = 0x736f6d6570736575ULL ^ k0;
+	u64 v1 = 0x646f72616e646f6dULL ^ k1;
+	u64 v2 = 0x6c7967656e657261ULL ^ k0;
+	u64 v3 = 0x7465646279746573ULL ^ k1;
+	size_t i;
+	u64 b;
+
+	for (i = 0; i < count; i++) {
+		u64 m = entries[i];
+
+		v3 ^= m;
+		VGPU_SIPROUND(v0, v1, v2, v3);
+		VGPU_SIPROUND(v0, v1, v2, v3);
+		v0 ^= m;
 	}
-	h = h0
-	  ^ rol64(h1 * 0x9e3779b97f4a7c15ULL, 17)
-	  ^ rol64(h2 * 0xbf58476d1ce4e5b9ULL, 31)
-	  ^ rol64(h3 * 0x94d049bb133111ebULL, 47);
-	for (; i < count; i++) {
-		h = (h ^ entries[i]) * 0xbf58476d1ce4e5b9ULL;
-		h ^= h >> 31;
-	}
-	h *= 0x94d049bb133111ebULL;
-	return h ^ (h >> 31);
+	b = ((u64)count) << 56;
+	v3 ^= b;
+	VGPU_SIPROUND(v0, v1, v2, v3);
+	VGPU_SIPROUND(v0, v1, v2, v3);
+	v0 ^= b;
+	v2 ^= 0xffULL;
+	VGPU_SIPROUND(v0, v1, v2, v3);
+	VGPU_SIPROUND(v0, v1, v2, v3);
+	VGPU_SIPROUND(v0, v1, v2, v3);
+	VGPU_SIPROUND(v0, v1, v2, v3);
+	return v0 ^ v1 ^ v2 ^ v3;
 }
 
 /* Append a visited guest-SYSMEM PT node to the active root's flat fast-verify
@@ -865,7 +876,7 @@ static void mdev_vas_prepin_v3_leaf_locked(struct vgpu_rs_mdev *m,
 		return;
 
 	if (node->hash_valid) {
-		h = mdev_vas_table_hash_u64s(entries, count);
+		h = mdev_vas_table_hash_u64s(m->parent, entries, count);
 		if (lvl == 5u) {
 			if ((h & ~1ULL) == (node->last_hash & ~1ULL))
 				return;
@@ -1012,11 +1023,18 @@ static void mdev_vas_write_host_cb(void *ctx, uint64_t hdl, size_t idx, uint64_t
 		return;
 	htbl = (u64 *)node->cpu;
 	if (htbl[idx] != val) {
+		u8 glvl = node->level & 0x7fu;
+
 		WRITE_ONCE(htbl[idx], val);
+		if (node->reserved_slot >= 0) {
+			size_t rs = (size_t)node->reserved_slot;
+			if ((glvl == 0u && (idx == rs * 2u || idx == rs * 2u + 1u)) ||
+			    (glvl != 0u && idx == rs))
+				node->reserved_slot_host_owned = true;
+		}
 		m->pt_any_changed = true;
 		WRITE_ONCE(m->pt_mirror_gen, m->pt_mirror_gen + 1ULL);
 		if ((val & 1ULL) != 0ULL && ((val >> 1) & 3ULL) >= 2ULL) {
-			u8 glvl = node->level & 0x7fu;
 			u64 leaf_sz = 0ULL;
 
 			if (glvl == 4u)
@@ -1102,6 +1120,8 @@ static int mdev_run_vas_mirror_locked(struct vgpu_rs_mdev *m, u64 pdb_pa, bool p
 		.pt_finish = mdev_vas_finish_cb,
 		.pin_gpa = mdev_vas_pin_gpa_cb,
 		.cond_resched = mdev_vas_cond_resched_cb,
+		.hash_key0 = m->parent ? m->parent->pt_hash_key[0] : 0ULL,
+		.hash_key1 = m->parent ? m->parent->pt_hash_key[1] : 0ULL,
 	};
 	u32 inst_cnt;
 
@@ -1204,7 +1224,7 @@ static bool mdev_vas_root_fast_verify_locked(struct vgpu_rs_mdev *m,
 			return false;
 
 		va = kmap_local_page(n->meta_pin->page);
-		h = mdev_vas_table_hash_u64s((const u64 *)((const u8 *)va + pg_off), cnt_u64);
+		h = mdev_vas_table_hash_u64s(m->parent, (const u64 *)((const u8 *)va + pg_off), cnt_u64);
 		kunmap_local(va);
 
 		/* Verify against BOTH this root's snapshot expected_hash (catches
@@ -1668,8 +1688,11 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				u32 blk, sci;
 
 				if (vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
-							 cur_pdb, sizeof(cur_pdb), false) == 0 &&
-				    (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1])) {
+							 cur_pdb, sizeof(cur_pdb), false) != 0) {
+					mutex_unlock(&m->pt_lock);
+					return -EIO;
+				}
+				if (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1]) {
 					pr_warn_ratelimited("vgpu_rs[vm%u]: VRAM inst+0x200 drifted ho=0x%x cur=%08x:%08x want=%08x:%08x -> restoring\n",
 							    m->vm_id, ch->ho, cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0]);
 					need_install = true;
@@ -1678,9 +1701,12 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					u64 sc_off = m->slice.base + ch->inst_base +
 						     VGPU_RAMIN_SC_PDB_OFF + (u64)blk * 16ULL;
 
-					if (!mdev_fbheap_in_slice(d, &m->slice, sc_off, sizeof(cur_sc)) ||
-					    vgpu_rs_phys_vram_rw(d, sc_off, cur_sc, sizeof(cur_sc), false) != 0)
+					if (!mdev_fbheap_in_slice(d, &m->slice, sc_off, sizeof(cur_sc)))
 						break;
+					if (vgpu_rs_phys_vram_rw(d, sc_off, cur_sc, sizeof(cur_sc), false) != 0) {
+						mutex_unlock(&m->pt_lock);
+						return -EIO;
+					}
 					for (sci = 0; sci < 16u; sci++) {
 						u32 sc_lo = cur_sc[sci * 4u + 0u];
 						u32 sc_hi = cur_sc[sci * 4u + 1u];
@@ -1898,22 +1924,58 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 				}
 				if (seen_idx >= 0) {
 					if (!ch->shadow) {
-						bool vram_ok = true;
+						bool inst_ok = (ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx] &&
+								ch->mirror_pd3_dma != 0ULL);
 
-						if (!ch->inst_is_sys && ch->inst_base &&
-						    ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx]) {
-							u32 want0 = (u32)(ch->mirror_pd3_dma & ~0xfffULL) |
-								    (lo & 0xff8u) | 0x6u;
-							u32 want1 = (u32)(ch->mirror_pd3_dma >> 32);
-							u32 cur[2] = { 0, 0 };
+						if (inst_ok) {
+							u32 want[2];
 
-							if (vgpu_rs_phys_vram_rw(m->parent,
-										 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
-										 cur, sizeof(cur), false) == 0 &&
-							    (cur[0] != want0 || cur[1] != want1))
-								vram_ok = false;
+							want[0] = (u32)(ch->mirror_pd3_dma & ~0xfffULL) |
+								  (lo & 0xff8u) | 0x6u;
+							want[1] = (u32)(ch->mirror_pd3_dma >> 32);
+							if (ch->inst_is_sys && ch->hw_inst_cpu) {
+								u32 cur0 = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF);
+								u32 cur1 = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF + 4u);
+
+								if (cur0 != want[0] || cur1 != want[1] ||
+								    mdev_ramin_mem_sc_pdbs_dirty(ch->hw_inst_cpu, ch->hw_inst_sz, want))
+									inst_ok = false;
+							} else if (!ch->inst_is_sys && ch->inst_base) {
+								u32 cur[2] = { 0, 0 };
+								u32 cur_sc[16 * 4];
+								u32 blk, sci;
+
+								if (vgpu_rs_phys_vram_rw(m->parent,
+											 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
+											 cur, sizeof(cur), false) != 0 ||
+								    cur[0] != want[0] || cur[1] != want[1]) {
+									inst_ok = false;
+								}
+								for (blk = 0; inst_ok && blk < 64u; blk += 16u) {
+									u64 sc_off = m->slice.base + ch->inst_base +
+										     VGPU_RAMIN_SC_PDB_OFF + (u64)blk * 16ULL;
+
+									if (!mdev_fbheap_in_slice(m->parent, &m->slice, sc_off, sizeof(cur_sc)))
+										break;
+									if (vgpu_rs_phys_vram_rw(m->parent, sc_off,
+												 cur_sc, sizeof(cur_sc), false) != 0) {
+										inst_ok = false;
+										break;
+									}
+									for (sci = 0; sci < 16u; sci++) {
+										u32 sc_lo = cur_sc[sci * 4u + 0u];
+										u32 sc_hi = cur_sc[sci * 4u + 1u];
+
+										if ((sc_lo & 3u) != VGPU_RAMIN_SC_PDB_INVALID &&
+										    (sc_lo != want[0] || sc_hi != want[1])) {
+											inst_ok = false;
+											break;
+										}
+									}
+								}
+							}
 						}
-						if (vram_ok)
+						if (inst_ok)
 							continue;
 					} else if (m->vas_sync_done.shadow_synced[seen_idx] &&
 						   ch->shadow->priv_vas_installed &&
@@ -1923,13 +1985,17 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 						   ch->shadow->installed_root_dma == m->vas_sync_done.priv_dma[seen_idx]) {
 						/* Sibling shadowed CE channels sharing the same VAS only need
 						 * one full mirror + shared shadow root sync per mdev_sync_all_vas()
-						 * pass; verify pt_mirror_gen, root DMA, and hw_inst+0x200 before skipping. */
-						u32 want0 = (u32)(ch->shadow->installed_root_dma & ~0xfffULL) |
-							    (lo & 0xff8u) | 0x6u;
-						u32 want1 = (u32)(ch->shadow->installed_root_dma >> 32);
-						u32 cur0 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x200u);
-						u32 cur1 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x204u);
-						if (cur0 == want0 && cur1 == want1)
+						 * pass; verify pt_mirror_gen, root DMA, hw_inst+0x200, and SC_PDBs. */
+						u32 want[2];
+						u32 cur0, cur1;
+
+						want[0] = (u32)(ch->shadow->installed_root_dma & ~0xfffULL) |
+							  (lo & 0xff8u) | 0x6u;
+						want[1] = (u32)(ch->shadow->installed_root_dma >> 32);
+						cur0 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x200u);
+						cur1 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x204u);
+						if (cur0 == want[0] && cur1 == want[1] &&
+						    !mdev_ramin_mem_sc_pdbs_dirty(ch->shadow->hw_inst_cpu, PAGE_SIZE, want))
 							continue;
 					}
 					if (m->vas_sync_done.dma[seen_idx] != 0ULL) {
@@ -2490,6 +2556,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 		if (write) {
 			bool single_pg = (len <= 4096u &&
 					  (((pa ^ (pa + len - 1ULL)) & ~0xfffULL) == 0ULL));
+			down_read(&m->inst_wr_sem);
 			spin_lock_irqsave(&m->pdb_lock, pflags);
 			if (!single_pg ||
 			    test_bit((unsigned long)((pa >> 12) & 0xfffULL), m->inst_pdb_bloom)) {
@@ -2564,6 +2631,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 				} else {
 					wr_err = vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, true);
 				}
+				up_read(&m->inst_wr_sem);
 				/* Always conservatively mark dirty across the attempted write range
 				 * EVEN on partial write error so any written prefix cannot escape
 				 * mirror invalidation (Astra R4 #6). */
@@ -3233,6 +3301,38 @@ void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
 	}
 }
 
+bool mdev_zero_bar1_slot_pts_locked(struct vgpu_rs_dev *d,
+				    const struct vgpu_bar1_slot *bslot)
+{
+	u8 *zpg;
+	u64 pt_small_bytes, pt_big_bytes, off;
+	bool ok = true;
+
+	if (!d || !bslot || !bslot->pd0_slots)
+		return true;
+	zpg = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!zpg)
+		return false;
+	pt_small_bytes = (u64)bslot->pd0_slots * PAGE_SIZE;
+	pt_big_bytes = (u64)bslot->pd0_slots * bslot->pt_big_stride;
+	for (off = 0; off < pt_small_bytes; off += PAGE_SIZE) {
+		size_t chunk = (size_t)min_t(u64, PAGE_SIZE, pt_small_bytes - off);
+		if (vgpu_rs_phys_vram_rw(d, bslot->pt_small_pa + off, zpg, chunk, true) != 0) {
+			ok = false;
+			break;
+		}
+	}
+	for (off = 0; ok && off < pt_big_bytes; off += PAGE_SIZE) {
+		size_t chunk = (size_t)min_t(u64, PAGE_SIZE, pt_big_bytes - off);
+		if (vgpu_rs_phys_vram_rw(d, bslot->pt_big_pa + off, zpg, chunk, true) != 0) {
+			ok = false;
+			break;
+		}
+	}
+	kfree(zpg);
+	return ok;
+}
+
 static bool mdev_revoke_bar1_hw_locked(struct vgpu_rs_mdev *m,
 				       const struct vgpu_bar1_slot *bslot)
 {
@@ -3244,6 +3344,8 @@ static bool mdev_revoke_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	memset(m->bar1_pt_hash, 0, (size_t)bslot->pd0_bytes);
 	wr_ok = (vgpu_rs_phys_vram_rw(d, bslot->pd0_pa, m->bar1_pd0_cache,
 				      (size_t)bslot->pd0_bytes, true) == 0);
+	if (!mdev_zero_bar1_slot_pts_locked(d, bslot))
+		wr_ok = false;
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
@@ -3476,6 +3578,8 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	mops.note_pt_bloom = mdev_bar1_note_pt_bloom_cb;
 	mops.note_mapped_4k = mdev_bar1_note_4k_cb;
 	mops.note_mapped_2m = mdev_bar1_note_2m_cb;
+	mops.hash_key0 = d->pt_hash_key[0];
+	mops.hash_key1 = d->pt_hash_key[1];
 	memset(&mstats, 0, sizeof(mstats));
 	inst_cnt = mdev_snapshot_inst_bases(m, m->inst_snap, ARRAY_SIZE(m->inst_snap));
 	/* Publish conservative true BEFORE in-place hardware BAR1 leaf updates so any

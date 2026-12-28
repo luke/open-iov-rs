@@ -1483,27 +1483,48 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				ch->is_nvenc_chan = true;
 			}
 			ch->ce_guard_rejected = false;
-			ch->active = true;
-			if (k + 1u > m->chan_hi_water)
-				m->chan_hi_water = k + 1u;
 			if (!ch->inst_is_sys && ch->inst_base) {
+				/* Serialize channel inst_base publication against concurrent
+				 * PRAMIN/BAR1 VRAM writes (mdev_guest_mem_rw takes inst_wr_sem
+				 * read-shared across pdb_lock + vgpu_rs_phys_vram_rw). */
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				down_write(&m->inst_wr_sem);
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				ch->active = true;
+				if (k + 1u > m->chan_hi_water)
+					m->chan_hi_water = k + 1u;
 				set_bit((unsigned long)(((ch->inst_base + 0x200u) >> 12) & 0xfffULL),
 					m->inst_pdb_bloom);
 				set_bit((unsigned long)(((ch->inst_base + 0x69fu) >> 12) & 0xfffULL),
 					m->inst_pdb_bloom);
-			}
-			/* If this channel joins a TSG, GSP-RM may update sibling channels'
-			 * NV_RAMIN_SC_PAGE_DIR_BASE(0..63); re-sync their mirrored PDBs once. */
-			if (ch->hp && ch->hp != ch->h_dev) {
-				u32 si;
-				for (si = 0; si < m->chan_hi_water; si++) {
-					struct vgpu_guest_chan *s = &m->chans[si];
-					if (s != ch && s->active &&
-					    s->hc == ch->hc && s->hp == ch->hp)
-						s->mirror_installed = false;
+				/* If this channel joins a TSG, GSP-RM may update sibling channels'
+				 * NV_RAMIN_SC_PAGE_DIR_BASE(0..63); re-sync their mirrored PDBs once. */
+				if (ch->hp && ch->hp != ch->h_dev) {
+					u32 si;
+					for (si = 0; si < m->chan_hi_water; si++) {
+						struct vgpu_guest_chan *s = &m->chans[si];
+						if (s != ch && s->active &&
+						    s->hc == ch->hc && s->hp == ch->hp)
+							s->mirror_installed = false;
+					}
 				}
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				up_write(&m->inst_wr_sem);
+			} else {
+				ch->active = true;
+				if (k + 1u > m->chan_hi_water)
+					m->chan_hi_water = k + 1u;
+				if (ch->hp && ch->hp != ch->h_dev) {
+					u32 si;
+					for (si = 0; si < m->chan_hi_water; si++) {
+						struct vgpu_guest_chan *s = &m->chans[si];
+						if (s != ch && s->active &&
+						    s->hc == ch->hc && s->hp == ch->hp)
+							s->mirror_installed = false;
+					}
+				}
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			}
-			spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			/* Handoff complete: ch->active=true with ctrl_sys_ranges is now visible
 			 * under chan_lock, so mark committed and clear rpc_alloc_inflight under pin_lock. */
 			mutex_lock(&m->pin_lock);
@@ -1841,6 +1862,7 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 			nd->child_dirty = true;
 			nd->hash_valid = false;
 			nd->reserved_slot = -1;
+			nd->reserved_slot_host_owned = false;
 			mdev_propagate_child_dirty(nd);
 			levels[k].pa = (u64)nd->dma;
 			levels[k].ap = 4u; /* GMMU_APERTURE_SYS_COH */
@@ -1859,6 +1881,7 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 			u8 ls = levels[cnt - 1u].page_shift;
 			u32 lmask = (ls == 21u) ? 0xffu : (is_v3 ? ((ls == 56u) ? 1u : 0x1ffu) : ((ls == 47u) ? 3u : 0x1ffu));
 			nodes[cnt - 1u]->reserved_slot = (s32)((va_lo >> ls) & lmask);
+			nodes[cnt - 1u]->reserved_slot_host_owned = false;
 		}
 		wmb();
 	}

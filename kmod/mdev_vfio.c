@@ -302,15 +302,23 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 
 	lockdep_assert_held(&m->chan_lock);
 
+	/* Acquire pt_lock before detaching shadow channels (mdev_shadow_clear_hw_maps
+	 * mutates shadow_pd0_cpu under pt_lock) and propagate teardown_quarantined so
+	 * unresolved shadows are never falsely moved to shadow_confirmed_free. */
+	mutex_lock(&m->pt_lock);
 	{
 		unsigned long pflags;
 		u32 ci;
+		bool fw_ok = !m->teardown_quarantined &&
+			     (!m->rel_fsm || !vgpu_release_is_quarantined(m->rel_fsm));
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			if (m->chans[ci].shadow)
-				mdev_detach_chan_shadow_locked(m, &m->chans[ci], true);
+				mdev_detach_chan_shadow_locked(m, &m->chans[ci], fw_ok);
 		}
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		memset(m->chans, 0, sizeof(m->chans));
+		m->chan_hi_water = 0;
+		bitmap_zero(m->inst_pdb_bloom, 4096);
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		memset(m->tsgs, 0, sizeof(m->tsgs));
 		memset(m->set_pd3, 0, sizeof(m->set_pd3));
@@ -322,9 +330,8 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		m->mmu_flush_pending = false;
 	}
 
-	/* Revoke all host mirror PTEs (including BAR1 sub-aperture and shadow fetch
-	 * tables) and flush physical GPU TLB before freeing DMA pages (Astra #9, PR #4). */
-	mutex_lock(&m->pt_lock);
+	/* Revoke all host mirror PTEs (including BAR1 sub-aperture, VRAM PT pool,
+	 * and shadow fetch tables) and flush physical GPU TLB before freeing DMA pages. */
 	mdev_revoke_shadows_locked(m, true);
 	{
 		struct vgpu_bar1_slot bslot;
@@ -334,6 +341,8 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 			memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
 			if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
 						 (size_t)bslot.pd0_bytes, true) != 0)
+				bar1_wr_ok = false;
+			if (!mdev_zero_bar1_slot_pts_locked(d, &bslot))
 				bar1_wr_ok = false;
 		}
 		if (!bar1_wr_ok)
@@ -3132,7 +3141,9 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						bool rc_notified = false;
 
 						mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
+						mutex_lock(&m->pt_lock);
 						mdev_detach_chan_shadow_locked(m, ch, true);
+						mutex_unlock(&m->pt_lock);
 						mutex_lock(&m->map_lock);
 						if (ch->token_bound) {
 							vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
@@ -3653,6 +3664,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	bitmap_zero(m->inst_pdb_bloom, 4096);
 	m->chan_hi_water = 0;
 	m->bar1_has_pt_overlap = false;
+	init_rwsem(&m->inst_wr_sem);
 	spin_lock_init(&m->dirty_pt_lock);
 	spin_lock_init(&m->va_tlb_lock);
 	atomic_set(&m->va_tlb_gen, 1);
