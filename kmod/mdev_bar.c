@@ -373,6 +373,10 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 		return;
 	}
 
+	/* Stale/quarantined mdevs must never touch the rebuilt GSP/VRAM session. */
+	if (mdev_hw_path_blocked(m))
+		return;
+
 	/* 4. PRAMIN window (BAR0+0x700000..0x800000 -> real RTX 3090 VRAM slice or guest sysmem!) */
 	if (off >= VGPU_MDEV_PRAMIN_OFF &&
 	    off + count <= VGPU_MDEV_PRAMIN_OFF + VGPU_MDEV_PRAMIN_SIZE) {
@@ -631,7 +635,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		mutex_lock(&m->chan_lock);
 		/* Check release-state & admission BEFORE scanning CE or applying
 		 * any VRAM pre-copy side effect (Astra Round-3 #4). */
-		if (m->teardown_quarantined ||
+		if (m->teardown_quarantined || mdev_pf_stale(m) ||
+		    READ_ONCE(m->parent->pf_fatal_reset) ||
 		    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE)) {
 			mutex_unlock(&m->chan_lock);
 			pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (admission closed / quarantined)\n",
@@ -1292,6 +1297,10 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		}
 	}
 
+	/* Stale/quarantined mdevs must never touch the rebuilt GSP/VRAM session. */
+	if (mdev_hw_path_blocked(m))
+		return;
+
 	/* 3. PRAMIN window writes -> real RTX 3090 VRAM slice or guest sysmem! */
 	if (off >= VGPU_MDEV_PRAMIN_OFF &&
 	    off + count <= VGPU_MDEV_PRAMIN_OFF + VGPU_MDEV_PRAMIN_SIZE) {
@@ -1443,6 +1452,11 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 	size_t done = 0;
 	u64 t0 = ktime_get_ns();
 
+	if (mdev_hw_path_blocked(m)) {
+		if (!write)
+			memset(buf, 0, count);
+		return;
+	}
 	if (is_bar1)
 		(void)mdev_ensure_bar1_pd3e(m);
 

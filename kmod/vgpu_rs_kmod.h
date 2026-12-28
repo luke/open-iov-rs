@@ -14,11 +14,13 @@
 #include <linux/scatterlist.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #include "vgpu_rs.h"
 
 struct clk;
 struct icc_path;
+struct task_struct;
 
 #define VGPU_GB10_MAX_CLKS 6u
 
@@ -66,6 +68,7 @@ enum vgpu_pf_stop_state {
 	VGPU_PF_STOP_IN_PROGRESS = 1,
 	VGPU_PF_STOP_CONFIRMED = 2,
 	VGPU_PF_STOP_FAILED = 3,
+	VGPU_PF_STOP_RECOVERING = 4,
 };
 
 #define VGPU_PT_CACHE_LINES 8192u
@@ -249,6 +252,14 @@ struct vgpu_rs_dev {
 	spinlock_t pf_stop_lock;
 	enum vgpu_pf_stop_state pf_stop_state;
 	struct completion pf_stop_done;
+	u64 pf_stop_generation; /* increments on every confirmed emergency PF stop */
+	u64 pf_generation;      /* increments when auto-recovery starts; marks pre-stop mdevs stale */
+	struct delayed_work pf_recover_dwork;
+	bool pf_recover_work_init;
+	bool pf_recover_shutdown;
+	struct task_struct *pf_recovery_task; /* recovery worker context allowed to rebuild GSP during RECOVERING */
+	u32 pf_recover_attempts;
+	bool pf_sysfs_created;
 	wait_queue_head_t drain_readers_wq; /* PF-owned wait queue for mdev drain_readers (Astra R12 #10) */
 	void *rusd_va;
 	dma_addr_t rusd_dma;
@@ -278,10 +289,15 @@ int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 			     u32 h_parent, u32 h_object);
 bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_siblings_drained);
+bool vgpu_rs_pf_recovery_ctx(struct vgpu_rs_dev *d);
+void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d);
 
 /* VFIO-mdev lifecycle implemented in vgpu_rs_mdev.c */
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);
+int vgpu_rs_mdev_reinit(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean);
+void vgpu_rs_mdev_reset_session_globals(struct vgpu_rs_dev *d);
+void vgpu_rs_mdev_pf_begin_recovery(struct vgpu_rs_dev *d);
 
 #endif /* VGPU_RS_KMOD_H */

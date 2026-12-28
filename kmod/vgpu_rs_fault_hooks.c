@@ -58,6 +58,9 @@ static struct {
 
 	int (*reclaim_cb)(void *ctx);
 	void *reclaim_ctx;
+	bool (*pf_stop_cb)(void *ctx);
+	void *pf_stop_ctx;
+	u64 pf_trigger_count;
 } g_ft = {
 	.last_vm_reusable = -1,
 };
@@ -78,6 +81,7 @@ static const char *fault_op_name(enum vgpu_fault_op op)
 	case VGPU_FAULT_RECONCILE_FAIL:       return "reconcile_fail";
 	case VGPU_FAULT_AMBIG_CHAN_ALLOC:     return "ambig_chan_alloc";
 	case VGPU_FAULT_PRE_SUBMIT_CANCEL:    return "pre_submit_cancel_alloc";
+	case VGPU_FAULT_PF_RECOVERY_FAIL:     return "pf_recovery_fail";
 	default:                              return "unknown";
 	}
 }
@@ -97,6 +101,7 @@ static enum vgpu_fault_op parse_fault_op(const char *s)
 	if (!strcmp(s, "reconcile_fail"))         return VGPU_FAULT_RECONCILE_FAIL;
 	if (!strcmp(s, "ambig_chan_alloc"))       return VGPU_FAULT_AMBIG_CHAN_ALLOC;
 	if (!strcmp(s, "pre_submit_cancel_alloc")) return VGPU_FAULT_PRE_SUBMIT_CANCEL;
+	if (!strcmp(s, "pf_recovery_fail"))       return VGPU_FAULT_PF_RECOVERY_FAIL;
 	return VGPU_FAULT_NONE;
 }
 
@@ -251,6 +256,14 @@ void vgpu_fault_test_set_reclaim_cb(int (*cb)(void *ctx), void *ctx)
 	mutex_unlock(&g_fault_lock);
 }
 
+void vgpu_fault_test_set_pf_stop_cb(bool (*cb)(void *ctx), void *ctx)
+{
+	mutex_lock(&g_fault_lock);
+	g_ft.pf_stop_cb = cb;
+	g_ft.pf_stop_ctx = ctx;
+	mutex_unlock(&g_fault_lock);
+}
+
 static ssize_t fault_arm_write(struct file *file, const char __user *ubuf,
 			       size_t count, loff_t *ppos)
 {
@@ -304,6 +317,7 @@ static ssize_t fault_arm_write(struct file *file, const char __user *ubuf,
 		g_ft.partial_unmap_cleared_ptes = 0;
 		g_ft.unrelated_obj_frees = 0;
 		g_ft.unrelated_root_frees = 0;
+		g_ft.pf_trigger_count = 0;
 		mutex_unlock(&g_fault_lock);
 		return count;
 	}
@@ -325,6 +339,25 @@ static ssize_t fault_arm_write(struct file *file, const char __user *ubuf,
 			int rrc = cb(ctx);
 			return rrc ? rrc : (ssize_t)count;
 		}
+	}
+
+	if (!strcmp(kbuf, "trigger_pf_emergency")) {
+		bool (*cb)(void *) = NULL;
+		void *ctx = NULL;
+		bool confirmed = false;
+		mutex_lock(&g_fault_lock);
+		cb = g_ft.pf_stop_cb;
+		ctx = g_ft.pf_stop_ctx;
+		mutex_unlock(&g_fault_lock);
+		if (!cb)
+			return -EINVAL;
+		confirmed = cb(ctx);
+		mutex_lock(&g_fault_lock);
+		g_ft.pf_trigger_count++;
+		mutex_unlock(&g_fault_lock);
+		pr_info("vgpu_rs_fault_test: TEST-ONLY PF emergency stop trigger confirmed=%d\n",
+			confirmed ? 1 : 0);
+		return confirmed ? (ssize_t)count : -EIO;
 	}
 
 	if (sscanf(kbuf, "%u %llu %47s", &vm_id, &gen, op_str) != 3)
@@ -378,6 +411,7 @@ static int fault_status_show(struct seq_file *m, void *v)
 	seq_printf(m, "partial_unmap_survived=%llu partial_unmap_cleared_ptes=%llu unrelated_obj_frees=%llu unrelated_root_frees=%llu\n",
 		   g_ft.partial_unmap_survived, g_ft.partial_unmap_cleared_ptes,
 		   g_ft.unrelated_obj_frees, g_ft.unrelated_root_frees);
+	seq_printf(m, "pf_trigger_count=%llu\n", g_ft.pf_trigger_count);
 	mutex_unlock(&g_fault_lock);
 	return 0;
 }

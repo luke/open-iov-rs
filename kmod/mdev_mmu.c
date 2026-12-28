@@ -2843,7 +2843,13 @@ void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 static int mdev_guest_mem_rw_core(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 				  void *buf, size_t len, bool write)
 {
-	struct vgpu_rs_dev *d = m->parent;
+	struct vgpu_rs_dev *d;
+
+	if (!m || !m->parent)
+		return -EIO;
+	if (mdev_hw_path_blocked(m))
+		return -EIO;
+	d = m->parent;
 
 	if (is_sys) {
 		size_t done = 0;
@@ -3532,6 +3538,8 @@ int mdev_bar3_shadow_init(struct vgpu_rs_mdev *m)
 {
 	if (!m || !vgpu_bar3_shadow)
 		return 0;
+	if (mdev_hw_path_blocked(m))
+		return 0;
 	WRITE_ONCE(m->bar3_synced_gen, (u32)atomic_read(&m->bar_tlb_gen));
 	mutex_lock(&m->bar3_shadow_lock);
 	if (m->bar3_dummy_page && m->bar3_flush_tmp) {
@@ -3597,6 +3605,8 @@ struct page *mdev_bar3_shadow_fault_page(struct vgpu_rs_mdev *m, u64 off)
 
 	if (!m || !vgpu_bar3_shadow || !mdev_bar3_shadow_off_allowed(off))
 		return NULL;
+	if (mdev_hw_path_blocked(m))
+		return m->bar3_dummy_page ? m->bar3_dummy_page : NULL;
 	off &= ~0xfffULL;
 	if (!m->bar3_dummy_page)
 		return NULL;
@@ -3673,6 +3683,8 @@ void mdev_bar3_shadow_flush(struct vgpu_rs_mdev *m)
 	struct vgpu_bar3_shadow_ent *e;
 
 	if (!m || !vgpu_bar3_shadow || !m->bar3_flush_tmp)
+		return;
+	if (mdev_hw_path_blocked(m))
 		return;
 	mutex_lock(&m->bar3_shadow_lock);
 	list_for_each_entry(e, &m->bar3_shadow_list, lnode)

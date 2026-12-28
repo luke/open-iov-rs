@@ -200,6 +200,7 @@ struct vgpu_rs_mdev {
 
 	u32 vm_id;
 	u64 generation;
+	u64 pf_generation; /* d->pf_generation at mdev creation; mismatch => stale after PF recovery */
 	struct vgpu_slice_handle slice;
 	bool slice_valid;
 
@@ -1063,6 +1064,29 @@ static inline bool dev_is_zero_fb(const struct vgpu_rs_dev *d)
 	return d && d->chip_detected && d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB;
 }
 
+/* Any mdev that existed when a confirmed PF stop entered auto-recovery carries
+ * an older pf_generation and must NEVER touch the rebuilt PF session again. */
+static inline bool mdev_pf_stale(const struct vgpu_rs_mdev *m)
+{
+	const struct vgpu_rs_dev *d;
+
+	if (!m || !m->parent)
+		return true;
+	d = m->parent;
+	return READ_ONCE(m->pf_generation) != READ_ONCE(d->pf_generation);
+}
+
+/* True when a guest HW path must be blocked for this mdev (stale old-session
+ * mdev, quarantined teardown, or PF stop/recovery in progress). */
+static inline bool mdev_hw_path_blocked(const struct vgpu_rs_mdev *m)
+{
+	if (!m || !m->parent)
+		return true;
+	return mdev_pf_stale(m) ||
+	       READ_ONCE(m->teardown_quarantined) ||
+	       READ_ONCE(m->parent->pf_fatal_reset);
+}
+
 static inline bool mdev_is_zero_fb(const struct vgpu_rs_mdev *m)
 {
 	return m && dev_is_zero_fb(m->parent);
@@ -1086,6 +1110,8 @@ static inline int32_t mdev_release_init_vm(struct vgpu_rs_mdev *m)
 static inline bool mdev_slice_lease_valid(struct vgpu_rs_mdev *m)
 {
 	if (!m || !m->parent)
+		return false;
+	if (mdev_pf_stale(m) || READ_ONCE(m->teardown_quarantined))
 		return false;
 	if (mdev_is_zero_fb(m))
 		return true;

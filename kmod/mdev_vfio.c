@@ -206,7 +206,7 @@ bool mdev_hw_admitted_locked(struct vgpu_rs_mdev *m)
 
 	if (!m || !d)
 		return false;
-	if (m->teardown_quarantined)
+	if (m->teardown_quarantined || mdev_pf_stale(m))
 		return false;
 	if (READ_ONCE(d->pf_fatal_reset) ||
 	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
@@ -1362,6 +1362,13 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 	u32 st;
 
 	mutex_lock(&m->chan_lock);
+	if (mdev_pf_stale(m)) {
+		if (m->rel_fsm)
+			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+		m->teardown_quarantined = true;
+		mutex_unlock(&m->chan_lock);
+		return false;
+	}
 	if (m->rel_fsm) {
 		st = vgpu_release_state(m->rel_fsm);
 		if (st == VGPU_REL_STATE_QUARANTINED || m->teardown_quarantined) {
@@ -1449,11 +1456,13 @@ bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m)
 	bool reopened;
 
 	mutex_lock(&m->chan_lock);
-	if (!m->teardown_quarantined && !READ_ONCE(m->parent->pf_fatal_reset) &&
+	if (!m->teardown_quarantined && !mdev_pf_stale(m) &&
+	    !READ_ONCE(m->parent->pf_fatal_reset) &&
 	    m->rel_fsm && vgpu_release_can_restart_same_owner(m->rel_fsm) == 1u) {
 		(void)mdev_release_init_vm(m);
 	}
-	reopened = !m->teardown_quarantined && !READ_ONCE(m->parent->pf_fatal_reset) &&
+	reopened = !m->teardown_quarantined && !mdev_pf_stale(m) &&
+		   !READ_ONCE(m->parent->pf_fatal_reset) &&
 		   (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
 	mutex_unlock(&m->chan_lock);
 	return reopened;
@@ -1515,7 +1524,7 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 
 	mutex_lock(&m->chan_lock);
 	WRITE_ONCE(m->rescan_work_stop, false);
-	if (m->teardown_quarantined ||
+	if (m->teardown_quarantined || mdev_pf_stale(m) ||
 	    !d || READ_ONCE(d->pf_fatal_reset) ||
 	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING ||
 	    (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u)) {
@@ -2107,6 +2116,8 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 
 	if (!d)
 		return VGPU_VM_ISO_NEED_PF_STOP;
+	if (mdev_pf_stale(m))
+		return VGPU_VM_ISO_PF_STOP_ACTIVE;
 
 	mutex_lock(&m->chan_lock);
 	if (READ_ONCE(d->pf_fatal_reset) ||
@@ -2203,6 +2214,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	bool has_residual;
 	bool allow_dma_release;
 	bool owner_ok = true;
+	bool stale = mdev_pf_stale(m);
 	u64 discharged_pins = 0ULL;
 
 	if (!d)
@@ -2226,24 +2238,32 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	if (!has_residual)
 		return;
 
-	iso_res = mdev_isolate_vm_local(m);
-	if (iso_res == VGPU_VM_ISO_ISOLATED) {
+	if (stale) {
+		/* Pre-recovery mdev: old GSP session was confirmed stopped+reset and
+		 * the new session never referenced its DMA/shadows. Release host
+		 * resources directly without ANY HW access or new PF stop. */
 		allow_dma_release = true;
-		vgpu_fault_note_iso_outcome(m->vm_id, true, false, false);
+		iso_res = VGPU_VM_ISO_PF_STOP_ACTIVE;
 	} else {
-		bool suppressed = false;
-		allow_dma_release = mdev_wait_or_run_pf_stop(d);
-		if (allow_dma_release &&
-		    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_PF_STOP_SUPPRESS)) {
-			/* Real PF emergency stop ALREADY executed on hardware; suppress its
-			 * confirmation to test persistent quarantine retention + VFIO pin discharge. */
-			allow_dma_release = false;
-			suppressed = true;
-		}
-		vgpu_fault_note_iso_outcome(m->vm_id, false, true, suppressed);
-		if (!allow_dma_release) {
-			owner_ok = mdev_quarantine_ensure_owner(d);
-			WARN_ON_ONCE(!owner_ok);
+		iso_res = mdev_isolate_vm_local(m);
+		if (iso_res == VGPU_VM_ISO_ISOLATED) {
+			allow_dma_release = true;
+			vgpu_fault_note_iso_outcome(m->vm_id, true, false, false);
+		} else {
+			bool suppressed = false;
+			allow_dma_release = mdev_wait_or_run_pf_stop(d);
+			if (allow_dma_release &&
+			    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_PF_STOP_SUPPRESS)) {
+				/* Real PF emergency stop ALREADY executed on hardware; suppress its
+				 * confirmation to test persistent quarantine retention + VFIO pin discharge. */
+				allow_dma_release = false;
+				suppressed = true;
+			}
+			vgpu_fault_note_iso_outcome(m->vm_id, false, true, suppressed);
+			if (!allow_dma_release) {
+				owner_ok = mdev_quarantine_ensure_owner(d);
+				WARN_ON_ONCE(!owner_ok);
+			}
 		}
 	}
 
@@ -2253,7 +2273,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 
 	/* Final PF-stop recheck: if another sibling initiated PF stop between
 	 * VM-local isolation and lock acquisition, synchronize with PF stop! */
-	if (allow_dma_release && iso_res == VGPU_VM_ISO_ISOLATED &&
+	if (!stale && allow_dma_release && iso_res == VGPU_VM_ISO_ISOLATED &&
 	    (READ_ONCE(d->pf_fatal_reset) ||
 	     READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)) {
 		mutex_unlock(&m->pin_lock);
@@ -2618,7 +2638,8 @@ static int vgpu_fill_region_info(struct vgpu_rs_mdev *m, struct vfio_region_info
 		}
 		info->size = VGPU_MDEV_BAR1_SIZE;
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
-		if (d && d->bar1_hw_ready && m->bar1_slot < d->bar1_max_slots &&
+		if (!mdev_hw_path_blocked(m) && d && d->bar1_hw_ready &&
+		    m->bar1_slot < d->bar1_max_slots &&
 		    mdev_bar1_mmap_end(m, d) > mdev_bar1_mmap_start(m))
 			info->flags |= VFIO_REGION_INFO_FLAG_MMAP | VFIO_REGION_INFO_FLAG_CAPS;
 		return 0;
@@ -2630,7 +2651,7 @@ static int vgpu_fill_region_info(struct vgpu_rs_mdev *m, struct vfio_region_info
 		}
 		info->size = VGPU_MDEV_BAR3_SIZE;
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
-		if (vgpu_bar3_shadow)
+		if (vgpu_bar3_shadow && !mdev_hw_path_blocked(m))
 			info->flags |= VFIO_REGION_INFO_FLAG_MMAP | VFIO_REGION_INFO_FLAG_CAPS;
 		return 0;
 	case VFIO_PCI_BAR2_REGION_INDEX:
@@ -2662,6 +2683,7 @@ static int vgpu_vfio_get_region_info_caps(struct vfio_device *vdev,
 	if (rc)
 		return rc;
 	if (info->index == VFIO_PCI_BAR1_REGION_INDEX &&
+	    !mdev_hw_path_blocked(m) &&
 	    d && d->bar1_hw_ready && m->bar1_slot < d->bar1_max_slots &&
 	    mdev_bar1_mmap_end(m, d) > mdev_bar1_mmap_start(m)) {
 		u64 mmap_start = mdev_bar1_mmap_start(m);
@@ -2687,7 +2709,7 @@ static int vgpu_vfio_get_region_info_caps(struct vfio_device *vdev,
 			return rc;
 	}
 	if (info->index == VFIO_PCI_BAR3_REGION_INDEX && vgpu_bar3_shadow &&
-	    !mdev_is_zero_fb(m)) {
+	    !mdev_is_zero_fb(m) && !mdev_hw_path_blocked(m)) {
 		struct {
 			struct vfio_region_info_cap_sparse_mmap hdr;
 			struct vfio_region_sparse_mmap_area areas[2];
@@ -2808,6 +2830,10 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
 	unsigned long minsz;
 
+	/* Never signal a guest reset/teardown on a quarantined/stale mdev: the
+	 * mdev owns no objects in the current GSP session and must fail fast. */
+	if (cmd == VFIO_DEVICE_RESET && mdev_hw_path_blocked(m))
+		return -EIO;
 	if (cmd == VFIO_DEVICE_GET_INFO) {
 		struct vfio_device_info info;
 		minsz = offsetofend(struct vfio_device_info, num_irqs);
@@ -2926,7 +2952,8 @@ static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 		return false;
 
 	spin_lock_irqsave(&d->pf_stop_lock, flags);
-	if (d->pf_stop_state == VGPU_PF_STOP_CONFIRMED) {
+	if (d->pf_stop_state == VGPU_PF_STOP_CONFIRMED ||
+	    d->pf_stop_state == VGPU_PF_STOP_RECOVERING) {
 		spin_unlock_irqrestore(&d->pf_stop_lock, flags);
 		return true;
 	}
@@ -2935,6 +2962,9 @@ static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 		return false;
 	}
 	if (d->pf_stop_state == VGPU_PF_STOP_RUNNING) {
+		/* Re-arm the completion for THIS stop before publishing IN_PROGRESS;
+		 * waiters only wait when they observe IN_PROGRESS under this lock. */
+		reinit_completion(&d->pf_stop_done);
 		d->pf_stop_state = VGPU_PF_STOP_IN_PROGRESS;
 		WRITE_ONCE(d->pf_fatal_reset, true);
 		is_leader = true;
@@ -2942,8 +2972,13 @@ static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 	spin_unlock_irqrestore(&d->pf_stop_lock, flags);
 
 	if (!is_leader) {
+		u32 st_after;
+
 		wait_for_completion(&d->pf_stop_done);
-		return READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_CONFIRMED;
+		st_after = READ_ONCE(d->pf_stop_state);
+		return st_after == VGPU_PF_STOP_CONFIRMED ||
+		       st_after == VGPU_PF_STOP_RECOVERING ||
+		       st_after == VGPU_PF_STOP_RUNNING;
 	}
 
 	{
@@ -2988,6 +3023,102 @@ static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 	}
 }
 
+/* Release VFIO pins / DMA mappings for a stale pre-recovery mdev without any
+ * HW access: its old GSP session was confirmed stopped+reset and the rebuilt
+ * session never referenced these buffers. */
+static void mdev_stale_dma_unmap_release(struct vgpu_rs_mdev *m, u64 iova, u64 end)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	struct vgpu_pin_entry *pe;
+	struct vgpu_meta_pin_entry *me;
+	struct vgpu_run_entry *re;
+
+	mutex_lock(&m->unmap_lock);
+	mutex_lock(&m->chan_lock);
+	mutex_lock(&m->pt_lock);
+	mutex_lock(&m->pin_lock);
+	m->unmap_inval_lo = iova;
+	m->unmap_inval_hi = end;
+	m->unmap_inval_active = true;
+
+	for (pe = mdev_pin_rb_first_overlap_locked(m, iova, end); pe != NULL; ) {
+		struct rb_node *next = rb_next(&pe->rb);
+		if (pe->iova >= end)
+			break;
+		rb_erase(&pe->rb, &m->pin_rb);
+		hlist_del(&pe->hnode);
+		list_del(&pe->lnode);
+		dma_unmap_page(&d->pdev->dev, pe->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		mdev_release_drv_dma_pin(pe->page);
+		vfio_unpin_pages(&m->vdev, pe->iova, 1);
+		kfree(pe);
+		if (m->pin_count > 0u)
+			m->pin_count--;
+		pe = next ? rb_entry(next, struct vgpu_pin_entry, rb) : NULL;
+	}
+	for (re = mdev_run_rb_first_overlap_locked(m, iova, end); re != NULL; ) {
+		struct rb_node *next = rb_next(&re->rb);
+		u32 off = 0;
+
+		if (re->iova >= end)
+			break;
+		rb_erase(&re->rb, &m->run_rb);
+		if (re->is_var_run) {
+			list_del(&re->vnode);
+			if (m->var_run_count > 0u)
+				m->var_run_count--;
+		} else {
+			hlist_del(&re->hnode);
+		}
+		list_del(&re->lnode);
+		dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
+		sg_free_table(&re->sgt);
+		if (re->pages && re->npages > 0u)
+			mdev_release_drv_dma_pins(re->pages, re->npages);
+		while (off < re->npages) {
+			u32 step = min_t(u32, re->npages - off, 512u);
+			vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+			off += step;
+		}
+		kvfree(re->pages);
+		kfree(re);
+		if (m->run_count > 0u)
+			m->run_count--;
+		re = next ? rb_entry(next, struct vgpu_run_entry, rb) : NULL;
+	}
+	me = mdev_meta_pin_rb_first_overlap_locked(m, iova, end);
+	if (me) {
+		struct vgpu_pt_node *pt;
+		list_for_each_entry(pt, &m->pt_list, lnode) {
+			if (pt->meta_pin &&
+			    pt->meta_pin->iova >= iova && pt->meta_pin->iova < end) {
+				pt->meta_pin = NULL;
+				pt->hash_valid = false;
+				pt->vas_clean = false;
+			}
+		}
+		for (; me != NULL; ) {
+			struct rb_node *next = rb_next(&me->rb);
+			if (me->iova >= end)
+				break;
+			rb_erase(&me->rb, &m->meta_pin_rb);
+			hlist_del(&me->hnode);
+			list_del(&me->lnode);
+			vfio_unpin_pages(&m->vdev, me->iova, 1);
+			kfree(me);
+			if (m->meta_pin_count > 0u)
+				m->meta_pin_count--;
+			me = next ? rb_entry(next, struct vgpu_meta_pin_entry, rb) : NULL;
+		}
+	}
+	m->unmap_inval_active = false;
+	mutex_unlock(&m->pin_lock);
+	mutex_unlock(&m->pt_lock);
+	mutex_unlock(&m->chan_lock);
+	mutex_unlock(&m->unmap_lock);
+	wake_up_all(&m->alloc_wq);
+}
+
 static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 {
 	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
@@ -3006,6 +3137,10 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	if (!length || iova + length < iova)
 		return;
 	end = iova + length;
+	if (mdev_pf_stale(m)) {
+		mdev_stale_dma_unmap_release(m, iova, end);
+		return;
+	}
 	rel_lo = iova;
 	rel_hi = end;
 
@@ -3697,6 +3832,8 @@ static int vgpu_vfio_mmap(struct vfio_device *vdev, struct vm_area_struct *vma)
 	u64 mmap_start = mdev_bar1_mmap_start(m);
 	u64 mmap_end = mdev_bar1_mmap_end(m, d);
 
+	if (mdev_hw_path_blocked(m))
+		return -EIO;
 	if (region == VFIO_PCI_BAR3_REGION_INDEX) {
 		if (!vgpu_bar3_shadow || mdev_is_zero_fb(m) || len == 0)
 			return -EINVAL;
@@ -3851,6 +3988,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 
 	m->mdev = mdev;
 	m->parent = d;
+	m->pf_generation = READ_ONCE(d->pf_generation);
 	m->type_desc = td;
 	spin_lock_init(&m->bar0_lock);
 	spin_lock_init(&m->irq_lock);
@@ -4068,7 +4206,11 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 err_slice:
 	if (m->slice_valid) {
 		mutex_lock(&d->heap_lock);
-		vgpu_fbheap_release_slice(d->fbheap, &m->slice, 1);
+		/* If PF recovery already replaced/freed the old heap, or this mdev
+		 * is stale, its slice died with the old session — never release it
+		 * into the rebuilt FbHeap. */
+		if (d->fbheap && !mdev_pf_stale(m))
+			vgpu_fbheap_release_slice(d->fbheap, &m->slice, 1);
 		mutex_unlock(&d->heap_lock);
 		m->slice_valid = false;
 	}
@@ -4092,6 +4234,8 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	if (!m)
 		return;
 	d = m->parent;
+	{
+	bool stale = mdev_pf_stale(m);
 
 	if (m->vfio_registered) {
 		vfio_unregister_group_dev(&m->vdev);
@@ -4119,7 +4263,12 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	mdev_quiesce_and_unpin(m, false);
 	mdev_clear_irqs(m);
 
-	if (dev_is_zero_fb(d)) {
+	if (stale) {
+		/* Pre-recovery mdev: its slice belonged to the old FbHeap/session
+		 * and was already scrubbed by the fresh M4 boot. NEVER release it
+		 * into the rebuilt FbHeap and NEVER touch HW here. */
+		m->slice_valid = false;
+	} else if (dev_is_zero_fb(d)) {
 		/* 0FB unified-sysmem GPU: all guest RAM pins were already unpinned by
 		 * mdev_quiesce_and_unpin() (SysUnpinned); no discrete VRAM slice to scrub. */
 		mutex_lock(&m->chan_lock);
@@ -4190,11 +4339,23 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	/* Only release vm_id and bar1_slot AFTER ReleaseMachine reaches Reusable (Astra Finding #5). */
 	mutex_lock(&m->chan_lock);
 	{
-		bool reusable = !m->teardown_quarantined &&
+		bool reusable = !stale && !m->teardown_quarantined &&
 				(!m->rel_fsm || vgpu_release_is_reusable(m->rel_fsm) == 1u);
 		mutex_unlock(&m->chan_lock);
 		vgpu_fault_note_vm_reusable(m->vm_id, reusable);
-		if (reusable) {
+		if (stale) {
+			/* The old mdev's vm_id/bar1 slot were reserved across recovery
+			 * so the new session never reused them while old VMAs/paths may
+			 * still exist. Now that users are drained, free both for reuse. */
+			mutex_lock(&d->mdev_lock);
+			if (m->vm_id >= 1u && m->vm_id <= VGPU_MDEV_MAX_VMS)
+				clear_bit(m->vm_id - 1u, &d->vm_id_bitmap);
+			if (m->bar1_slot < VGPU_MDEV_BAR1_MAX_SLOTS_CAP)
+				clear_bit(m->bar1_slot, &d->bar1_slot_bitmap);
+			mutex_unlock(&d->mdev_lock);
+			pr_info("vgpu_rs[vm%u]: removed stale pre-recovery mdev; released reserved vm_id and bar1_slot %u\n",
+				m->vm_id, m->bar1_slot);
+		} else if (reusable) {
 			mutex_lock(&d->mdev_lock);
 			if (m->vm_id >= 1u && m->vm_id <= VGPU_MDEV_MAX_VMS)
 				clear_bit(m->vm_id - 1u, &d->vm_id_bitmap);
@@ -4222,6 +4383,7 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 
 	pr_info("vgpu_rs[vm%u]: removed mdev %s cleanly\n", m->vm_id, dev_name(&mdev->dev));
 	vfio_put_device(&m->vdev);
+	}
 }
 
 static struct mdev_driver vgpu_rs_mdev_driver = {
@@ -4307,22 +4469,77 @@ static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
 }
 #endif
 
-int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
+static void vgpu_rs_mdev_configure_types(struct vgpu_rs_dev *d);
+
+#ifdef VGPU_FAULT_TEST
+static bool mdev_test_trigger_pf_stop(void *ctx)
 {
-	int rc;
+	struct vgpu_rs_dev *d = ctx;
 
-	/* Fail closed unless a single PF with a validated profile is active. */
-	if (!d || !d->chip_detected ||
-	    (d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
-	     d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
-	     d->chip.profile_id != VGPU_PROFILE_AD102_RTX4090 &&
-	     d->chip.profile_id != VGPU_PROFILE_GB202_RTX5090 &&
-	     d->chip.profile_id != VGPU_PROFILE_GB10_DGX_SPARK))
-		return -EOPNOTSUPP;
-	if (g_mdev_parent_dev != NULL)
-		return -EBUSY;
+	if (!d)
+		return false;
+	return mdev_wait_or_run_pf_stop(d);
+}
+#endif
 
-	g_mdev_parent_dev = d;
+/* Rebuild vm_id / BAR1-slot reservations for all mdevs that survived a
+ * confirmed PF stop (they become permanently stale via pf_generation), so
+ * new mdevs never reuse a slot/ID still reachable by a stale VM's old VFIO
+ * mappings. All surviving mdevs are forced quarantined and lose slice_valid
+ * so their removal can never release a stale slice into the rebuilt FbHeap. */
+void vgpu_rs_mdev_pf_begin_recovery(struct vgpu_rs_dev *d)
+{
+	struct vgpu_rs_mdev *m;
+	unsigned long vm_bm = 0, slot_bm = 0;
+	u32 cnt = 0;
+
+	if (!d)
+		return;
+	mutex_lock(&d->mdev_lock);
+	list_for_each_entry(m, &d->mdev_list, list) {
+		if (m->vm_id >= 1u && m->vm_id <= VGPU_MDEV_MAX_VMS)
+			__set_bit(m->vm_id - 1u, &vm_bm);
+		if (m->bar1_slot < VGPU_MDEV_BAR1_MAX_SLOTS_CAP)
+			__set_bit(m->bar1_slot, &slot_bm);
+		mutex_lock(&m->chan_lock);
+		if (m->rel_fsm)
+			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+		m->teardown_quarantined = true;
+		m->slice_valid = false;
+		mutex_unlock(&m->chan_lock);
+		cnt++;
+	}
+	d->vm_id_bitmap = vm_bm;
+	d->bar1_slot_bitmap = slot_bm;
+	mutex_unlock(&d->mdev_lock);
+	pr_info("vgpu_rs: PF auto-recovery quarantined %u stale mdev(s); reserved vm_id_bitmap=0x%lx bar1_slot_bitmap=0x%lx generation=%llu\n",
+		cnt, d->vm_id_bitmap, d->bar1_slot_bitmap, d->pf_generation);
+}
+
+/* Recovery re-init of the mdev layer: the mdev parent/driver remain
+ * registered across PF recovery and old mdevs stay in d->mdev_list; only the
+ * per-session type capacities, globals and physical BAR1 layout are rebuilt
+ * against the fresh GSP/M4 session. */
+int vgpu_rs_mdev_reinit(struct vgpu_rs_dev *d)
+{
+	if (!d || !d->chip_detected || !d->mdev_parent_registered ||
+	    !d->mdev_driver_registered || g_mdev_parent_dev != d)
+		return -EINVAL;
+
+	vgpu_rs_mdev_configure_types(d);
+	vgpu_rs_mdev_reset_session_globals(d);
+	if (!dev_is_zero_fb(d))
+		vgpu_hw_bar1_init(d);
+	pr_info("vgpu_rs: M6 VFIO-mdev parent retained across PF recovery on %s (chip=%s types: 1g x%u, 2g x%u, 4g x%u, 8g x%u; max %u VMs)\n",
+		pci_name(d->pdev), vgpu_chip_die_name(d->chip.chip_id),
+		g_mdev_types[0].max_instances, g_mdev_types[1].max_instances,
+		g_mdev_types[2].max_instances, g_mdev_types[3].max_instances,
+		VGPU_MDEV_MAX_VMS);
+	return 0;
+}
+
+static void vgpu_rs_mdev_configure_types(struct vgpu_rs_dev *d)
+{
 	if (d->chip.profile_id == VGPU_PROFILE_GB10_DGX_SPARK) {
 		g_mdev_types[0].mtype.pretty_name = "DGX Spark GB10 Unified vGPU 0FB (Verus-verified)";
 		g_mdev_types[0].vram_bytes = 0ULL;
@@ -4418,16 +4635,26 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 				(u32)min_t(u64, VGPU_FBHEAP_MAX_SLICES, cnt);
 		}
 	}
-	mutex_lock(&g_singleton_lock);
-	memset(&g_sgl_0afe, 0, sizeof(g_sgl_0afe));
-	memset(&g_sgl_0a9f, 0, sizeof(g_sgl_0a9f));
-	mutex_unlock(&g_singleton_lock);
-	mutex_lock(&g_golden_lock);
-	g_golden_ctx_done = false;
-	g_golden_quarantined = false;
-	g_golden_owner_vm_id = 0;
-	memset(g_golden_bufs, 0, sizeof(g_golden_bufs));
-	mutex_unlock(&g_golden_lock);
+}
+
+int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
+{
+	int rc;
+
+	/* Fail closed unless a single PF with a validated profile is active. */
+	if (!d || !d->chip_detected ||
+	    (d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
+	     d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
+	     d->chip.profile_id != VGPU_PROFILE_AD102_RTX4090 &&
+	     d->chip.profile_id != VGPU_PROFILE_GB202_RTX5090 &&
+	     d->chip.profile_id != VGPU_PROFILE_GB10_DGX_SPARK))
+		return -EOPNOTSUPP;
+	if (g_mdev_parent_dev != NULL)
+		return -EBUSY;
+
+	g_mdev_parent_dev = d;
+	vgpu_rs_mdev_configure_types(d);
+	vgpu_rs_mdev_reset_session_globals(d);
 	INIT_LIST_HEAD(&d->mdev_list);
 	mutex_init(&d->mdev_lock);
 
@@ -4456,6 +4683,7 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	d->mdev_parent_registered = true;
 #ifdef VGPU_FAULT_TEST
 	vgpu_fault_test_set_reclaim_cb(mdev_test_reclaim_suppressed_quarantine, d);
+	vgpu_fault_test_set_pf_stop_cb(mdev_test_trigger_pf_stop, d);
 #endif
 	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (chip=%s types: 1g x%u, 2g x%u, 4g x%u, 8g x%u; max %u VMs)\n",
 		pci_name(d->pdev), vgpu_chip_die_name(d->chip.chip_id),
@@ -4470,6 +4698,7 @@ void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d)
 	if (!d)
 		return;
 	vgpu_fault_test_set_reclaim_cb(NULL, NULL);
+	vgpu_fault_test_set_pf_stop_cb(NULL, NULL);
 	/* Unregister mdev parent & driver FIRST so all mdev users drain.
 	 * Golden DMA disposal is deferred to vgpu_rs_mdev_release_golden() AFTER
 	 * run_teardown_if_needed() confirms WPR2_HI==0 & GSP halt (Astra R4 #11). */

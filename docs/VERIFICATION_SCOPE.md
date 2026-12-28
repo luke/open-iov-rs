@@ -77,6 +77,7 @@ Issue #44 closed the earlier self-audit spec/wiring gaps (`submission.rs`, `gmmu
 1. **Unverified `kmod/` C (`22.3k` LoC) & `hw/` Rust (`24.0k` LoC):** Concurrency/locking, VFIO pinning/unmap, DMA/PRAMIN/BAR1 trapping, GB10 0FB VAS fast-verify, and the full page-table walk/mirror loops in `hw/src/mdev_mmu.rs` and `hw/src/mdev_rpc.rs` remain outside formal verification.
 2. **Spec-mirroring policy tables:** All `core/src/` specs use `open spec fn`, and policy classifiers in `allowlist.rs`, `arch.rs`, and `kind.rs` largely mirror their implementation `match` arms—meaning they prove consistency against the written table and fail-closed defaults, not that the table matches undocumented NVIDIA hardware semantics.
 3. **Uncovered non-TCB FFI wrappers:** `boot_ffi.rs` (`40` host-boot/firmware staging symbols), `vgpu_guest_bar0_*` (`11`), and `vgpu_rm_*` (`6`) are covered by Rust unit/sim tests and live hardware tests rather than Kani.
+4. **In-kernel PF auto-recovery (`auto_recover`, default enabled):** The workqueue-driven GSP/M4 rebuild after a confirmed emergency PF stop+reset reuses the same C/FFI boot path as probe and is validated by static review/live tests rather than a formal proof; old mdevs remain permanently quarantined (`pf_generation` mismatch + `teardown_quarantined`) and guests owning them must be stopped/recreated with a fresh mdev while the module stays loaded.
 
 ---
 

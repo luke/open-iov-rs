@@ -636,7 +636,7 @@ static int guest_post_split_response(struct vgpu_rs_mdev *m,
 
 bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 {
-	struct vgpu_rs_dev *d = m->parent;
+	struct vgpu_rs_dev *d;
 	u32 *snap;
 	bool all_ok = true;
 	bool freed_any_root = false;
@@ -644,6 +644,12 @@ bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 	bool root_ambig = false;
 	u32 i;
 
+	if (!m || !m->parent)
+		return false;
+	/* A stale pre-recovery mdev owns no objects in the rebuilt GSP session. */
+	if (mdev_pf_stale(m))
+		return false;
+	d = m->parent;
 	snap = kcalloc(ARRAY_SIZE(m->root_clients), sizeof(u32), GFP_KERNEL);
 	if (!snap)
 		return false;
@@ -772,7 +778,11 @@ static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stop
 			dma_free_coherent(&d->pdev->dev, g_golden_bufs[gk].pf_sz,
 					  g_golden_bufs[gk].pf_cpu,
 					  g_golden_bufs[gk].pf_dma);
-		if (g_golden_bufs[gk].pf_vram_pa && g_golden_bufs[gk].pf_sz && d)
+		/* During PF recovery the whole usable VRAM (including the old
+		 * golden pool) is re-scrubbed by the fresh M4 boot anyway; avoid
+		 * touching MMIO/VRAM before the reset device is verified clean. */
+		if (g_golden_bufs[gk].pf_vram_pa && g_golden_bufs[gk].pf_sz && d &&
+		    !vgpu_rs_pf_recovery_ctx(d))
 			(void)vgpu_rs_phys_vram_zero(d, g_golden_bufs[gk].pf_vram_pa,
 						     g_golden_bufs[gk].pf_sz);
 		memset(&g_golden_bufs[gk], 0, sizeof(g_golden_bufs[gk]));
@@ -785,7 +795,7 @@ static bool mdev_rpc_dispatch_allowed(struct vgpu_rs_mdev *m)
 {
 	bool ok;
 
-	if (READ_ONCE(m->parent->pf_fatal_reset))
+	if (READ_ONCE(m->parent->pf_fatal_reset) || mdev_pf_stale(m))
 		return false;
 	mutex_lock(&m->chan_lock);
 	ok = !m->teardown_quarantined &&
@@ -820,6 +830,7 @@ static bool guest_track_root_client(struct vgpu_rs_mdev *m, u32 host_client)
 	 * admission-closed so teardown/escalation never misses a concurrent root (Astra R9 #10). */
 	mutex_lock(&m->chan_lock);
 	if (m->teardown_quarantined || READ_ONCE(m->parent->pf_fatal_reset) ||
+	    mdev_pf_stale(m) ||
 	    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE)) {
 		mutex_unlock(&m->chan_lock);
 		return false;
@@ -991,7 +1002,8 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 	 * after an earlier fn=47 (UNLOADING_GUEST_DRIVER) revoked BAR1, provided
 	 * teardown is not quarantined (required for clean reload / consecutive
 	 * nvidia-smi on GB202 where early BAR1 writes precede UPDATE_BAR_PDE). */
-	if (!m->teardown_quarantined && !READ_ONCE(m->parent->pf_fatal_reset)) {
+	if (!m->teardown_quarantined && !mdev_pf_stale(m) &&
+	    !READ_ONCE(m->parent->pf_fatal_reset)) {
 		unsigned long rflags, sflags;
 		spin_lock_irqsave(&m->bar_root_lock, rflags);
 		m->bar1_revoked = false;
@@ -3717,7 +3729,8 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 			int inj;
 
 			if (!vm || vm->parent != d || !READ_ONCE(vm->queue_linked) ||
-			    !vm->bar0_model || atomic_read(&vm->doorbell_seen) == 0)
+			    !vm->bar0_model || atomic_read(&vm->doorbell_seen) == 0 ||
+			    mdev_hw_path_blocked(vm))
 				continue;
 			spin_lock_irqsave(&vm->bar0_lock, bflags);
 			inj = vgpu_guest_bar0_raise_nonstall(vm->bar0_model, l0, l1);
@@ -3879,5 +3892,25 @@ void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean)
 		if (g_golden_quarantined)
 			pr_err("vgpu_rs: GSP teardown failed/incomplete — retaining firmware-visible PF golden DMA to prevent UAF\n");
 	}
+	mutex_unlock(&g_golden_lock);
+}
+
+/* Reset all PF-global mdev session caches (singleton slots, golden context
+ * buffers/flags/owner) for a fresh GSP/M4 session. Only called at initial M4
+ * init or after a confirmed PF stop (hardware reset => force release is safe). */
+void vgpu_rs_mdev_reset_session_globals(struct vgpu_rs_dev *d)
+{
+	if (!d)
+		return;
+	mutex_lock(&g_singleton_lock);
+	memset(&g_sgl_0afe, 0, sizeof(g_sgl_0afe));
+	memset(&g_sgl_0a9f, 0, sizeof(g_sgl_0a9f));
+	mutex_unlock(&g_singleton_lock);
+
+	mutex_lock(&g_golden_lock);
+	mdev_golden_reset_unlocked(d, true);
+	g_golden_ctx_done = false;
+	g_golden_quarantined = false;
+	g_golden_owner_vm_id = 0u;
 	mutex_unlock(&g_golden_lock);
 }

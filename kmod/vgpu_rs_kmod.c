@@ -30,6 +30,7 @@
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/vgaarb.h>
@@ -60,6 +61,15 @@ MODULE_PARM_DESC(boot_gsp, "Boot real GSP-RM to INIT_DONE (default 0: read-only 
 
 static bool rebar_bar1 = true;
 module_param(rebar_bar1, bool, 0444);
+
+#ifdef VGPU_FAULT_TEST
+/* Test-only build keeps the legacy single-shot behavior unless explicitly enabled. */
+static bool auto_recover;
+#else
+static bool auto_recover = true;
+#endif
+module_param(auto_recover, bool, 0444);
+MODULE_PARM_DESC(auto_recover, "Automatically rebuild the GSP/M4 PF session after a confirmed emergency PF stop+reset (default 1)");
 
 /* PCIe ASPM L1 exit latency is ~200-250us on GA106: every isolated host GPU
  * BAR0/PRAMIN access after an idle gap stalls for that long. Guest VRAM page
@@ -120,6 +130,7 @@ MODULE_PARM_DESC(bar3_shadow, "Map BAR3 through host-RAM shadow via VFIO sparse 
 
 static bool gb10_clk_boost = true;
 module_param(gb10_clk_boost, bool, 0444);
+
 MODULE_PARM_DESC(gb10_clk_boost, "Boost GB20B SoC GPC/SYS/UPROC/NVD clocks & ICC bandwidth to Fmax on claim (default 1)");
 MODULE_PARM_DESC(rebar_bar1, "Resize PF BAR1 via native PCIe ReBAR (8 GiB -> 4 GiB fallback) for 24x256 MiB EPT BAR1 (default 1)");
 
@@ -983,8 +994,10 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 	gb10_clks_release(d);
 	gb10_sysheap_free(d);
 
+	mutex_lock(&d->heap_lock);
 	kvfree(d->fbheap);
 	d->fbheap = NULL;
+	mutex_unlock(&d->heap_lock);
 	kvfree(d->hmap);
 	d->hmap = NULL;
 	kvfree(d->tmap);
@@ -1603,6 +1616,11 @@ static void kmod_init_boot_ops(struct vgpu_rs_dev *d,
 	qops->poll_status = kmod_queue_poll_status;
 }
 
+bool vgpu_rs_pf_recovery_ctx(struct vgpu_rs_dev *d)
+{
+	return d && READ_ONCE(d->pf_recovery_task) == current;
+}
+
 static int alloc_log_chunk(struct pci_dev *pdev, struct dma_chunk *c, bool contig)
 {
 	int rc = chunk_alloc(pdev, c, VGPU_LOG_PAGES, contig);
@@ -1646,13 +1664,15 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	size_t rlen = 0;
 	int32_t rc;
 
-	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset) ||
+	if (!d || !d->gsp_booted ||
+	    (READ_ONCE(d->pf_fatal_reset) && !vgpu_rs_pf_recovery_ctx(d)) ||
 	    !d->rpc_tx_buf || !d->rpc_rx_buf)
 		return -ENODEV;
 	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 
 	mutex_lock(&d->rpc_lock);
-	if (READ_ONCE(d->pf_fatal_reset) || !d->gsp_booted) {
+	if (!d->gsp_booted ||
+	    (READ_ONCE(d->pf_fatal_reset) && !vgpu_rs_pf_recovery_ctx(d))) {
 		mutex_unlock(&d->rpc_lock);
 		return -ENODEV;
 	}
@@ -1688,8 +1708,17 @@ int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 	struct vgpu_queue_ops qops;
 	int rc;
 
+	if (!d || !d->gsp_booted ||
+	    (READ_ONCE(d->pf_fatal_reset) && !vgpu_rs_pf_recovery_ctx(d)) ||
+	    !d->rpc_tx_buf || !d->rpc_rx_buf)
+		return -ENODEV;
 	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 	mutex_lock(&d->rpc_lock);
+	if (!d->gsp_booted ||
+	    (READ_ONCE(d->pf_fatal_reset) && !vgpu_rs_pf_recovery_ctx(d))) {
+		mutex_unlock(&d->rpc_lock);
+		return -ENODEV;
+	}
 	if (vgpu_ptc_rpc_inval)
 		ptc_invalidate_all(d);
 	rc = vgpu_rm_alloc_host_client(&d->boot, &mmio, &clk, &qops,
@@ -1710,11 +1739,13 @@ int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 	struct vgpu_queue_ops qops;
 	int rc;
 
-	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset))
+	if (!d || !d->gsp_booted ||
+	    (READ_ONCE(d->pf_fatal_reset) && !vgpu_rs_pf_recovery_ctx(d)))
 		return -ENODEV;
 	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 	mutex_lock(&d->rpc_lock);
-	if (READ_ONCE(d->pf_fatal_reset) || !d->gsp_booted) {
+	if (!d->gsp_booted ||
+	    (READ_ONCE(d->pf_fatal_reset) && !vgpu_rs_pf_recovery_ctx(d))) {
 		mutex_unlock(&d->rpc_lock);
 		return -ENODEV;
 	}
@@ -1730,16 +1761,23 @@ int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 	return rc;
 }
 
+static void vgpu_rs_pf_recover_work(struct work_struct *work);
+
 /* Catastrophic hardware-backed DMA-stop escalation (Astra R9/R10 #10 & #11):
  * Called by the single PF stop leader after all siblings are quarantined & drained.
  * Disables PCIe Bus Master Enable, waits for PCI_EXP_DEVSTA_TRPND, executes PCIe
  * function reset, and records confirmed vs failed stop in d->pf_stop_state BEFORE
  * waking waiting siblings via d->pf_stop_done. On failure, sets d->boot_leaked=true
- * and leaves golden/boot staging protected (never authorizes forced #11 release). */
+ * and leaves golden/boot staging protected (never authorizes forced #11 release).
+ * On confirmed stop with auto_recover enabled, transitions to RECOVERING, bumps
+ * pf_generation (making all old mdevs permanently stale) and queues the bounded
+ * GSP/M4 rebuild worker. */
 bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_siblings_drained)
 {
 	int trpnd_ok, rst_rc;
 	bool confirmed;
+	bool scheduled = false;
+	bool recovery_failed = false;
 	unsigned long flags;
 
 	if (!d || !d->pdev)
@@ -1755,6 +1793,20 @@ bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_sibling
 	if (confirmed) {
 		d->gsp_booted = false;
 		d->pf_stop_state = VGPU_PF_STOP_CONFIRMED;
+		d->pf_stop_generation++;
+		if (auto_recover && d->pf_recover_work_init && !d->pf_recover_shutdown) {
+			d->pf_stop_state = VGPU_PF_STOP_RECOVERING;
+			d->pf_generation++;
+			d->pf_recover_attempts = 0;
+			if (queue_delayed_work(system_long_wq,
+					       &d->pf_recover_dwork, 0)) {
+				scheduled = true;
+			} else {
+				d->pf_stop_state = VGPU_PF_STOP_FAILED;
+				d->boot_leaked = true;
+				recovery_failed = true;
+			}
+		}
 	} else {
 		d->boot_leaked = true;
 		d->pf_stop_state = VGPU_PF_STOP_FAILED;
@@ -1764,6 +1816,11 @@ bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_sibling
 	mutex_unlock(&d->rpc_lock);
 	pr_crit("vgpu_rs: EMERGENCY PF PCIe stop+reset finished (drained=%d trpnd_ok=%d rst_rc=%d confirmed=%d)\n",
 		all_siblings_drained ? 1 : 0, trpnd_ok, rst_rc, confirmed ? 1 : 0);
+	if (scheduled)
+		pr_info("vgpu_rs: PF auto-recovery scheduled (generation=%llu stop_generation=%llu)\n",
+			d->pf_generation, d->pf_stop_generation);
+	else if (recovery_failed)
+		pr_err("vgpu_rs: PF auto-recovery could not be queued; marking state FAILED and retaining DMA\n");
 	return confirmed;
 }
 
@@ -1784,6 +1841,7 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 	}
 	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_CONFIRMED || !d->gsp_booted)
 		return 0;
+
 
 	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
 		int32_t frc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
@@ -1904,7 +1962,7 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 }
 
 static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
-			    u64 wpr_nonwpr_hint)
+			    u64 wpr_nonwpr_hint, bool recovery)
 {
 	struct vgpu_mmio_ops mmio;
 	struct vgpu_clock_ops clk;
@@ -1994,7 +2052,7 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 		memset(d->rusd_va, 0, 4096);
 		pr_info("vgpu_rs: M4 GB20B 0FB host GSP-RM + Verus HandleMap/TokenMap READY on %s\n",
 			pci_name(d->pdev));
-		rc = vgpu_rs_mdev_init(d);
+		rc = recovery ? vgpu_rs_mdev_reinit(d) : vgpu_rs_mdev_init(d);
 		if (rc)
 			return rc;
 		return 0;
@@ -2197,7 +2255,11 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 			ktime_ms_delta(ktime_get(), t_start));
 	}
 
-	if (d->chip.profile_id == VGPU_PROFILE_TU102_RTX2080TI ||
+	if (recovery) {
+		rc = vgpu_rs_mdev_reinit(d);
+		if (rc)
+			return rc;
+	} else if (d->chip.profile_id == VGPU_PROFILE_TU102_RTX2080TI ||
 	    d->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 ||
 	    d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090 ||
 	    d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
@@ -2215,7 +2277,7 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 			       const struct firmware *fw_gsp,
 			       const struct firmware *fw_bl,
 			       const struct firmware *fw_fmc,
-			       u64 fb_bytes)
+			       u64 fb_bytes, bool recovery)
 {
 	struct vgpu_mmio_ops mmio;
 	struct vgpu_clock_ops clk;
@@ -2453,7 +2515,7 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
 
 	/* 7. M4: Static info, host client, FB regions, Verus FbHeap! */
-	rc = run_m4_post_init(d, fb_bytes, 0ULL);
+	rc = run_m4_post_init(d, fb_bytes, 0ULL, recovery);
 	if (rc)
 		goto err_hw;
 	return 0;
@@ -2469,7 +2531,8 @@ out_tmp:
 
 static int run_m3_1_gb20b_boot(struct vgpu_rs_dev *d,
 			       const struct firmware *fw_gsp,
-			       const struct firmware *fw_bundle)
+			       const struct firmware *fw_bundle,
+			       bool recovery)
 {
 	struct vgpu_mmio_ops mmio;
 	struct vgpu_clock_ops clk;
@@ -2676,7 +2739,7 @@ static int run_m3_1_gb20b_boot(struct vgpu_rs_dev *d,
 	gb10_clks_boost(d);
 
 	/* 7. M4: Static info, host client, Verus HandleMap/TokenMap (0FB). */
-	rc = run_m4_post_init(d, 0ULL, 0ULL);
+	rc = run_m4_post_init(d, 0ULL, 0ULL, recovery);
 	if (rc)
 		goto err_hw;
 	return 0;
@@ -2721,7 +2784,7 @@ static int run_m3_1_tu102_boot(struct vgpu_rs_dev *d,
 			       const struct firmware *fw_bl,
 			       const struct firmware *fw_load,
 			       const struct firmware *fw_unload,
-			       u64 fb_bytes)
+			       u64 fb_bytes, bool recovery)
 {
 	struct vgpu_mmio_ops mmio;
 	struct vgpu_clock_ops clk;
@@ -2973,7 +3036,7 @@ static int run_m3_1_tu102_boot(struct vgpu_rs_dev *d,
 		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
 
 	/* 11. M4: Live host RM probe + root client + FB region discovery + Verus FbHeap. */
-	rc = run_m4_post_init(d, fb_bytes, wpr.non_wpr_heap_offset);
+	rc = run_m4_post_init(d, fb_bytes, wpr.non_wpr_heap_offset, recovery);
 	if (rc)
 		goto err_hw;
 	return 0;
@@ -2993,7 +3056,7 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 			      const struct firmware *fw_bl,
 			      const struct firmware *fw_load,
 			      const struct firmware *fw_unload,
-			      u64 fb_bytes)
+			      u64 fb_bytes, bool recovery)
 {
 	struct vgpu_mmio_ops mmio;
 	struct vgpu_clock_ops clk;
@@ -3252,7 +3315,7 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
 
 	/* 11. M4: Live host RM probe + root client + FB region discovery + Verus FbHeap. */
-	rc = run_m4_post_init(d, fb_bytes, wpr.non_wpr_heap_offset);
+	rc = run_m4_post_init(d, fb_bytes, wpr.non_wpr_heap_offset, recovery);
 	if (rc)
 		goto err_hw;
 	return 0;
@@ -3266,6 +3329,398 @@ out_tmp:
 	free_boot_staging(d);
 	return rc;
 }
+
+static int vgpu_rs_boot_dispatch(struct vgpu_rs_dev *d,
+				 const struct firmware *fw_gsp,
+				 const struct firmware *fw_bl,
+				 const struct firmware *fw_load,
+				 const struct firmware *fw_unload,
+				 const struct firmware *fw_fmc,
+				 u64 fb_bytes, bool recovery)
+{
+	if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_SEC2_COT_0FB) {
+		if (!fw_fmc)
+			return -EOPNOTSUPP;
+		return run_m3_1_gb20b_boot(d, fw_gsp, fw_fmc, recovery);
+	}
+	if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_FMC) {
+		if (!fw_fmc)
+			return -EOPNOTSUPP;
+		return run_m3_1_gb202_boot(d, fw_gsp, fw_bl, fw_fmc, fb_bytes, recovery);
+	}
+	if (d->chip.boot_protocol == VGPU_BOOT_PROTO_TURING_GSP) {
+		if (!fw_load || !fw_unload)
+			return -EOPNOTSUPP;
+		return run_m3_1_tu102_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
+					   fb_bytes, recovery);
+	}
+	if (!fw_load || !fw_unload)
+		return -EOPNOTSUPP;
+	return run_m3_1_full_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
+				  fb_bytes, recovery);
+}
+
+/* Free every host allocation / scalar of the old GSP/M4 session AFTER the PF
+ * stop+reset has been confirmed (hardware cannot DMA anymore). Runs in the
+ * recovery worker context so it must not touch d->boot FSM (already re-checked
+ * clean for the fresh session) and must not issue any GSP RPC. */
+static void vgpu_rs_pf_release_old_state(struct vgpu_rs_dev *d)
+{
+	unsigned long flags;
+
+	/* PCI function reset invalidated BAR0 PRAMIN window / WC state and PT cache. */
+	if (d->pramin_wc_timer_init)
+		timer_delete_sync(&d->pramin_wc_timer);
+	spin_lock_irqsave(&d->pramin_lock, flags);
+	d->pramin_win_valid = false;
+	d->pramin_win_cur = 0;
+	d->pramin_posted = false;
+	d->pramin_wc_addr = 0;
+	d->pramin_wc_mask = 0;
+	spin_unlock_irqrestore(&d->pramin_lock, flags);
+	ptc_invalidate_all(d);
+
+	vgpu_rs_mdev_reset_session_globals(d); /* golden force-release (no VRAM zero in recovery ctx) + singletons */
+	vgpu_hw_bar1_fini(d); /* clear old PD1/PD0 entries while device is responsive */
+
+	d->boot_leaked = false;
+	free_boot_staging(d);
+
+	memset(&d->static_info, 0, sizeof(d->static_info));
+	d->static_info_raw_len = 0;
+	memset(&d->fb_regions, 0, sizeof(d->fb_regions));
+	d->host_client = 0;
+	d->host_device = 0;
+	d->host_subdevice = 0;
+	d->fb_bytes = 0;
+	d->usable_base = 0;
+	d->usable_size = 0;
+	d->golden_vram_pa = 0;
+	d->golden_vram_size = 0;
+	d->bar1_vram_pt_pool = 0;
+	d->bar1_vram_pt_pool_size = 0;
+	memset(&d->bar1_layout, 0, sizeof(d->bar1_layout));
+	d->bar1_phys_base = 0;
+	d->bar1_phys_len = 0;
+	d->bar1_hw_ready = false;
+	d->bar1_rebar_mode = false;
+	d->bar1_vram_pd1_pa = 0;
+	d->bar1_vram_pd0_pa = 0;
+	d->bar1_pd1_count = 0;
+	d->bar1_max_slots = 0;
+	d->bar1_pd0_slots = 0;
+	d->bar1_mmap_size = 0;
+	d->gsp_booted = false;
+	d->boot_in_progress = false;
+	d->vbios_len = 0;
+	d->stat_linked = false;
+	d->stat_msg_count = 0;
+	d->stat_entry_off = 0;
+	d->stat_rp = 0;
+	d->rusd_dma = 0;
+	d->flush_sysmem_dma = 0;
+	d->fwsec_frts_size = 0;
+	d->fwsec_frts_dma = 0;
+	memset(&d->fwsec_frts_brom, 0, sizeof(d->fwsec_frts_brom));
+	d->fwsec_sb_size = 0;
+	d->fwsec_sb_dma = 0;
+	memset(&d->fwsec_sb_brom, 0, sizeof(d->fwsec_sb_brom));
+	d->booter_load_size = 0;
+	d->booter_load_dma = 0;
+	memset(&d->booter_load_brom, 0, sizeof(d->booter_load_brom));
+	d->booter_unload_size = 0;
+	d->booter_unload_dma = 0;
+	memset(&d->booter_unload_brom, 0, sizeof(d->booter_unload_brom));
+	memset(&d->tu102_fwsec_frts_params, 0, sizeof(d->tu102_fwsec_frts_params));
+	memset(&d->tu102_fwsec_sb_params, 0, sizeof(d->tu102_fwsec_sb_params));
+	memset(&d->tu102_booter_load_params, 0, sizeof(d->tu102_booter_load_params));
+	memset(&d->tu102_booter_unload_params, 0, sizeof(d->tu102_booter_unload_params));
+	memset(&d->gb10_sysheap_sgt, 0, sizeof(d->gb10_sysheap_sgt));
+}
+
+static int vgpu_rs_pf_recover_attempt(struct vgpu_rs_dev *d, const char **step_out)
+{
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
+	struct vgpu_chip_fw_paths_v1 fw_paths;
+	const struct firmware *fw_gsp = NULL, *fw_bl = NULL, *fw_load = NULL;
+	const struct firmware *fw_unload = NULL, *fw_fmc = NULL;
+	struct device *fw_dev = NULL;
+	u32 boot0 = 0, lmr, fb_mb, i;
+	u64 fb_bytes;
+	int rc;
+
+	*step_out = "start";
+	if (vgpu_fault_consume(0u, 0ULL, VGPU_FAULT_PF_RECOVERY_FAIL)) {
+		*step_out = "recovery_injected_failure";
+		return -EIO;
+	}
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
+	/* A confirmed PCI function reset can return before WPR2_HI/RISC-V
+	 * ACTIVE_STAT visibly clear (observed ~1 s settle on GA106); poll/fail
+	 * closed on a fresh clean-board check before any boot or DMA staging. */
+	*step_out = "check_clean";
+	for (i = 0; i < 30u; i++) {
+		rc = vgpu_boot_init_profile(&d->boot, d->chip.profile_id);
+		if (rc != VGPU_OK) {
+			*step_out = "boot_init";
+			return rc;
+		}
+		rc = vgpu_boot_check_clean(&d->boot, &mmio, &boot0);
+		if (rc == VGPU_OK)
+			break;
+		if (rc != VGPU_ERR_DIRTY_BOARD)
+			return rc;
+		msleep(100);
+	}
+	if (rc != VGPU_OK)
+		return rc;
+	if (i > 0u)
+		pr_info("vgpu_rs: PF auto-recovery check_clean passed after %u ms reset settle\n",
+			i * 100u);
+
+	pci_set_master(d->pdev);
+
+	*step_out = "release_old_state";
+	vgpu_rs_pf_release_old_state(d);
+
+	*step_out = "fb_size";
+	lmr = d->chip.reg_local_memory_range ?
+	      kmod_mmio_read32(d, d->chip.reg_local_memory_range) : 0;
+	fb_mb = d->chip.reg_usable_fb_size_mb ?
+		kmod_mmio_read32(d, d->chip.reg_usable_fb_size_mb) : 0;
+	if (fb_mb == 0 && d->chip.reg_local_memory_range != 0)
+		fb_bytes = vgpu_decode_local_memory_range(lmr);
+	else
+		fb_bytes = (u64)fb_mb << 20;
+	if (!fb_bytes && d->chip.memory_model != VGPU_MEM_MODEL_UNIFIED_0FB) {
+		*step_out = "fb_size_invalid";
+		return -EINVAL;
+	}
+
+	*step_out = "fw_paths";
+	memset(&fw_paths, 0, sizeof(fw_paths));
+	rc = vgpu_chip_fw_paths_v1(d->chip.fw_manifest_id, &fw_paths);
+	if (rc != VGPU_OK)
+		return rc;
+
+	*step_out = "fw_dev";
+	fw_dev = root_device_register("vgpu_rs_fw");
+	if (IS_ERR(fw_dev)) {
+		rc = PTR_ERR(fw_dev);
+		fw_dev = NULL;
+		return rc;
+	}
+	*step_out = "request_firmware_gsp";
+	rc = request_firmware(&fw_gsp, fw_paths.gsp, fw_dev);
+	if (rc)
+		goto out_fw;
+	*step_out = "request_firmware_bl";
+	rc = request_firmware(&fw_bl, fw_paths.bootloader, fw_dev);
+	if (rc)
+		goto out_fw;
+	if (fw_paths.has_booter_load) {
+		*step_out = "request_firmware_load";
+		rc = request_firmware(&fw_load, fw_paths.booter_load, fw_dev);
+		if (rc)
+			goto out_fw;
+	}
+	if (fw_paths.has_booter_unload) {
+		*step_out = "request_firmware_unload";
+		rc = request_firmware(&fw_unload, fw_paths.booter_unload, fw_dev);
+		if (rc)
+			goto out_fw;
+	}
+	if (fw_paths.has_fmc) {
+		*step_out = "request_firmware_fmc";
+		rc = request_firmware(&fw_fmc, fw_paths.fmc, fw_dev);
+		if (rc)
+			goto out_fw;
+	}
+
+	*step_out = "boot";
+	rc = vgpu_rs_boot_dispatch(d, fw_gsp, fw_bl, fw_load, fw_unload,
+				   fw_fmc, fb_bytes, true);
+	if (rc) {
+		if (d->boot_leaked)
+			*step_out = "boot_teardown_leak";
+		else if (d->gsp_booted)
+			*step_out = "boot_gsp_left_running";
+	}
+
+out_fw:
+	release_firmware(fw_fmc);
+	release_firmware(fw_unload);
+	release_firmware(fw_load);
+	release_firmware(fw_bl);
+	release_firmware(fw_gsp);
+	if (fw_dev)
+		root_device_unregister(fw_dev);
+	return rc;
+}
+
+#define VGPU_PF_RECOVER_MAX_ATTEMPTS 3u
+
+static void vgpu_rs_pf_recover_work(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct vgpu_rs_dev *d = container_of(dwork, struct vgpu_rs_dev, pf_recover_dwork);
+	const char *step = "start";
+	unsigned long flags;
+	bool shutdown = false, queued = false;
+	u32 attempt, delay_ms;
+	int rc;
+
+	spin_lock_irqsave(&d->pf_stop_lock, flags);
+	if (d->pf_stop_state != VGPU_PF_STOP_RECOVERING || d->pf_recover_shutdown) {
+		spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+		return;
+	}
+	WRITE_ONCE(d->pf_recovery_task, current);
+	attempt = ++d->pf_recover_attempts;
+	spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+
+	if (attempt == 1u) {
+		vgpu_rs_mdev_pf_begin_recovery(d);
+		pr_info("vgpu_rs: PF auto-recovery starting (attempt 1/%u generation=%llu)\n",
+			VGPU_PF_RECOVER_MAX_ATTEMPTS, d->pf_generation);
+		msleep(100);
+	} else {
+		pr_info("vgpu_rs: PF auto-recovery attempt %u/%u starting (generation=%llu)\n",
+			attempt, VGPU_PF_RECOVER_MAX_ATTEMPTS, d->pf_generation);
+	}
+
+	spin_lock_irqsave(&d->pf_stop_lock, flags);
+	if (d->pf_recover_shutdown) {
+		WRITE_ONCE(d->pf_recovery_task, NULL);
+		spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+		pr_info("vgpu_rs: PF auto-recovery aborted by module shutdown before attempt %u\n",
+			attempt);
+		return;
+	}
+	spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+
+	rc = vgpu_rs_pf_recover_attempt(d, &step);
+
+	if (rc == 0) {
+		spin_lock_irqsave(&d->pf_stop_lock, flags);
+		shutdown = d->pf_recover_shutdown;
+		if (!shutdown && d->pf_stop_state == VGPU_PF_STOP_RECOVERING) {
+			d->pf_recover_attempts = 0;
+			WRITE_ONCE(d->pf_fatal_reset, false);
+			smp_wmb();
+			d->pf_stop_state = VGPU_PF_STOP_RUNNING;
+			WRITE_ONCE(d->pf_recovery_task, NULL);
+			spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+			pr_info("vgpu_rs: PF auto-recovery COMPLETE (generation=%llu state=RUNNING; new mdevs allowed)\n",
+				d->pf_generation);
+			return;
+		}
+		spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+		if (shutdown) {
+			int trc;
+
+			pr_info("vgpu_rs: PF auto-recovery interrupted by module shutdown after boot; tearing down fresh GSP\n");
+			trc = run_teardown_if_needed(d);
+			spin_lock_irqsave(&d->pf_stop_lock, flags);
+			if (trc) {
+				d->pf_stop_state = VGPU_PF_STOP_FAILED;
+				d->boot_leaked = true;
+			}
+			WRITE_ONCE(d->pf_recovery_task, NULL);
+			spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+			pr_info("vgpu_rs: PF auto-recovery shutdown teardown rc=%d boot_leaked=%d\n",
+				trc, d->boot_leaked ? 1 : 0);
+		} else {
+			spin_lock_irqsave(&d->pf_stop_lock, flags);
+			WRITE_ONCE(d->pf_recovery_task, NULL);
+			spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+		}
+		return;
+	}
+
+	if (d->boot_leaked || d->gsp_booted) {
+		spin_lock_irqsave(&d->pf_stop_lock, flags);
+		WRITE_ONCE(d->pf_recovery_task, NULL);
+		d->pf_recover_attempts = 0;
+		d->pf_stop_state = VGPU_PF_STOP_FAILED;
+		d->boot_leaked = true;
+		spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+		pr_err("vgpu_rs: PF auto-recovery FAILED at step=%s rc=%d attempt=%u/%u leaked=1; state=FAILED pf_fatal_reset=1 boot_leaked=1 (retaining firmware-visible DMA)\n",
+		       step, rc, attempt, VGPU_PF_RECOVER_MAX_ATTEMPTS);
+		return;
+	}
+	if (attempt >= VGPU_PF_RECOVER_MAX_ATTEMPTS) {
+		spin_lock_irqsave(&d->pf_stop_lock, flags);
+		WRITE_ONCE(d->pf_recovery_task, NULL);
+		d->pf_recover_attempts = 0;
+		d->pf_stop_state = VGPU_PF_STOP_FAILED;
+		d->boot_leaked = true;
+		spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+		pr_err("vgpu_rs: PF auto-recovery FAILED at step=%s rc=%d after %u/%u attempts; state=FAILED pf_fatal_reset=1 boot_leaked=1 (blocked; DMA retained)\n",
+		       step, rc, attempt, VGPU_PF_RECOVER_MAX_ATTEMPTS);
+		return;
+	}
+
+	delay_ms = 1000u << min(attempt - 1u, 2u);
+	spin_lock_irqsave(&d->pf_stop_lock, flags);
+	WRITE_ONCE(d->pf_recovery_task, NULL);
+	shutdown = d->pf_recover_shutdown;
+	if (!shutdown && d->pf_stop_state == VGPU_PF_STOP_RECOVERING) {
+		if (queue_delayed_work(system_long_wq, &d->pf_recover_dwork,
+				       msecs_to_jiffies(delay_ms))) {
+			queued = true;
+		} else {
+			d->pf_recover_attempts = 0;
+			d->pf_stop_state = VGPU_PF_STOP_FAILED;
+			d->boot_leaked = true;
+		}
+	}
+	spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+	if (queued)
+		pr_warn("vgpu_rs: PF auto-recovery attempt %u/%u failed at step=%s rc=%d; retrying in %u ms (state=RECOVERING)\n",
+			attempt, VGPU_PF_RECOVER_MAX_ATTEMPTS, step, rc, delay_ms);
+	else if (shutdown)
+		pr_info("vgpu_rs: PF auto-recovery aborted by module shutdown at step=%s rc=%d\n",
+			step, rc);
+	else
+		pr_err("vgpu_rs: PF auto-recovery FAILED at step=%s rc=%d (retry queue failed); state=FAILED pf_fatal_reset=1 boot_leaked=1\n",
+		       step, rc);
+}
+
+static const char *vgpu_pf_state_name(enum vgpu_pf_stop_state st)
+{
+	switch (st) {
+	case VGPU_PF_STOP_RUNNING:     return "RUNNING";
+	case VGPU_PF_STOP_IN_PROGRESS: return "IN_PROGRESS";
+	case VGPU_PF_STOP_CONFIRMED:   return "CONFIRMED";
+	case VGPU_PF_STOP_FAILED:      return "FAILED";
+	case VGPU_PF_STOP_RECOVERING:  return "RECOVERING";
+	default:                       return "UNKNOWN";
+	}
+}
+
+static ssize_t vgpu_rs_pf_state_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct vgpu_rs_dev *d = g_dev;
+
+	(void)attr;
+	if (!d || dev != &d->pdev->dev)
+		return -ENODEV;
+	return sysfs_emit(buf,
+			  "state=%s pf_fatal_reset=%u auto_recover=%d attempts=%u generation=%llu stop_generation=%llu gsp_booted=%u boot_leaked=%u\n",
+			  vgpu_pf_state_name(READ_ONCE(d->pf_stop_state)),
+			  READ_ONCE(d->pf_fatal_reset) ? 1u : 0u,
+			  auto_recover ? 1 : 0,
+			  READ_ONCE(d->pf_recover_attempts),
+			  (unsigned long long)READ_ONCE(d->pf_generation),
+			  (unsigned long long)READ_ONCE(d->pf_stop_generation),
+			  READ_ONCE(d->gsp_booted) ? 1u : 0u,
+			  READ_ONCE(d->boot_leaked) ? 1u : 0u);
+}
+static DEVICE_ATTR_RO(vgpu_rs_pf_state);
 
 /* -------------------------------------------------------------------------
  * PCI claim / probe / release
@@ -3342,6 +3797,7 @@ static void vgpu_rs_try_rebar_bar1(struct pci_dev *pdev)
 		int order = target_orders[i];
 		resource_size_t want_len = (resource_size_t)1ULL << (order + 20);
 		int rc;
+
 
 		if (cur_len >= want_len)
 			return;
@@ -3598,33 +4054,8 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	}
 
 	if (boot_gsp) {
-		if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_SEC2_COT_0FB) {
-			if (!fw_fmc) {
-				rc = -EOPNOTSUPP;
-				goto out_fw;
-			}
-			rc = run_m3_1_gb20b_boot(d, fw_gsp, fw_fmc);
-		} else if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_FMC) {
-			if (!fw_fmc) {
-				rc = -EOPNOTSUPP;
-				goto out_fw;
-			}
-			rc = run_m3_1_gb202_boot(d, fw_gsp, fw_bl, fw_fmc, fb_bytes);
-		} else if (d->chip.boot_protocol == VGPU_BOOT_PROTO_TURING_GSP) {
-			if (!fw_load || !fw_unload) {
-				rc = -EOPNOTSUPP;
-				goto out_fw;
-			}
-			rc = run_m3_1_tu102_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
-						 fb_bytes);
-		} else {
-			if (!fw_load || !fw_unload) {
-				rc = -EOPNOTSUPP;
-				goto out_fw;
-			}
-			rc = run_m3_1_full_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
-						fb_bytes);
-		}
+		rc = vgpu_rs_boot_dispatch(d, fw_gsp, fw_bl, fw_load, fw_unload,
+					   fw_fmc, fb_bytes, false);
 	} else if (d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB) {
 		pr_info("vgpu_rs: M3.0 GB20B 0FB HARDWARE PROBE PASS on %s (state=%u)\n",
 			pci_name(d->pdev), vgpu_boot_state(&d->boot));
@@ -3650,8 +4081,27 @@ out_fw:
 
 static void cleanup_dev(struct vgpu_rs_dev *d)
 {
+	unsigned long flags;
+
 	if (!d)
 		return;
+	/* Stop/flush any queued or running PF auto-recovery BEFORE touching
+	 * mdev/BAR/GSP state so the worker can never UAF d during teardown. */
+	spin_lock_irqsave(&d->pf_stop_lock, flags);
+	d->pf_recover_shutdown = true;
+	spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+	if (d->pf_recover_work_init) {
+		cancel_delayed_work_sync(&d->pf_recover_dwork);
+		spin_lock_irqsave(&d->pf_stop_lock, flags);
+		WRITE_ONCE(d->pf_recovery_task, NULL);
+		spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+	}
+	if (d->pf_sysfs_created) {
+		device_remove_file(&d->pdev->dev, &dev_attr_vgpu_rs_pf_state);
+		d->pf_sysfs_created = false;
+	}
+	if (d->pdev)
+		(void)vgpu_rs_pramin_flush(d);
 	if (d->pramin_wc_timer_init) {
 		timer_delete_sync(&d->pramin_wc_timer);
 		d->pramin_wc_timer_init = false;
@@ -3740,6 +4190,14 @@ static int __init vgpu_rs_init(void)
 	init_completion(&d->pf_stop_done);
 	init_waitqueue_head(&d->drain_readers_wq);
 	d->pf_stop_state = VGPU_PF_STOP_RUNNING;
+	d->pf_stop_generation = 0;
+	d->pf_generation = 0;
+	d->pf_recover_attempts = 0;
+	d->pf_recover_shutdown = false;
+	d->pf_recovery_task = NULL;
+	d->pf_sysfs_created = false;
+	INIT_DELAYED_WORK(&d->pf_recover_dwork, vgpu_rs_pf_recover_work);
+	d->pf_recover_work_init = true;
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
 	spin_lock_init(&d->pramin_lock);
@@ -3824,6 +4282,11 @@ static int __init vgpu_rs_init(void)
 	}
 
 	g_dev = d;
+	if (device_create_file(&d->pdev->dev, &dev_attr_vgpu_rs_pf_state)) {
+		pr_warn("vgpu_rs: failed to create vgpu_rs_pf_state sysfs attribute\n");
+	} else {
+		d->pf_sysfs_created = true;
+	}
 	(void)vgpu_fault_test_init();
 	return 0;
 }
@@ -3831,8 +4294,6 @@ static int __init vgpu_rs_init(void)
 static void __exit vgpu_rs_exit(void)
 {
 	vgpu_fault_test_exit();
-	if (g_dev)
-		(void)vgpu_rs_pramin_flush(g_dev);
 	cleanup_dev(g_dev);
 	g_dev = NULL;
 	vgpu_rs_mdev_compat_exit();

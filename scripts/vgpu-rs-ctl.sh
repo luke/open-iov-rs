@@ -540,13 +540,19 @@ cmd_status() {
 
     printf '=== vgpu_rs Module ===\n'
     if is_module_loaded; then
-        local refcnt p_bdf p_gsp p_ack
+        local refcnt p_bdf p_gsp p_ack p_auto p_pf
         refcnt="$(cat "/sys/module/${MOD_NAME}/refcnt" 2>/dev/null || printf '?')"
         p_bdf="$(cat "/sys/module/${MOD_NAME}/parameters/bdf" 2>/dev/null || printf '?')"
         p_gsp="$(cat "/sys/module/${MOD_NAME}/parameters/boot_gsp" 2>/dev/null || printf '?')"
         p_ack="$(cat "/sys/module/${MOD_NAME}/parameters/hazard_ack" 2>/dev/null || printf '?')"
+        p_auto="$(cat "/sys/module/${MOD_NAME}/parameters/auto_recover" 2>/dev/null || printf '?')"
         printf 'state=loaded refcnt=%s bdf=%s boot_gsp=%s hazard_ack=%s\n' \
             "${refcnt}" "${p_bdf}" "${p_gsp}" "${p_ack}"
+        printf 'auto_recover=%s\n' "${p_auto}"
+        if [[ -n "${bdf}" && -r "/sys/bus/pci/devices/${bdf}/vgpu_rs_pf_state" ]]; then
+            p_pf="$(cat "/sys/bus/pci/devices/${bdf}/vgpu_rs_pf_state" 2>/dev/null || printf '?')"
+            printf 'pf_recovery=%s\n' "${p_pf}"
+        fi
     else
         printf 'state=not_loaded\n'
     fi
@@ -600,7 +606,7 @@ cmd_status() {
     printf '\n=== Recent vgpu_rs dmesg Warnings / Errors ===\n'
     if dmesg >/dev/null 2>&1; then
         local errs
-        errs="$(dmesg | grep -iE 'vgpu_rs.*(fail|err|warn|quarantine|fault|xid|reject|denied|leaking)' | tail -n 20 || true)"
+        errs="$(dmesg | grep -iE 'vgpu_rs.*(fail|err|warn|quarantine|fault|xid|reject|denied|leaking|auto-recovery)' | tail -n 20 || true)"
         if [[ -n "${errs}" ]]; then
             printf '%s\n' "${errs}"
         else

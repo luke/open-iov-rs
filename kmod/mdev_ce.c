@@ -1823,7 +1823,8 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	lockdep_assert_held(&m->chan_lock);
 	if (!sc || !sc->ring || !sc->hw_userd_cpu)
 		return false;
-	if (m->teardown_quarantined ||
+	if (m->teardown_quarantined || mdev_pf_stale(m) ||
+	    READ_ONCE(m->parent->pf_fatal_reset) ||
 	    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE) ||
 	    m->mmu_flush_pending ||
 	    m->ce_reconcile_pending != 0u ||
