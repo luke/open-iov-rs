@@ -1165,6 +1165,9 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		return -EINVAL;
 	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
 		return -ERANGE;
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+		return -ENODEV;
 
 	/* Fast path (#34): GPU physical Copy Engine MEMSET for >= 1 MiB aligned ranges,
 	 * followed by mandatory PRAMIN MMIO readback of every 64 MiB chunk boundary
@@ -1215,6 +1218,15 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 				pr_err("vgpu_rs: CE scrub quiesce FAILED after readback mismatch — refusing reuse (fail-closed)\n");
 				return -EIO;
 			}
+		} else if (crc == -ESHUTDOWN ||
+			   READ_ONCE(d->pf_fatal_reset) ||
+			   READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+			/* PF stop tripped after CE work was submitted (or while waiting):
+			 * NEVER fall back to WC PRAMIN while CE DMA or pci_reset_function()
+			 * may be active — fail closed so blocks stay quarantined. */
+			pr_err("vgpu_rs: CE scrub aborted during PF stop (crc=%d) — refusing WC PRAMIN fallback (fail-closed)\n",
+			       crc);
+			return -EIO;
 		} else if (crc == -ETIMEDOUT) {
 			/* Timeout with GPU work potentially in flight: MUST confirm channel
 			 * preempt/free before falling back to WC PRAMIN CPU zeroing! */
@@ -1238,14 +1250,26 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		u32 rb;
 		u64 t_chunk, hw_ns;
 
+		if (READ_ONCE(d->pf_fatal_reset) ||
+		    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+			return -EIO;
+
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		t_chunk = ktime_get_ns();
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
 			u32 win_reg = d->chip.reg_pbus_bar0_window;
+			u32 rd_win;
 			mb();
 			writel(reg_val, d->bar0_lo + win_reg);
-			(void)readl(d->bar0_lo + win_reg);
+			rd_win = readl(d->bar0_lo + win_reg);
 			rmb();
+			if (rd_win != reg_val) {
+				d->pramin_win_valid = false;
+				spin_unlock_irqrestore(&d->pramin_lock, flags);
+				pr_err("vgpu_rs: phys_vram_zero BAR0_WINDOW mismatch want=0x%08x got=0x%08x\n",
+				       reg_val, rd_win);
+				return -EIO;
+			}
 			d->pramin_win_cur = reg_val;
 			d->pramin_win_valid = true;
 		}

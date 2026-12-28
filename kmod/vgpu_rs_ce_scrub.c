@@ -407,11 +407,14 @@ int vgpu_rs_ce_scrub_init(struct vgpu_rs_dev *d)
 
 	switch (d->chip.profile_id) {
 	case VGPU_PROFILE_TU102_RTX2080TI:
-		s->chan_cls = 0xc46fu; /* TURING_CHANNEL_GPFIFO_A */
-		s->ce_cls   = 0xc5b5u; /* TURING_DMA_COPY_A */
-		s->eng_type = 0x0bu;   /* COPY2 */
-		s->is_v3    = false;
-		break;
+		/* TURING_CHANNEL_GPFIFO_A (0xc46f) uses SEMAPHOREA..D (0x0010..0x001c)
+		 * rather than Ampere+ 0x005c (NVC56F_SEM_ADDR_LO..SEM_EXECUTE), and
+		 * TURING_DMA_COPY_A (0xc5b5) lacks LAUNCH_DMA bit 26 (DISABLE_PLC_TRUE).
+		 * Keep Turing on the verified WC PRAMIN scrubber until 0xc46f is tested. */
+		pr_info("vgpu_rs: CE scrub disabled on Turing (0xc46f uses legacy semaphore methods) — using WC PRAMIN\n");
+		kfree(s);
+		mutex_unlock(&d->ce_scrub_lock);
+		return 0;
 	case VGPU_PROFILE_GA102_RTX3090:
 	case VGPU_PROFILE_AD102_RTX4090:
 		s->chan_cls = 0xc56fu; /* AMPERE_CHANNEL_GPFIFO_A */
@@ -677,8 +680,14 @@ static int scrub_submit_and_wait_locked(struct vgpu_rs_dev *d,
 		got = READ_ONCE(*sem);
 		if (got >= target_seq)
 			return 0;
-		if (READ_ONCE(d->pf_fatal_reset))
-			return -ENODEV;
+		if (READ_ONCE(d->pf_fatal_reset) ||
+		    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+			/* Doorbell was already rung: mark scrubber not-ready and return
+			 * distinct post-submit abort (-ESHUTDOWN) so callers NEVER fall
+			 * back to WC PRAMIN while CE DMA or pci_reset_function() is live. */
+			s->ready = false;
+			return -ESHUTDOWN;
+		}
 		if (ktime_after(ktime_get(), deadline)) {
 			u32 gp_get = READ_ONCE(userd[0x88u / 4u]);
 			u32 pb_get = READ_ONCE(userd[0x44u / 4u]);
@@ -708,7 +717,8 @@ int vgpu_rs_ce_scrub_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 	u64 done = 0;
 	int rc = 0;
 
-	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset))
+	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
 		return -ENODEV;
 	if (!len || (phys_fb_off & (VGPU_SCRUB_ALIGN - 1ULL)) ||
 	    (len & (VGPU_SCRUB_ALIGN - 1ULL)))
@@ -789,6 +799,12 @@ int vgpu_rs_ce_scrub_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		pb[dw++] = (u32)(target_seq >> 32);
 		pb[dw++] = 0x01100001u; /* RELEASE | RELEASE_WFI | PAYLOAD_SIZE_64BIT */
 
+		if (READ_ONCE(d->pf_fatal_reset) ||
+		    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+			s->ready = false;
+			rc = -ESHUTDOWN;
+			break;
+		}
 		rc = scrub_submit_and_wait_locked(d, s, pb_off, dw, target_seq);
 		if (rc)
 			break;

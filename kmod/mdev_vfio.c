@@ -3907,6 +3907,9 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		if (scrub_started) {
 			ktime_t t0 = ktime_get();
 			zrc = vgpu_rs_phys_vram_zero(d, m->slice.base, m->slice.size);
+			if (READ_ONCE(d->pf_fatal_reset) ||
+			    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+				zrc = -ENODEV;
 			if (zrc == 0 &&
 			    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_SCRUB_READBACK_FAIL))
 				zrc = -EIO;

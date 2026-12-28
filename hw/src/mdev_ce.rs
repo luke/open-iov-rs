@@ -477,9 +477,20 @@ pub trait CeScanOps {
     ) -> bool;
 }
 
+/// Maximum contiguous guest SYSMEM copy span allowed in a single CE `LAUNCH_DMA`
+/// (16 MiB = 4,096 4 KiB pages, bounding per-doorbell pin loops against soft-lockup DoS).
+const CE_MAX_CONTIG_SYS_SPAN: u64 = 0x0100_0000u64;
+
+/// Maximum per-page bloom probe span (16 MiB = 4,096 4 KiB pages); larger physical
+/// DST writes short-circuit directly to conservative full PT + BAR dirty invalidation.
+const CE_MAX_BLOOM_PROBE_SPAN: u64 = 0x0100_0000u64;
+
 /// Pin a contiguous guest sysmem range `[g_pa, g_pa + span)`, requiring every
 /// 4 KiB page to pin contiguously in host DMA space.
 fn pin_contiguous_sys<O: CeScanOps>(ops: &mut O, g_pa: u64, span: u64) -> Option<u64> {
+    if span == 0 || span > CE_MAX_CONTIG_SYS_SPAN {
+        return None;
+    }
     let end = g_pa.checked_add(span)?;
     let last_byte = end.checked_sub(1)?;
     let h_pa = ops.pin_gpa(g_pa)?;
@@ -800,10 +811,21 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
         st.precopy_log.record_deferred(h_pa, dst_span);
     }
 
-    if let Some(end) = g_pa.checked_add(dst_span) {
+    if dst_span > CE_MAX_BLOOM_PROBE_SPAN {
+        st.batch_dirty_full = true;
+        st.batch_dirty_bar = true;
+        st.batch_sem_valid = false;
+        st.batch_touched_pt = true;
+        if !this_pre_copied {
+            st.batch_unapplied_pt = true;
+        }
+    } else if let Some(end) = g_pa.checked_add(dst_span) {
         let last_pg = end.saturating_sub(1) & !0xfffu64;
         let mut pg = g_pa & !0xfffu64;
         while pg <= last_pg {
+            if st.batch_dirty_full && st.batch_dirty_bar {
+                break;
+            }
             let b = ops.test_bloom(pg);
             if small_phys_dst || (b & CE_BLOOM_PT) != 0 {
                 st.record_dirty_page(pg);
@@ -2788,6 +2810,35 @@ mod tests {
             let r_ovf = ce_scan_pb_v1(&mut st_ovf, &mut ops, &mut pb_ovf);
             assert!(r_ovf.ok);
             assert!(st_ovf.batch_dirty_full, "overflowing miss_vas must fall back to full PT resync");
+        }
+
+        // 19. DoS caps: >16 MiB physical SYSMEM pin is rejected; >16 MiB physical DST
+        //     short-circuits bloom probing directly into conservative full dirty invalidation.
+        {
+            assert!(pin_contiguous_sys(&mut ops, 0x10_0000, CE_MAX_CONTIG_SYS_SPAN + 0x1000).is_none());
+
+            let big_sl = VramSlice {
+                base: 0x0200_0000,
+                size: 0x2000_0000, // 512 MiB
+            };
+            let mut st_big = CeBatchState::new(default_regs(), true, false, big_sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_big.is_shadowed = true;
+            // 32 MiB physical VID->VID copy (> CE_MAX_BLOOM_PROBE_SPAN = 16 MiB)
+            let mut pb_big = [
+                inc_hdr(4, 0x0260, 2),
+                0, 0, // SRC/DST phys mode = VID
+                inc_hdr(4, 0x0400, 8),
+                0, 0x0010_0000, // SRC PA
+                0, 0x0400_0000, // DST PA
+                0x0200_0000, 0x0200_0000, 0x0200_0000, 1, // 32 MiB
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 12) | (1u32 << 13) | (1u32 << 7) | (1u32 << 8) | 2u32,
+            ];
+            let r_big = ce_scan_pb_v1(&mut st_big, &mut ops, &mut pb_big);
+            assert!(r_big.ok);
+            assert!(st_big.batch_dirty_full);
+            assert!(st_big.batch_dirty_bar);
+            assert!(st_big.batch_unapplied_pt);
         }
     }
 }

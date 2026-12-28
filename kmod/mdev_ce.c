@@ -1343,12 +1343,24 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 
 	cur = ch->last_gp_put;
 	{
+		const u32 max_batch_gpes = 1024u;
+		const size_t max_staged_bytes = 16u << 20;
+		size_t staged_bytes = 0;
 		u64 batch_pb_ext_base = ch->gp_pb_ext_base;
 
 	while (cur != gp_put && steps < entries && ok_all) {
 		u32 gpe[2] = { 0, 0 };
 		u64 pb_va;
 		u32 dw;
+
+		if (steps >= max_batch_gpes) {
+			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: legacy batch exceeded %u GPE cap\n",
+					    m->vm_id, max_batch_gpes);
+			ok_all = false;
+			break;
+		}
+		if ((steps & 31u) == 0u)
+			cond_resched();
 
 		if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL, gpe, 8, false)) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: gpe read va=0x%llx cur=%u\n",
@@ -1430,7 +1442,20 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					break;
 				}
 				if (dirty_u32) {
-					u32 *orig_copy = kvmalloc_array(dw, sizeof(u32), GFP_KERNEL);
+					size_t pair_bytes = (size_t)dw * sizeof(u32) * 2u;
+					u32 *orig_copy;
+
+					if (pair_bytes > max_staged_bytes ||
+					    staged_bytes > max_staged_bytes - pair_bytes) {
+						pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: legacy staged PB bytes exceeded %zu cap\n",
+								    m->vm_id, max_staged_bytes);
+						if (pb_heap)
+							kvfree(pb);
+						ok_all = false;
+						break;
+					}
+					staged_bytes += pair_bytes;
+					orig_copy = kvmalloc_array(dw, sizeof(u32), GFP_KERNEL);
 					if (!orig_copy) {
 						if (pb_heap)
 							kvfree(pb);
