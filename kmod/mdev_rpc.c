@@ -5,8 +5,19 @@
 
 #include "vgpu_rs_mdev_internal.h"
 
+/* Denied (>64K) split RPC reassembly: cap on the guest-declared params size we
+ * are willing to buffer, and the maximum payload bytes that fit in a single
+ * status-queue record the guest's _issueRpcLarge receive path will accept
+ * (16 * 4KiB elements minus the 48-byte element header minus the 32-byte VRPC
+ * header).  Replies larger than VGPU_RECORD_MAX_PAYLOAD must be echoed with
+ * FN_CONTINUATION_RECORD frames, mirroring _issueRpcLarge. */
+#define VGPU_SPLIT_MAX_BUFSZ        (256u << 10)
+#define VGPU_RECORD_MAX_PAYLOAD     (16u * GSPRM_ELEM_SIZE - GSPRM_RECORD_PAYLOAD_OFF)
+#define VGPU_SPLIT_MAX_RECS         8u
+
 static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stopped);
 static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh);
+static bool mdev_rpc_dispatch_allowed(struct vgpu_rs_mdev *m);
 
 DEFINE_MUTEX(g_singleton_lock);
 struct vgpu_singleton_slot g_sgl_0afe;
@@ -50,12 +61,65 @@ static int guest_q_rw(struct vgpu_rs_mdev *m, u64 q_off, void *buf,
 	return 0;
 }
 
+static bool vgpu_split_is_bidirectional(u32 fn)
+{
+	return fn == RPC_FN_GSP_RM_CONTROL;
+}
+
+/* Block until the guest status ring advertises at least `need` free elements.
+ * Returns 0 once space is available, or an abort code: -EINTR when the proxy
+ * kthread or the VM is being stopped/teardown (the queue will not be written
+ * again), -EIO if reading the guest read-pointer fails, -EINVAL if the guest
+ * read-pointer is out of range.  The wait is indefinite (backpressure) rather
+ * than a fixed retry count; a single ratelimited warning is emitted if we are
+ * still waiting after 1 s, carrying the need/free slot counts. */
+static int vgpu_status_wait_space(struct vgpu_rs_mdev *m, u32 need)
+{
+	bool logged = false;
+	ktime_t start = ktime_get();
+
+	for (;;) {
+		__le32 srp_le = 0;
+		u32 srp, used, free_slots;
+
+		if (kthread_should_stop())
+			return -EINTR;
+		if (!READ_ONCE(m->queue_linked) || !m->rpc_frame_buf)
+			return -EINTR;
+		if (READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen))
+			return -EINTR;
+		if (READ_ONCE(m->parent->pf_fatal_reset) ||
+		    READ_ONCE(m->teardown_quarantined))
+			return -EINTR;
+
+		if (guest_q_rw(m, m->q_cmd_off + 0x20u, &srp_le, 4, false))
+			return -EIO;
+		srp = le32_to_cpu(srp_le);
+		if (srp >= m->q_stat_mc)
+			return -EINVAL;
+		used = (m->q_stat_wp >= srp) ? (m->q_stat_wp - srp)
+					     : (m->q_stat_mc - srp + m->q_stat_wp);
+		free_slots = (m->q_stat_mc - 1u) - used;
+		if (free_slots >= need)
+			return 0;
+
+		if (!logged &&
+		    ktime_to_ms(ktime_sub(ktime_get(), start)) > 1000u) {
+			pr_warn_ratelimited("vgpu_rs[vm%u]: status queue full (need=%u free=%u mc=%u)\n",
+					    m->vm_id, need, free_slots, m->q_stat_mc);
+			logged = true;
+		}
+		usleep_range(500, 1000);
+	}
+}
+
 static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 				    u32 rpc_result, u32 rpc_seq,
 				    const void *payload, size_t payload_len)
 {
 	size_t total_len = 0;
 	u32 elem_count, i;
+	u32 wp, seq;
 	int rc;
 
 	if (!READ_ONCE(m->queue_linked) || !m->rpc_frame_buf)
@@ -63,7 +127,7 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 
 	/* Keep status delivery independent of BAR1 programming on error/quarantine paths;
 	 * on normal success replies, put optional BAR1 sync behind hardware admission (Astra R8 #4, R11 #10). */
-	if (rpc_result == 0u && mdev_bar1_needs_sync(m) &&
+	if (rpc_result == 0u && mdev_bar1_sync_required(m) &&
 	    READ_ONCE(m->bar2_pd3e) && !READ_ONCE(m->bar1_revoked)) {
 		bool admitted;
 
@@ -83,7 +147,13 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 		}
 	}
 
-	rc = vgpu_rpc_encode_reply(m->q_stat_seq, function, rpc_result, rpc_seq,
+	/* Stage the write cursor + sequence in locals so a failed writePtr publish
+	 * can never leave the producer state inconsistent (matches the batch path in
+	 * guest_post_status_records()). */
+	wp = m->q_stat_wp;
+	seq = m->q_stat_seq;
+
+	rc = vgpu_rpc_encode_reply(seq, function, rpc_result, rpc_seq,
 				   payload, payload_len,
 				   m->rpc_frame_buf, VGPU_RX_BUF_SIZE,
 				   &total_len);
@@ -96,42 +166,16 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 	if (!elem_count || elem_count >= m->q_stat_mc)
 		return -EMSGSIZE;
 
-	/* Verify consumer space in status ring before writing (SWAP_RX: guest status rp is at q_cmd_off + 0x20, Astra #18).
-	 * Backpressure up to ~2 s while queue is linked so status replies are not dropped under burst load. */
-	{
-		u32 tries;
-		bool has_space = false;
-
-		for (tries = 0; tries < 2000u && !kthread_should_stop() &&
-				READ_ONCE(m->queue_linked) &&
-				READ_ONCE(m->reset_req_gen) <= READ_ONCE(m->reset_done_gen);
-		     tries++) {
-			__le32 srp_le = 0;
-			u32 srp, used, free_slots;
-
-			if (guest_q_rw(m, m->q_cmd_off + 0x20u, &srp_le, 4, false))
-				return -EIO;
-			srp = le32_to_cpu(srp_le);
-			if (srp >= m->q_stat_mc)
-				return -EINVAL;
-			used = (m->q_stat_wp >= srp) ? (m->q_stat_wp - srp)
-						     : (m->q_stat_mc - srp + m->q_stat_wp);
-			free_slots = (m->q_stat_mc - 1u) - used;
-			if (free_slots >= elem_count) {
-				has_space = true;
-				break;
-			}
-			usleep_range(500, 1000);
-		}
-		if (!has_space) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: status queue full (need=%u mc=%u)\n",
-					    m->vm_id, elem_count, m->q_stat_mc);
-			return -ENOSPC;
-		}
-	}
+	/* Block until the guest has consumed enough of the status ring to accept
+	 * this record (SWAP_RX: guest status rp is at q_cmd_off + 0x20, Astra #18).
+	 * This is real backpressure: a transiently-full queue is awaited rather than
+	 * timing out after a fixed retry count. */
+	rc = vgpu_status_wait_space(m, elem_count);
+	if (rc)
+		return rc;
 
 	for (i = 0; i < elem_count; i++) {
-		u32 slot = (m->q_stat_wp + i) % m->q_stat_mc;
+		u32 slot = (wp + i) % m->q_stat_mc;
 		u64 off = m->q_stat_off + m->q_entry_off +
 			  (u64)slot * GSPRM_ELEM_SIZE;
 		rc = guest_q_rw(m, off, m->rpc_frame_buf + (size_t)i * GSPRM_ELEM_SIZE,
@@ -139,19 +183,27 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 		if (rc)
 			return rc;
 	}
+	wp = (wp + elem_count) % m->q_stat_mc;
+	seq++;
 
-	/* Publish writePtr into status queue TX header (+0x10) BEFORE advancing local
-	 * q_stat_wp / q_stat_seq so a failed publish never desynchronizes the ring. */
+	/* Publish writePtr into status queue TX header (+0x10) */
 	{
-		u32 next_wp = (m->q_stat_wp + elem_count) % m->q_stat_mc;
-		__le32 wp_le = cpu_to_le32(next_wp);
-
+		__le32 wp_le = cpu_to_le32(wp);
 		rc = guest_q_rw(m, m->q_stat_off + 0x10u, &wp_le, 4, true);
-		if (rc)
+		if (rc) {
+			/* A failed publication makes the ring state uncertain; stop using
+			 * the queue rather than risk overwriting unconsumed slots (same as
+			 * the batch path). */
+			pr_err("vgpu_rs[vm%u]: status writePtr publish failed rc=%d (marking queue broken)\n",
+			       m->vm_id, rc);
+			WRITE_ONCE(m->queue_linked, false);
 			return rc;
-		m->q_stat_wp = next_wp;
-		m->q_stat_seq++;
+		}
 	}
+
+	/* Commit the staged write cursor + sequence only after publication. */
+	m->q_stat_wp = wp;
+	m->q_stat_seq = seq;
 
 	/* Raise GSP event IRQ (vector 155) + signal MSI-X */
 	{
@@ -162,6 +214,424 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 	}
 	mdev_inject_irq(m, 0);
 	return 0;
+}
+
+static u32 split_record_elems(size_t payload_len)
+{
+	size_t e = (GSPRM_RECORD_PAYLOAD_OFF + payload_len + GSPRM_ELEM_SIZE - 1u) /
+		   GSPRM_ELEM_SIZE;
+	return (u32)(e ? e : 1u);
+}
+
+/* Returns true and stores `hdr + ps` (the declared RM params size) in `*out` if
+ * the addition does not overflow. */
+static bool vgpu_split_total_from(u32 hdr, u32 ps, size_t *out)
+{
+	size_t total;
+
+	if (check_add_overflow((size_t)hdr, (size_t)ps, &total))
+		return false;
+	*out = total;
+	return true;
+}
+
+/* Lazy (re)allocate the per-mdev reassembly buffer to `need` bytes, capped at
+ * VGPU_SPLIT_MAX_BUFSZ.  Returns 0 on success (or if the requested size exceeds
+ * the cap, in which case the caller falls back to the legacy single-record
+ * behavior); -ENOMEM only on allocation failure. */
+static int guest_split_buf_ensure(struct vgpu_rs_mdev *m, size_t need)
+{
+	if (need > VGPU_SPLIT_MAX_BUFSZ)
+		return -EOVERFLOW;
+	if (m->split_buf && m->split_cap >= need)
+		return 0;
+	{
+		u8 *nbuf = kvmalloc(need, GFP_KERNEL | __GFP_ZERO);
+		if (!nbuf)
+			return -ENOMEM;
+		kvfree(m->split_buf);
+		m->split_buf = nbuf;
+		m->split_cap = need;
+	}
+	return 0;
+}
+
+/* Reset the split-RPC state and zero the transaction region so stale bytes from
+ * a previous request or a previous VM can never leak out of a reply.  Called on
+ * VFIO (re)open and on any split abort. */
+void vgpu_split_state_reset(struct vgpu_rs_mdev *m)
+{
+	size_t zero_n = m->split_total;
+
+	if (m->split_buf) {
+		if (zero_n > m->split_cap)
+			zero_n = m->split_cap;
+		if (zero_n)
+			memset(m->split_buf, 0, zero_n);
+	}
+	m->split_fn = 0;
+	m->split_seq = 0;
+	m->split_qseq = 0;
+	m->split_obs_qseq = 0;
+	m->split_cmd = 0;
+	m->split_total = 0;
+	m->split_filled = 0;
+	m->split_cont = 0;
+	m->split_overflow = false;
+}
+
+/* Free the per-mdev reassembly buffer (mdev release). */
+void vgpu_split_release(struct vgpu_rs_mdev *m)
+{
+	kvfree(m->split_buf);
+	m->split_buf = NULL;
+	m->split_cap = 0;
+}
+
+/* Abort an in-flight split RPC that did not complete: reset the reassembly state
+ * and, if a valid lead was seen, reply to the pending lead with a single error
+ * status record (NV_ERR_INVALID_ARGUMENT = 0x1f) so the guest's
+ * _issueRpcLarge lead response returns instead of the connection hanging.  A
+ * bidirectional split may still time out if the guest waits for its continuation
+ * frames, but that is strictly better than silently dropping the outstanding
+ * lead.  `reason` is a ratelimited log tag. */
+static size_t vgpu_split_header_len(const struct vgpu_rs_mdev *m, u32 fn)
+{
+	if (fn == RPC_FN_GSP_RM_ALLOC)
+		return 32u;
+	if (fn == RPC_FN_GSP_RM_CONTROL)
+		return mdev_is_zero_fb(m) ? 40u : 24u;
+	return 24u;
+}
+
+static void vgpu_split_abort(struct vgpu_rs_mdev *m, const char *reason)
+{
+	if (m->split_total > 0 && m->split_filled < m->split_total) {
+		pr_warn_ratelimited("vgpu_rs[vm%u]: aborting split RPC fn=%u cmd=0x%08x total=%zu filled=%zu cont=%u seq=%u exp=%u (%s)\n",
+				    m->vm_id, m->split_fn, m->split_cmd,
+				    m->split_total, m->split_filled, m->split_cont,
+				    m->split_obs_qseq, m->split_qseq + m->split_cont + 1u,
+				    reason);
+		guest_post_status_record(m, m->split_fn, 0x1fu, m->split_seq,
+					 m->split_hdr,
+					 min_t(size_t, vgpu_split_header_len(m, m->split_fn),
+					       sizeof(m->split_hdr)));
+	}
+	vgpu_split_state_reset(m);
+}
+
+/* Complete setup of a just-detected split lead: allocate/lazy-resize the
+ * per-mdev reassembly buffer (capped at VGPU_SPLIT_MAX_BUFSZ), zero the
+ * transaction region, copy the lead payload bytes, and patch the RM status field
+ * to NV_ERR_NOT_SUPPORTED (0x56).  Sets `split_overflow` on OOM or when the
+ * declared total exceeds the cap; the caller then posts the legacy 24-byte
+ * single-record reply on completion.  The lead is always full (a >64K split
+ * spills past a single record), so `payload_len == VGPU_RECORD_MAX_PAYLOAD`. */
+static void vgpu_split_begin_buf(struct vgpu_rs_mdev *m, u32 fn,
+				 size_t payload_len, size_t expected_pl)
+{
+	if (expected_pl <= VGPU_SPLIT_MAX_BUFSZ) {
+		int src = guest_split_buf_ensure(m, expected_pl);
+		if (src) {
+			m->split_overflow = true;
+			pr_warn_ratelimited("vgpu_rs[vm%u]: split buf alloc failed rc=%d fn=%u total=%zu\n",
+					    m->vm_id, src, fn, expected_pl);
+		}
+	} else {
+		m->split_overflow = true;
+		pr_info_ratelimited("vgpu_rs[vm%u]: split RPC over %u KiB cap fn=%u cmd=0x%08x total=%zu (legacy 24B reply)\n",
+				    m->vm_id, VGPU_SPLIT_MAX_BUFSZ >> 10, fn,
+				    m->split_cmd, expected_pl);
+	}
+
+	if (!m->split_overflow && m->split_buf) {
+		size_t lead = payload_len;
+
+		/* Zero the transaction region so stale bytes from a previous request
+		 * or a previous VM can never leak out of a reply. */
+		memset(m->split_buf, 0, min_t(size_t, m->split_total, m->split_cap));
+		if (lead > m->split_cap)
+			lead = m->split_cap;
+		memcpy(m->split_buf, m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF, lead);
+		/* Patch the RM status field (CONTROL offset 12, ALLOC offset 16). */
+		if (fn == RPC_FN_GSP_RM_CONTROL && m->split_cap >= 16)
+			put_unaligned_le32(0x56u, m->split_buf + 12);
+		else if (fn == RPC_FN_GSP_RM_ALLOC && m->split_cap >= 20)
+			put_unaligned_le32(0x56u, m->split_buf + 16);
+		m->split_filled = lead;
+	} else {
+		/* Legacy single-record reply carries the patched header only. */
+		if (fn == RPC_FN_GSP_RM_CONTROL) {
+			put_unaligned_le32(0x56u, m->split_hdr + 12);
+			put_unaligned_le32(0u, m->split_hdr + 16);
+		} else if (fn == RPC_FN_GSP_RM_ALLOC) {
+			put_unaligned_le32(0x56u, m->split_hdr + 16);
+		}
+		m->split_filled = payload_len;
+	}
+
+	pr_info("vgpu_rs[vm%u]: draining split >64K RPC fn=%u cmd=0x%08x pl=%zu exp=%zu rem=%zu\n",
+		m->vm_id, fn, m->split_cmd, payload_len, m->split_total,
+		m->split_total - m->split_filled);
+}
+
+/* A single framed status record for the split reply (lead or continuation). */
+struct split_reply_rec {
+	u32 function;
+	u32 rpc_result;
+	u32 rpc_seq;
+	const void *payload;
+	size_t payload_len;
+};
+
+/* Pure plan for a multi-record status reply: given the batch records, the base
+ * sequence and write cursor, and the ring size, compute the per-record seqNum
+ * stamps, the total element count, and the final write cursor + sequence, so the
+ * encode/write loop in guest_post_status_records() only reproduces a
+ * precomputed, invariant-true plan.
+ *
+ * INVARIANT (why this exists): the guest consumes exactly ONE rxSeqNum per
+ * status record (message_queue_cpu.c GspMsgQueueReceiveStatus) and orders
+ * replies by that seqNum, so record i MUST be stamped seq_base + i - never a
+ * gap like S, S+2 - and the producer MUST commit q_stat_seq = seq_base + n.
+ * There is no `seq + i` offset here: the base sequence is advanced by exactly 1
+ * per record, giving S, S+1, ..., S+n-1.  The write cursor MUST advance by the
+ * SUM of the per-record element counts (ring-wrapped) - i.e. by the number of
+ * elements actually written, never by the record count - otherwise the reply
+ * overwrites unconsumed slots or leaves a hole. */
+static void split_reply_seq_plan(u32 seq_base, u32 wp_base, u32 ring,
+				 const struct split_reply_rec *recs, int n,
+				 u32 *seq_stamps, size_t *total_elems,
+				 u32 *wp_out, u32 *seq_out)
+{
+	u32 wp = wp_base;
+	u32 seq = seq_base;
+	size_t total = 0;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		u32 ec = split_record_elems(recs[i].payload_len);
+		seq_stamps[i] = seq;		/* S, S+1, ..., S+n-1 */
+		seq = seq + 1u;
+		wp = (wp + ec) % ring;		/* advance by actual elements */
+		total += ec;
+	}
+	*total_elems = total;
+	*wp_out = wp;
+	*seq_out = seq;
+}
+
+/* Post `n` status records in order, atomically with respect to ring space: the
+ * total element count is checked against the guest's read pointer before any
+ * record is written, so a full queue never produces a partial multi-record
+ * reply.  The write cursor and sequence counter are staged in locals and only
+ * committed to persistent state after the writePtr publication succeeds; if a
+ * batch is partially written before a failure the queue is marked broken so the
+ * poll loop stops using it (follows guest_post_status_record() plus the
+ * existing queue-failure handling). */
+static int guest_post_status_records(struct vgpu_rs_mdev *m,
+				     const struct split_reply_rec *recs, int n)
+{
+	size_t total_elems = 0;
+	bool wrote_any = false;
+	u32 wp = m->q_stat_wp;
+	u32 seq_stamps[VGPU_SPLIT_MAX_RECS];
+	u32 plan_wp, plan_seq;
+	int i;
+	int rc = 0;
+
+	if (!READ_ONCE(m->queue_linked) || !m->rpc_frame_buf)
+		return -ENODEV;
+
+	/* Plan the whole batch pure (one rxSeqNum per record; write cursor by the
+	 * SUM of element counts) before touching the ring, so a multi-record reply
+	 * can never be stamped with a gap (S, S+2) or advance the cursor by the
+	 * record count instead of the element count. */
+	split_reply_seq_plan(m->q_stat_seq, wp, (u32)m->q_stat_mc,
+			     recs, n, seq_stamps, &total_elems,
+			     &plan_wp, &plan_seq);
+	if (!total_elems || total_elems >= (size_t)m->q_stat_mc)
+		return -EMSGSIZE;
+
+	/* Backpressure: block until the guest status ring has room for the whole
+	 * batch, aborting only if the kthread/VM is stopping (so a transiently-full
+	 * queue is never turned into a dropped reply). */
+	rc = vgpu_status_wait_space(m, (u32)total_elems);
+	if (rc)
+		return rc;
+
+	/* Encode + write each record in order, then publish the writePtr once.
+	 * The write cursor is advanced by the ACTUAL encoded element count, which
+	 * must equal the planned per-record count or the reply fragments. */
+	for (i = 0; i < n; i++) {
+		size_t total_len = 0;
+		u32 elem_count, j;
+
+		rc = vgpu_rpc_encode_reply(seq_stamps[i],
+					   recs[i].function, recs[i].rpc_result,
+					   recs[i].rpc_seq, recs[i].payload,
+					   recs[i].payload_len, m->rpc_frame_buf,
+					   VGPU_RX_BUF_SIZE, &total_len);
+		if (rc != VGPU_OK) {
+			pr_err("vgpu_rs[vm%u]: encode split reply #%d fn=%u len=%zu failed rc=%d\n",
+			       m->vm_id, i, recs[i].function, recs[i].payload_len, rc);
+			break;
+		}
+		elem_count = (u32)(total_len / GSPRM_ELEM_SIZE);
+		if (!elem_count || elem_count >= m->q_stat_mc) {
+			rc = -EMSGSIZE;
+			break;
+		}
+		if (elem_count != split_record_elems(recs[i].payload_len)) {
+			pr_err("vgpu_rs[vm%u]: split reply #%d element-count mismatch (encoded=%u planned=%u)\n",
+			       m->vm_id, i, elem_count,
+			       split_record_elems(recs[i].payload_len));
+			rc = -EMSGSIZE;
+			break;
+		}
+		for (j = 0; j < elem_count; j++) {
+			u32 slot = (wp + j) % m->q_stat_mc;
+			u64 off = m->q_stat_off + m->q_entry_off +
+				  (u64)slot * GSPRM_ELEM_SIZE;
+			rc = guest_q_rw(m, off,
+					m->rpc_frame_buf + (size_t)j * GSPRM_ELEM_SIZE,
+					GSPRM_ELEM_SIZE, true);
+			if (rc)
+				break;
+			wrote_any = true;
+		}
+		if (rc)
+			break;
+		wp = (wp + elem_count) % m->q_stat_mc;
+	}
+	if (rc) {
+		/* A partially written batch with an unpublished writePtr makes the
+		 * ring state uncertain; stop using the queue rather than risk
+		 * overwriting slots the guest has not yet consumed. */
+		if (wrote_any) {
+			pr_err("vgpu_rs[vm%u]: split reply write failed mid-batch rc=%d (marking queue broken)\n",
+			       m->vm_id, rc);
+			m->queue_linked = false;
+		}
+		return rc;
+	}
+
+	{
+		__le32 wp_le = cpu_to_le32(plan_wp);
+		rc = guest_q_rw(m, m->q_stat_off + 0x10u, &wp_le, 4, true);
+		if (rc) {
+			pr_err("vgpu_rs[vm%u]: split reply writePtr publish failed rc=%d (marking queue broken)\n",
+			       m->vm_id, rc);
+			m->queue_linked = false;
+			return rc;
+		}
+	}
+
+	/* Commit staged write cursor + sequence counter only after publication.
+	 * plan_seq == m->q_stat_seq + n, so the guest sees a contiguous S..S+n-1
+	 * series and the next reply continues at S+n; plan_wp equals the loop's
+	 * staged cursor because both advance by the sum of the element counts. */
+	m->q_stat_wp = plan_wp;
+	m->q_stat_seq = plan_seq;
+
+	{
+		unsigned long flags;
+		spin_lock_irqsave(&m->bar0_lock, flags);
+		vgpu_guest_bar0_raise_gsp_irq(m->bar0_model);
+		spin_unlock_irqrestore(&m->bar0_lock, flags);
+	}
+	mdev_inject_irq(m, 0);
+	return 0;
+}
+
+/* Post the LARGE error reply for a denied split RPC: a lead record carrying the
+ * original function/sequence/rpc_result.  For bidirectional functions this is
+ * followed by the FN_CONTINUATION_RECORD (71) records carrying the remaining
+ * reassembled bytes, exactly as the guest's _issueRpcLarge receive path
+ * reconstructs them; for the single-record functions (GSP_RM_ALLOC) the lead is
+ * the whole reply, since the guest never drains continuations.  Only bytes
+ * actually written for the current transaction (split_filled) are echoed, never
+ * stale data. */
+static int guest_post_split_response(struct vgpu_rs_mdev *m,
+				     u32 function, u32 rpc_seq)
+{
+	struct split_reply_rec recs[VGPU_SPLIT_MAX_RECS];
+	size_t total = m->split_filled;
+	size_t lead, remain, off, total_elems = 0;
+	bool bidirectional = vgpu_split_is_bidirectional(function);
+	int n = 0;
+
+	if (m->split_overflow || !m->split_buf || !total) {
+		/* >256 KiB (or no buffer / OOM): fall back to the legacy single
+		 * status record, preserving the full function-specific header
+		 * (32 B ALLOC / 24 B or 40 B CONTROL). */
+		return guest_post_status_record(m, function, 0x56u, rpc_seq,
+						m->split_hdr,
+						min_t(size_t, vgpu_split_header_len(m, function),
+						      sizeof(m->split_hdr)));
+	}
+
+	lead = (total < VGPU_RECORD_MAX_PAYLOAD) ? total : VGPU_RECORD_MAX_PAYLOAD;
+	/* The guest's _issueRpcLarge receive path (rpc.c:1900-1974) matches reply
+	 * records by function (the original fn for the lead, 71 for continuations)
+	 * and never inspects the VRPC header `sequence`; it only walks the record
+	 * lengths to reconstruct the payload.  So the lead echoes the guest's own
+	 * header sequence while continuations carry 0 - both are accepted.  The
+	 * element seqNum (assigned by guest_post_status_records as q_stat_seq + i)
+	 * is what the guest's queue receive side orders responses by. */
+	recs[n].function = function;
+	recs[n].rpc_result = 0x56u;
+	recs[n].rpc_seq = rpc_seq;
+	recs[n].payload = m->split_buf;
+	recs[n].payload_len = lead;
+	n++;
+	total_elems += split_record_elems(lead);
+
+	if (bidirectional) {
+		/* The guest's _issueRpcLarge receive path (rpc.c:1924-1974) reads the
+		 * lead with `entryLength = min(bufSize, length)` (the lead's `length`
+		 * is `lead_payload + sizeof(header)`, never the whole message), then
+		 * drains FN_CONTINUATION_RECORD frames in `while (remainingSize > 0)`,
+		 * each contributing `length - sizeof(header)` bytes.  `bufSize` for a
+		 * CONTROL is `total + sizeof(header)`, so `remainingSize` after the
+		 * lead is exactly `total - lead`.  We must therefore emit precisely
+		 * `total - lead` bytes of continuation payload, chunked at
+		 * VGPU_RECORD_MAX_PAYLOAD, and NEVER an empty frame the guest would not
+		 * read: the drain count is a pure function of the byte remainder, not of
+		 * how many continuation records the request carried (split_cont). */
+		remain = total - lead;
+		off = lead;
+		while (remain > 0 && n < VGPU_SPLIT_MAX_RECS) {
+			size_t chunk = (remain < VGPU_RECORD_MAX_PAYLOAD) ?
+				       remain : VGPU_RECORD_MAX_PAYLOAD;
+			recs[n].function = RPC_FN_CONTINUATION;
+			recs[n].rpc_result = 0x56u;
+			recs[n].rpc_seq = 0;
+			recs[n].payload = m->split_buf + off;
+			recs[n].payload_len = chunk;
+			n++;
+			total_elems += split_record_elems(chunk);
+			off += chunk;
+			remain -= chunk;
+		}
+	}
+
+	/* A batch that can never fit in the guest's status ring (need >= ring
+	 * size) is dropped in favour of a single-record error reply. */
+	if (total_elems >= (size_t)m->q_stat_mc) {
+		pr_warn_ratelimited("vgpu_rs[vm%u]: split reply batch (elems=%zu mc=%u) can never fit; using single-record reply\n",
+				    m->vm_id, total_elems, m->q_stat_mc);
+		return guest_post_status_record(m, function, 0x56u, rpc_seq,
+						m->split_hdr,
+						min_t(size_t, vgpu_split_header_len(m, function),
+						      sizeof(m->split_hdr)));
+	}
+
+	pr_info_ratelimited("vgpu_rs[vm%u]: denied split RPC fn=%u cmd=0x%08x total=%zu -> %u records (%s)\n",
+			    m->vm_id, function, m->split_cmd, total,
+			    (u32)n, bidirectional ? "bidirectional" : "single-record");
+
+	return guest_post_status_records(m, recs, n);
 }
 
 bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
@@ -613,6 +1083,12 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 
 	if (!ch || !ch->active || (ch->token_bound && !force_requery))
 		return;
+	/* OpenRM guest-banked channels return NV_ERR_* (rsp12=0x40) on every token
+	 * query; never repeat the (slow, synchronous GSP round-trip) query for a
+	 * channel that already failed it.  The first doorbell binds such a channel
+	 * deterministically via mdev_bind_doorbell_token(). */
+	if (ch->token_query_failed)
+		return;
 
 	memset(req, 0, sizeof(req));
 	put_unaligned_le32(host_hc, req + 0);
@@ -708,6 +1184,8 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			ch->work_token = host_tok;
 			ch->token_bound = true;
 			mdev_patch_work_tok_notif_locked(m, ch);
+			pr_debug("vgpu_rs[vm%u]: DIAG TOKEN_BOUND ho=0x%x hc=0x%x cid=%u eng=0x%x flags=0x%x guest_tok=0x%x host_tok=0x%x\n",
+				m->vm_id, ch->ho, ch->hc, ch->cid, ch->eng_type, ch->flags, guest_tok, host_tok);
 		} else {
 			pr_warn("vgpu_rs[vm%u]: TokenMap insert FAILED ho=0x%x guest=0x%x host=0x%x rc=%d\n",
 				m->vm_id, ch->ho, guest_tok, host_tok, irc);
@@ -733,7 +1211,22 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			ch->work_token = host_tok;
 			ch->token_bound = true;
 			mdev_patch_work_tok_notif_locked(m, ch);
+			pr_debug("vgpu_rs[vm%u]: DIAG TOKEN_BOUND_FALLBACK ho=0x%x hc=0x%x cid=%u eng=0x%x flags=0x%x guest_tok=0x%x host_tok=0x%x\n",
+				m->vm_id, ch->ho, ch->hc, ch->cid, ch->eng_type, ch->flags, guest_tok, host_tok);
 		}
+	} else {
+		u32 rsp12 = (rc == VGPU_OK && rpc_res == 0u && rsp_len >= 16u)
+			    ? get_unaligned_le32(rsp + 12) : 0xffffffffu;
+
+		/* Permanently skip token queries ONLY for the known OpenRM
+		 * guest-banked channel rejection (rsp12 == 0x40).  A transient RPC
+		 * error/timeout must stay retryable (forge_requery / next doorbell). */
+		if (rc == VGPU_OK && rpc_res == 0u && rsp_len >= 16u &&
+		    rsp12 == 0x40u)
+			ch->token_query_failed = true;
+		pr_debug_ratelimited("vgpu_rs[vm%u]: DIAG TOKEN_QUERY_FAILED ho=0x%x hc=0x%x cid=%u eng=0x%x flags=0x%x rc=%d rpc_res=0x%x rsp_len=%zu rsp12=0x%x permanent=%d\n",
+			m->vm_id, ch->ho, ch->hc, ch->cid, ch->eng_type, ch->flags, rc, rpc_res, rsp_len,
+			rsp12, ch->token_query_failed ? 1 : 0);
 	}
 }
 
@@ -750,7 +1243,8 @@ void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m)
 	for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
 		u32 rl = is_v3 ? ((m->chans[k].work_token >> 16) & 0x7fu)
 			       : (m->chans[k].work_token >> 16);
-		if (m->chans[k].active && (!m->chans[k].token_bound || rl == 0u)) {
+		if (m->chans[k].active && !m->chans[k].token_query_failed &&
+		    (!m->chans[k].token_bound || rl == 0u)) {
 			u32 hhc = mdev_remap_handle_in(m, m->chans[k].hc);
 			mdev_query_and_bind_token_force(m, &m->chans[k], hhc, true);
 		}
@@ -808,6 +1302,17 @@ static void mdev_rpc_post_reply_cb(void *vctx, uint32_t fn_num, uint32_t rpc_res
 {
 	struct vgpu_rs_mdev *m = vctx;
 
+	if (fn_num == RPC_FN_GSP_RM_ALLOC && payload && len >= 16u) {
+		u32 inner = (len >= 20u) ? get_unaligned_le32(payload + 16u) : 0xffffffffu;
+		if (rpc_res != 0u || (inner != 0u && inner != 0xffffffffu)) {
+			pr_debug("vgpu_rs[vm%u]: DIAG ALLOC_REPLY rpc_res=0x%x inner=0x%x len=%zu w0=0x%x w1=0x%x w2=0x%x w3=0x%x\n",
+				m->vm_id, rpc_res, inner, len,
+				len >= 4u ? get_unaligned_le32(payload + 0u) : 0u,
+				len >= 8u ? get_unaligned_le32(payload + 4u) : 0u,
+				len >= 12u ? get_unaligned_le32(payload + 8u) : 0u,
+				len >= 16u ? get_unaligned_le32(payload + 12u) : 0u);
+		}
+	}
 	if (rpc_res == 0x56u ||
 	    (fn_num == RPC_FN_GSP_RM_CONTROL && len >= 16u &&
 	     get_unaligned_le32(payload + 12u) == 0x56u) ||
@@ -841,7 +1346,14 @@ static void mdev_rpc_post_reply_cb(void *vctx, uint32_t fn_num, uint32_t rpc_res
 			mutex_unlock(&m->chan_lock);
 		}
 	}
-	guest_post_status_record(m, fn_num, rpc_res, rpc_seq, payload, len);
+	{
+		ktime_t post_t0 = ktime_get();
+		int prc = guest_post_status_record(m, fn_num, rpc_res, rpc_seq, payload, len);
+		s64 post_ms = ktime_ms_delta(ktime_get(), post_t0);
+		if (post_ms >= 50 || prc)
+			pr_debug("vgpu_rs[vm%u]: DIAG POST_SLOW fn=%u ms=%lld rc=%d\n",
+				m->vm_id, fn_num, post_ms, prc);
+	}
 }
 
 static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *tx, size_t tx_len,
@@ -903,7 +1415,16 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		}
 		mutex_unlock(&m->pin_lock);
 	}
-	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
+	{
+		ktime_t raw_t0 = ktime_get();
+		rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
+		{
+			s64 raw_ms = ktime_ms_delta(ktime_get(), raw_t0);
+			if (raw_ms >= 50)
+				pr_debug("vgpu_rs[vm%u]: DIAG GSP_RAW_SLOW fn=%u txlen=%zu ms=%lld rc=%d\n",
+					m->vm_id, fn_num, tx_len, raw_ms, rc);
+		}
+	}
 	if (rc != VGPU_OK) {
 		if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY) {
 			mutex_lock(&m->pin_lock);
@@ -1025,12 +1546,15 @@ static uint32_t mdev_rpc_update_bar_pde_checked_cb(void *vctx, uint32_t bar_type
 	pr_info("vgpu_rs[vm%u]: RPC #%llu UPDATE_BAR_PDE type=%u entry=0x%llx shift=%llu\n",
 		m->vm_id, m->rpc_count, bar_type, entry, shift);
 	if (bar_type == 1u) {
+		mdev_bar3_shadow_flush(m);
 		spin_lock_irqsave(&m->bar_root_lock, rflags);
 		m->bar2_pd3e = entry;
 		m->bar_root_epoch++;
 		atomic_inc(&m->bar_tlb_gen);
 		atomic_inc(&m->va_tlb_gen);
 		spin_unlock_irqrestore(&m->bar_root_lock, rflags);
+		/* Re-resolve BAR3 shadow pages (incl. pre-root dummy faults) on next access. */
+		mdev_bar3_shadow_clear(m);
 		/* Opportunistic BAR1 sync must not fail an already-applied BAR2 update. */
 		(void)mdev_sync_bar1_hw(m);
 		return 1u;
@@ -1059,6 +1583,7 @@ static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
 	 * whether admission actually reopened cleanly under chan_lock (Astra R7/R8/R9 #4). */
 	if (!mdev_quiesce_and_unpin(m, false))
 		return 0u;
+	mdev_bar3_shadow_flush(m);
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	m->bar1_revoked = true;
 	m->bar1_pd3e = 0;
@@ -1067,6 +1592,7 @@ static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
 	m->bar_root_epoch++;
 	atomic_inc(&m->bar_tlb_gen);
 	spin_unlock_irqrestore(&m->bar_root_lock, rflags);
+	mdev_bar3_shadow_clear(m);
 	rev_ok = mdev_revoke_bar1_hw(m);
 	mutex_lock(&m->chan_lock);
 	memset(m->tsgs, 0, sizeof(m->tsgs));
@@ -1504,6 +2030,10 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				}
 			}
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			pr_debug("vgpu_rs[vm%u]: DIAG CHAN_ALLOC slot=%u ho=0x%x hc=0x%x hp=0x%x cid=%u eng=0x%x flags=0x%x gchid=%u shadow=%u\n",
+				m->vm_id, k, ch->ho, ch->hc, ch->hp, ch->cid, ch->eng_type, ch->flags,
+				(unsigned)((((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u)),
+				ch->is_shadowed);
 			/* Handoff complete: ch->active=true with ctrl_sys_ranges is now visible
 			 * under chan_lock, so mark committed and clear rpc_alloc_inflight under pin_lock. */
 			mutex_lock(&m->pin_lock);
@@ -1546,6 +2076,8 @@ static void mdev_rpc_alloc_tsg_commit_cb(void *vctx, uint32_t hc, uint32_t hp,
 			m->tsgs[tk].ho = ho;
 			m->tsgs[tk].eng_type = eng_type;
 			m->tsgs[tk].active = true;
+			pr_debug("vgpu_rs[vm%u]: DIAG TSG_ALLOC slot=%u hc=0x%x hp=0x%x ho=0x%x eng=0x%x\n",
+				m->vm_id, tk, hc, hp, ho, eng_type);
 			break;
 		}
 	}
@@ -1576,7 +2108,7 @@ static uint32_t mdev_rpc_alloc_engine_pre_cb(void *vctx, uint32_t hc, uint32_t h
 	/* Sync VAS before forwarding engine ALLOC, but do NOT mutate channel
 	 * engine capability flags or ce_subch_mask until firmware confirms
 	 * ALLOC succeeded in mdev_rpc_alloc_engine_post_cb (Astra #12). */
-	mdev_sync_all_vas(m);
+	mdev_sync_dirty_vas_roots(m);
 	return VGPU_RPC_ENGINE_FORWARD;
 }
 
@@ -1585,15 +2117,19 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 {
 	struct vgpu_rs_mdev *m = vctx;
 	u32 ck;
+	u32 akind = vgpu_profile_alloc_kind_v1(m->parent->chip.profile_id, hcls);
+	bool eng_matched = false;
 
 	/* Commit channel engine binding ONLY after firmware confirmed ALLOC
 	 * succeeded (Astra Review Finding #12), using Verus-proved profile class kinds. */
 	mutex_lock(&m->chan_lock);
 	for (ck = 0; ck < ARRAY_SIZE(m->chans); ck++) {
-		u32 akind;
 		if (!m->chans[ck].active || m->chans[ck].hc != hc || m->chans[ck].ho != hp)
 			continue;
-		akind = vgpu_profile_alloc_kind_v1(m->parent->chip.profile_id, hcls);
+		eng_matched = true;
+		pr_debug("vgpu_rs[vm%u]: DIAG ENGINE_ALLOC hcls=0x%x akind=%u slot=%u ho=0x%x hc=0x%x cid=%u eng=0x%x flags=0x%x host_hc=0x%x\n",
+			m->vm_id, hcls, akind, ck, m->chans[ck].ho, m->chans[ck].hc,
+			m->chans[ck].cid, m->chans[ck].eng_type, m->chans[ck].flags, host_hc);
 		if (akind == VGPU_ALLOC_KIND_ENGINE_CE) {
 			m->chans[ck].is_ce_chan = true;
 			m->chans[ck].ce_subch_mask |= BIT(4);
@@ -1615,6 +2151,9 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 		}
 		break;
 	}
+	if (!eng_matched)
+		pr_debug("vgpu_rs[vm%u]: DIAG ENGINE_ALLOC_NOCHAN hcls=0x%x akind=%u hc=0x%x hp=0x%x host_hc=0x%x\n",
+			m->vm_id, hcls, akind, hc, hp, host_hc);
 	mutex_unlock(&m->chan_lock);
 
 	if (((mdev_is_v3(m) && (hcls == 0xcd97u || hcls == 0xce97u)) ||
@@ -2141,7 +2680,7 @@ static void mdev_rpc_sync_vas_cb(void *vctx, uint32_t mark_bar1_pts_dirty)
 
 	if (mark_bar1_pts_dirty)
 		mdev_mark_bar1_mapped_pts_dirty(m);
-	mdev_sync_all_vas(m);
+	mdev_sync_dirty_vas_roots(m);
 }
 
 static void mdev_rpc_query_unbound_cb(void *vctx)
@@ -2298,6 +2837,10 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				(void)vgpu_chan_submit_deactivate(&m->chans[k].submit);
 				m->chans[k].pending_submit_seq = 0ULL;
 				m->chans[k].pending_submit_canceled = false;
+				pr_debug("vgpu_rs[vm%u]: DIAG CHAN_FREE_ROOT slot=%u hr=0x%x host_hr=0x%x ho=0x%x hc=0x%x hp=0x%x cid=%u eng=0x%x flags=0x%x gtok=0x%x htok=0x%x\n",
+					m->vm_id, k, hr, host_hr, m->chans[k].ho, m->chans[k].hc, m->chans[k].hp,
+					m->chans[k].cid, m->chans[k].eng_type, m->chans[k].flags,
+					m->chans[k].guest_token, m->chans[k].work_token);
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				if (m->chans[k].hw_inst_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
 					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)m->chans[k].hw_inst_dma;
@@ -2416,6 +2959,9 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				(void)vgpu_chan_submit_deactivate(&ch->submit);
 				ch->pending_submit_seq = 0ULL;
 				ch->pending_submit_canceled = false;
+				pr_debug("vgpu_rs[vm%u]: DIAG CHAN_FREE_OBJ slot=%u hr=0x%x host_hr=0x%x free_ho=0x%x ch_ho=0x%x ch_hp=0x%x ch_hdev=0x%x cid=%u eng=0x%x flags=0x%x gtok=0x%x htok=0x%x\n",
+					m->vm_id, k, hr, host_hr, ho, ch->ho, ch->hp, ch->h_dev,
+					ch->cid, ch->eng_type, ch->flags, ch->guest_token, ch->work_token);
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				if (ch->hw_inst_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
 					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)ch->hw_inst_dma;
@@ -2526,11 +3072,20 @@ static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc,
 				      uint64_t mirror_dma)
 {
 	struct vgpu_rs_mdev *m = vctx;
+	bool slot_changed;
+	bool any_changed = false;
 	u32 ci;
 
 	if (slot_idx < 0 || (u32)slot_idx >= ARRAY_SIZE(m->set_pd3))
 		return;
 	mutex_lock(&m->chan_lock);
+	slot_changed = !m->set_pd3[slot_idx].active ||
+		       m->set_pd3[slot_idx].hc != hc ||
+		       m->set_pd3[slot_idx].hd != hd ||
+		       m->set_pd3[slot_idx].hvas != hvas ||
+		       m->set_pd3[slot_idx].gpa != gpa ||
+		       m->set_pd3[slot_idx].is_sys != (pdb_sys != 0u) ||
+		       m->set_pd3[slot_idx].mirror_dma != mirror_dma;
 	m->set_pd3[slot_idx].hc = hc;
 	m->set_pd3[slot_idx].hd = hd;
 	m->set_pd3[slot_idx].hvas = hvas;
@@ -2541,12 +3096,15 @@ static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc,
 	/* Record the newly bound page directory directly in affected channels so
 	 * subsequent VAS syncs adopt the accepted (gpa, pdb_sys) instead of falling
 	 * back to stale guest RAMIN bytes. Match exact h_vaspace so hvas == 0 only
-	 * targets implicit-VAS channels. */
+	 * targets implicit-VAS channels. Identical re-issues are no-ops: do NOT
+	 * unmirror/reset channels when the root and mirror are already installed. */
 	for (ci = 0; ci < m->chan_hi_water; ci++) {
 		struct vgpu_guest_chan *ch = &m->chans[ci];
 		unsigned long pflags;
 		u32 attr = 0u;
 		u32 new_lo, new_hi;
+		u8 new_pdb[8];
+		bool same;
 
 		if (!ch->active || ch->hc != hc)
 			continue;
@@ -2563,18 +3121,27 @@ static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc,
 			attr = BIT(10) | BIT(11);
 		new_lo = (u32)(gpa & ~0xfffULL) | (pdb_sys ? 2u : 0u) | attr;
 		new_hi = (u32)(gpa >> 32);
-		put_unaligned_le32(new_lo, ch->guest_pdb + 0);
-		put_unaligned_le32(new_hi, ch->guest_pdb + 4);
-		ch->guest_pdb_valid = true;
-		ch->mirror_installed = false;
-		ch->pdb_unset = false;
-		ch->mirror_pd3_dma = 0;
-		ch->pdb_epoch++;
-		ch->pd3_cache_gen = 0;
+		put_unaligned_le32(new_lo, new_pdb + 0);
+		put_unaligned_le32(new_hi, new_pdb + 4);
+		same = ch->guest_pdb_valid && !ch->pdb_unset &&
+		       ch->mirror_installed && ch->mirror_pd3_dma == mirror_dma &&
+		       memcmp(ch->guest_pdb, new_pdb, sizeof(new_pdb)) == 0;
+		if (!same) {
+			memcpy(ch->guest_pdb, new_pdb, sizeof(new_pdb));
+			ch->guest_pdb_valid = true;
+			ch->mirror_installed = false;
+			ch->pdb_unset = false;
+			ch->mirror_pd3_dma = 0;
+			ch->pdb_epoch++;
+			ch->pd3_cache_gen = 0;
+			any_changed = true;
+		}
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 	}
-	atomic_inc(&m->va_tlb_gen);
-	atomic_set(&m->pt_vram_dirty, 1);
+	if (slot_changed || any_changed) {
+		atomic_inc(&m->va_tlb_gen);
+		atomic_set(&m->pt_vram_dirty, 1);
+	}
 	mutex_unlock(&m->chan_lock);
 }
 
@@ -2676,6 +3243,11 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		.alloc_host_inst = mdev_rpc_alloc_host_inst_cb,
 	};
 
+	if (fn == RPC_FN_GSP_RM_ALLOC && payload_len >= 16u)
+		pr_debug("vgpu_rs[vm%u]: DIAG ALLOC_REQ hc=0x%x hp=0x%x ho=0x%x hcls=0x%x plen=%zu\n",
+			m->vm_id, get_unaligned_le32(payload + 0u), get_unaligned_le32(payload + 4u),
+			get_unaligned_le32(payload + 8u), get_unaligned_le32(payload + 12u), payload_len);
+
 	struct vgpu_alloc_mem_entry *pending_am = NULL;
 	bool track_alloc_mem = (fn == RPC_FN_ALLOC_MEMORY && payload_len >= 16u &&
 				get_unaligned_le32(payload + 12u) == 0x81u);
@@ -2775,11 +3347,22 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			return;
 		}
 	}
-	(void)vgpu_mdev_handle_rpc_v2(&cfg, &ops, mdev_rpc_update_bar_pde_checked_cb,
-				      m->rpc_inst_snap, ARRAY_SIZE(m->rpc_inst_snap),
-				      fn, rpc_seq, payload, payload_len,
-				      m->rpc_tx_host_buf, VGPU_RX_BUF_SIZE,
-				      m->rpc_rsp_buf, VGPU_RX_BUF_SIZE - 0x100u);
+	{
+		ktime_t rpc_t0 = ktime_get();
+		(void)vgpu_mdev_handle_rpc_v2(&cfg, &ops, mdev_rpc_update_bar_pde_checked_cb,
+					      m->rpc_inst_snap, ARRAY_SIZE(m->rpc_inst_snap),
+					      fn, rpc_seq, payload, payload_len,
+					      m->rpc_tx_host_buf, VGPU_RX_BUF_SIZE,
+					      m->rpc_rsp_buf, VGPU_RX_BUF_SIZE - 0x100u);
+		{
+			s64 rpc_ms = ktime_ms_delta(ktime_get(), rpc_t0);
+			if (rpc_ms >= 50)
+				pr_debug("vgpu_rs[vm%u]: DIAG RPC_SLOW fn=%u ms=%lld plen=%zu hcls=0x%x\n",
+					m->vm_id, fn, rpc_ms, payload_len,
+					(fn == RPC_FN_GSP_RM_ALLOC && payload_len >= 16u) ?
+					get_unaligned_le32(payload + 12u) : 0u);
+		}
+	}
 	if (track_free) {
 		mutex_lock(&m->pin_lock);
 		m->rpc_free_inflight = false;
@@ -2958,6 +3541,9 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		if (rc != VGPU_OK) {
 			pr_err("vgpu_rs[vm%u]: guest cmd decode failed rc=%d slot=%u elems=%u\n",
 			       m->vm_id, rc, slot, elem_count);
+			/* A malformed record terminates any pending split. */
+			if (m->split_total > 0 && m->split_filled < m->split_total)
+				vgpu_split_abort(m, "decode error");
 			continue;
 		}
 		/* OpenRM's rpcRmApiAlloc_GSP writes rpc_hdr.length = 64 (header only) and
@@ -2970,84 +3556,130 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 				payload_len = full_len;
 		}
 		rpc_seq = get_unaligned_le32(m->rpc_req_buf + 0x30u + 0x18u);
-		{
-			size_t expected_pl = payload_len;
-			/* R580 (580.178.04) rpc_gsp_rm_control_v03_00 header is 40 bytes vs 24 bytes on R570. */
-			size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
-			if (fn == RPC_FN_GSP_RM_CONTROL && payload_len >= 20 &&
-			    elem_count == 16u) {
-				u32 ps = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 16);
-				if (ps <= (4u << 20) && ctrl_hdr + (size_t)ps > expected_pl)
-					expected_pl = ctrl_hdr + (size_t)ps;
-			} else if (fn == RPC_FN_GSP_RM_ALLOC && payload_len >= 24 &&
-				   elem_count == 16u) {
-				u32 ps = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 20);
-				if (ps <= (4u << 20) && 32u + (size_t)ps > expected_pl)
-					expected_pl = 32u + (size_t)ps;
-			}
-			if (fn == RPC_FN_CONTINUATION) {
-				if (m->split_rem > 0) {
-					if (payload_len >= m->split_rem || elem_count < 16u) {
-						size_t first_len = min_t(size_t, m->split_first_len,
-									 VGPU_RX_BUF_SIZE - GSPRM_RECORD_PAYLOAD_OFF);
-						size_t rem = (m->split_first_len + m->split_exp_rem) - first_len;
-						size_t hdr_len = (m->split_fn == RPC_FN_GSP_RM_CONTROL) ? ctrl_hdr : 32u;
-						bool bidir = (m->split_fn == RPC_FN_GSP_RM_CONTROL);
-						u32 seq = m->split_seq;
-						m->split_rem = 0;
-						/* Bidirectional >64K RPCs (GSP_RM_CONTROL) require lead + CONTINUATION_RECORDs;
-						 * non-bidirectional >64K RPCs (GSP_RM_ALLOC) take a single lead record. */
-						if (first_len > 0) {
-							memset(m->rpc_rsp_buf, 0, first_len);
-							memcpy(m->rpc_rsp_buf, m->split_hdr,
-							       min_t(size_t, hdr_len, first_len));
-							if (guest_post_status_record(m, m->split_fn,
-										     bidir ? 0u : 0x56u, seq,
-										     m->rpc_rsp_buf,
-										     bidir ? first_len : min_t(size_t, hdr_len, first_len)) == 0 &&
-							    bidir) {
-								while (rem > 0 && !kthread_should_stop()) {
-									size_t chunk = min_t(size_t, rem, first_len);
-									seq++;
-									memset(m->rpc_rsp_buf, 0, chunk);
-									if (guest_post_status_record(m, RPC_FN_CONTINUATION, 0u,
-												     seq, m->rpc_rsp_buf, chunk) != 0)
-										break;
-									rem -= chunk;
-								}
-							}
-						}
-					} else {
-						m->split_rem -= payload_len;
-					}
+		size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
+
+		if (fn == RPC_FN_CONTINUATION) {
+			/* Trailing FN_CONTINUATION_RECORD of an in-flight denied split:
+			 * copy its bytes into the reassembly buffer and, on the final
+			 * record, post the LARGE error reply the guest's _issueRpcLarge
+			 * receive path expects. */
+			const u8 *params = m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF;
+			u32 qseq = get_unaligned_le32(m->rpc_req_buf + GSPRM_ELEM_SEQ_OFF);
+
+			m->split_obs_qseq = qseq;
+			if (m->split_total > 0 && m->split_filled < m->split_total) {
+				size_t remaining = m->split_total - m->split_filled;
+
+				/* Reject a continuation beyond the record cap (a lead plus
+				 * VGPU_SPLIT_MAX_RECS - 1 continuations). */
+				if (m->split_cont >= VGPU_SPLIT_MAX_RECS - 1u) {
+					vgpu_split_abort(m, "too many continuations");
+					goto done;
 				}
-				continue;
+				/* The VRPC header `sequence` is not a reliable per-continuation
+				 * counter (only _rpcSendMessage_VGPUGSP writes it, rpc.c:1684; the
+				 * message-queue transport leaves it stale).  The transport sequence
+				 * the guest assigns a record is the queue element seqNum
+				 * (GspMsgQueueSendCommand, message_queue_cpu.c:470), which steps by
+				 * exactly 1 per record; a sync _issueRpcLarge split is issued under
+				 * the RPC lock, so the lead and its continuations are contiguous in
+				 * the queue (lead_qseq + k). */
+				if (qseq != (m->split_qseq + m->split_cont + 1u)) {
+					vgpu_split_abort(m, "bad continuation sequence");
+					goto done;
+				}
+				/* Excess bytes beyond the declared total are malformed. */
+				if (payload_len > remaining) {
+					vgpu_split_abort(m, "excess continuation data");
+					goto done;
+				}
+
+				if (!m->split_overflow && m->split_buf) {
+					size_t off = m->split_filled;
+					size_t take = payload_len;
+					if (take > m->split_cap - off)
+						take = m->split_cap - off;
+					memcpy(m->split_buf + off, params, take);
+				}
+				m->split_filled += payload_len;
+				m->split_cont++;
+				if (m->split_filled == m->split_total) {
+					int prc = guest_post_split_response(m, m->split_fn,
+									   m->split_seq);
+					if (prc)
+						pr_warn_ratelimited("vgpu_rs[vm%u]: split reply post failed rc=%d fn=%u\n",
+								    m->vm_id, prc,
+								    m->split_fn);
+					vgpu_split_state_reset(m);
+				}
+				/* Otherwise more continuations are expected. */
+			} else {
+				pr_warn_ratelimited("vgpu_rs[vm%u]: stray continuation (no split pending) fn=%u seq=%u len=%zu\n",
+						    m->vm_id, fn, rpc_seq, payload_len);
 			}
-			if (expected_pl > payload_len) {
-				u32 cmd = payload_len >= 12 ?
-					  get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 8) : 0;
-				size_t hdr_len = (fn == RPC_FN_GSP_RM_CONTROL) ? ctrl_hdr : 32u;
+			goto done;
+		}
+
+		/* A non-continuation record that arrives while a split is pending and
+		 * incomplete means the guest stopped sending continuations: abort the
+		 * split, then process this record normally (it may be the next lead). */
+		if (m->split_total > 0 && m->split_filled < m->split_total)
+			vgpu_split_abort(m, "non-continuation during split");
+
+		/* Detect whether this record is the validated lead of a denied (>64K)
+		 * split.  A split lead always fills a record exactly, so require the
+		 * record payload to equal the max single-record payload and the declared
+		 * total (header + paramsSize) to spill past it. */
+		if (fn == RPC_FN_GSP_RM_CONTROL &&
+		    payload_len == VGPU_RECORD_MAX_PAYLOAD) {
+			u32 ps = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 16);
+			size_t expected_pl;
+
+			if (vgpu_split_total_from((u32)ctrl_hdr, ps, &expected_pl) &&
+			    expected_pl > payload_len) {
 				m->split_fn = fn;
 				m->split_seq = rpc_seq;
-				m->split_rem = expected_pl - payload_len;
-				m->split_first_len = payload_len;
-				m->split_exp_rem = expected_pl - payload_len;
+				m->split_qseq = get_unaligned_le32(m->rpc_req_buf + GSPRM_ELEM_SEQ_OFF);
+				m->split_cmd = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 8);
+				m->split_total = expected_pl;
+				m->split_cont = 0;
+				m->split_overflow = false;
+
 				memset(m->split_hdr, 0, sizeof(m->split_hdr));
 				memcpy(m->split_hdr, m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF,
-				       min_t(size_t, payload_len, hdr_len));
-				if (fn == RPC_FN_GSP_RM_CONTROL) {
-					put_unaligned_le32(0x56u, m->split_hdr + 12); /* NV_ERR_NOT_SUPPORTED */
-				} else if (fn == RPC_FN_GSP_RM_ALLOC) {
-					put_unaligned_le32(0x56u, m->split_hdr + 16); /* NV_ERR_NOT_SUPPORTED */
-				}
-				pr_info("vgpu_rs[vm%u]: draining split >64K RPC fn=%u cmd=0x%08x pl=%zu exp=%zu rem=%zu\n",
-					m->vm_id, fn, cmd, payload_len, expected_pl, m->split_rem);
-				continue;
+				       min_t(size_t, payload_len, ctrl_hdr));
+				vgpu_split_begin_buf(m, fn, payload_len, expected_pl);
+				goto done;
+			}
+		} else if (fn == RPC_FN_GSP_RM_ALLOC &&
+			   payload_len == VGPU_RECORD_MAX_PAYLOAD) {
+			u32 psize = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 20);
+			size_t expected_pl;
+
+			if (vgpu_split_total_from(32u, psize, &expected_pl) &&
+			    expected_pl > payload_len) {
+				m->split_fn = fn;
+				m->split_seq = rpc_seq;
+				m->split_qseq = get_unaligned_le32(m->rpc_req_buf + GSPRM_ELEM_SEQ_OFF);
+				m->split_cmd = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 12);
+				m->split_total = expected_pl;
+				m->split_cont = 0;
+				m->split_overflow = false;
+
+				memset(m->split_hdr, 0, sizeof(m->split_hdr));
+				memcpy(m->split_hdr, m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF,
+				       min_t(size_t, payload_len,
+					     min_t(size_t, 32u, sizeof(m->split_hdr))));
+				vgpu_split_begin_buf(m, fn, payload_len, expected_pl);
+				goto done;
 			}
 		}
+
 		guest_handle_one_rpc(m, fn, rpc_seq,
 				     m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF,
 				     payload_len);
+
+done:
 		if (!READ_ONCE(m->queue_linked))
 			break;
 
@@ -3144,7 +3776,7 @@ int vgpu_rs_gsp_thread(void *data)
 			}
 			m->emul_golden_hc = 0;
 			m->emul_golden_ho = 0;
-			m->split_rem = 0;
+			vgpu_split_state_reset(m);
 			m->xp_cya1_init = false;
 			atomic_set(&m->doorbell_seen, 0);
 			{
@@ -3152,6 +3784,7 @@ int vgpu_rs_gsp_thread(void *data)
 				bool rev_ok;
 				bool reset_ok = false;
 
+				mdev_bar3_shadow_flush(m);
 				spin_lock_irqsave(&m->bar_root_lock, rflags);
 				m->bar1_revoked = true;
 				m->bar1_pd3e = 0;
@@ -3160,6 +3793,7 @@ int vgpu_rs_gsp_thread(void *data)
 				m->bar_root_epoch++;
 				atomic_inc(&m->bar_tlb_gen);
 				spin_unlock_irqrestore(&m->bar_root_lock, rflags);
+				mdev_bar3_shadow_clear(m);
 				rev_ok = mdev_revoke_bar1_hw(m);
 				mutex_lock(&m->chan_lock);
 				memset(m->tsgs, 0, sizeof(m->tsgs));

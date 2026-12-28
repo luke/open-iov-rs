@@ -61,6 +61,63 @@ MODULE_PARM_DESC(boot_gsp, "Boot real GSP-RM to INIT_DONE (default 0: read-only 
 static bool rebar_bar1 = true;
 module_param(rebar_bar1, bool, 0444);
 
+/* PCIe ASPM L1 exit latency is ~200-250us on GA106: every isolated host GPU
+ * BAR0/PRAMIN access after an idle gap stalls for that long. Guest VRAM page
+ * tables are filled through emulated BAR1/BAR3 MMIO (byte-wise stores from
+ * portMemSet), so each fill byte turns into one 200us+ PRAMIN access and VAS
+ * construction takes tens of seconds. Keep ASPM off on the GPU link while the
+ * device is claimed. */
+static bool aspm_disable = true;
+module_param(aspm_disable, bool, 0444);
+MODULE_PARM_DESC(aspm_disable, "Disable PCIe ASPM (L0s/L1/L1.1/L1.2) on the GPU link while claimed (default 1)");
+
+/* Runtime bisect switches for the MMIO/VRAM acceleration paths (default on). */
+bool vgpu_wc_enable = true;
+module_param_named(wc_enable, vgpu_wc_enable, bool, 0644);
+MODULE_PARM_DESC(wc_enable, "PRAMIN 8-byte write-combining fast path (default 1)");
+bool vgpu_ptc_enable = true;
+module_param_named(ptc_enable, vgpu_ptc_enable, bool, 0644);
+MODULE_PARM_DESC(ptc_enable, "Page-table VRAM read cache master switch (default 1)");
+bool vgpu_ptc_vas = false;
+module_param_named(ptc_vas, vgpu_ptc_vas, bool, 0644);
+MODULE_PARM_DESC(ptc_vas, "PT read cache for VAS mirror/snapshot leaf reads (default 0)");
+bool vgpu_ptc_verify = false;
+module_param_named(ptc_verify, vgpu_ptc_verify, bool, 0644);
+MODULE_PARM_DESC(ptc_verify, "Compare PT cache hits against fresh VRAM reads (debug)");
+bool vgpu_ptc_bar1_safe = true;
+module_param_named(ptc_bar1_safe, vgpu_ptc_bar1_safe, bool, 0644);
+MODULE_PARM_DESC(ptc_bar1_safe, "Bypass/invalidate PT read cache for BAR1-mapped VRAM pages (default 1)");
+bool vgpu_ptc_flush;
+module_param_named(ptc_flush, vgpu_ptc_flush, bool, 0644);
+MODULE_PARM_DESC(ptc_flush, "Write 1 to flush the PT read cache and reset verify counters (debug)");
+bool vgpu_ptc_rpc_inval;
+module_param_named(ptc_rpc_inval, vgpu_ptc_rpc_inval, bool, 0644);
+MODULE_PARM_DESC(ptc_rpc_inval, "Invalidate PT read cache around host GSP raw RPCs (debug, default 0)");
+bool vgpu_ptc_event_inval;
+module_param_named(ptc_event_inval, vgpu_ptc_event_inval, bool, 0644);
+MODULE_PARM_DESC(ptc_event_inval, "Invalidate PT read cache on guest doorbell and MMU invalidate traps (debug, default 0)");
+bool vgpu_ptc_bar1 = true;
+module_param_named(ptc_bar1, vgpu_ptc_bar1, bool, 0644);
+MODULE_PARM_DESC(ptc_bar1, "PT read cache for BAR1 sync walker reads (default 0)");
+bool vgpu_ptc_gmmu = false;
+module_param_named(ptc_gmmu, vgpu_ptc_gmmu, bool, 0644);
+MODULE_PARM_DESC(ptc_gmmu, "PT read cache for GMMU walk callbacks (default 0)");
+bool vgpu_ptc_snap = false;
+module_param_named(ptc_snap, vgpu_ptc_snap, bool, 0644);
+MODULE_PARM_DESC(ptc_snap, "PT read cache for VAS root PDB snapshot reads (default 0)");
+bool vgpu_revoke_prefilter = true;
+module_param_named(revoke_prefilter, vgpu_revoke_prefilter, bool, 0644);
+MODULE_PARM_DESC(revoke_prefilter, "Inline bbox prefilter in dma_unmap PTE revoke (default 1)");
+bool vgpu_pt_host_journal = true;
+module_param_named(pt_host_journal, vgpu_pt_host_journal, bool, 0644);
+MODULE_PARM_DESC(pt_host_journal, "Cache host-trapped VRAM PT writes to update gcopy without PRAMIN readback (default 1)");
+int vgpu_pramin_bulk_mode = 1;
+module_param_named(pramin_bulk_mode, vgpu_pramin_bulk_mode, int, 0644);
+MODULE_PARM_DESC(pramin_bulk_mode, "PRAMIN bulk read method: 0=readq loop, 1=memcpy_fromio, 2=4x unrolled readq (default 1)");
+bool vgpu_bar3_shadow = true;
+module_param_named(bar3_shadow, vgpu_bar3_shadow, bool, 0644);
+MODULE_PARM_DESC(bar3_shadow, "Map BAR3 through host-RAM shadow via VFIO sparse mmap and flush on sync (default 1)");
+
 static bool gb10_clk_boost = true;
 module_param(gb10_clk_boost, bool, 0444);
 MODULE_PARM_DESC(gb10_clk_boost, "Boost GB20B SoC GPC/SYS/UPROC/NVD clocks & ICC bandwidth to Fmax on claim (default 1)");
@@ -313,6 +370,8 @@ static uint32_t kmod_mmio_read32(void *ctx, uint32_t off)
 
 	if (!p || (off & 3u))
 		return 0xbadf0000u;
+	/* Make pending VRAM writes visible before reading GPU state. */
+	(void)vgpu_rs_pramin_flush(d);
 	return ioread32(p);
 }
 
@@ -323,6 +382,9 @@ static void kmod_mmio_write32(void *ctx, uint32_t off, uint32_t val)
 
 	if (!p || (off & 3u))
 		return;
+	/* A register write (doorbell, GSP kick, MMU invalidate...) can make the
+	 * GPU/GSP consume VRAM written via the write-combining line: flush first. */
+	(void)vgpu_rs_pramin_flush(d);
 	iowrite32(val, p);
 }
 
@@ -1045,6 +1107,280 @@ void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val)
 	kmod_mmio_write32(d, off, val);
 }
 
+static void ptc_invalidate_line(struct vgpu_rs_dev *d, u64 line)
+{
+	u32 idx;
+	unsigned long flags;
+
+	if (!d->ptc_tag)
+		return;
+	idx = (u32)((line >> 3) & (VGPU_PT_CACHE_LINES - 1u));
+	spin_lock_irqsave(&d->ptc_lock, flags);
+	if (d->ptc_tag[idx] == line + 1ULL)
+		d->ptc_tag[idx] = 0;
+	d->ptc_ver[idx]++;
+	d->ptc_seq++;
+	spin_unlock_irqrestore(&d->ptc_lock, flags);
+}
+
+static void ptc_invalidate_all(struct vgpu_rs_dev *d)
+{
+	unsigned long flags;
+
+	if (!d->ptc_tag)
+		return;
+	spin_lock_irqsave(&d->ptc_lock, flags);
+	memset(d->ptc_tag, 0, VGPU_PT_CACHE_LINES * sizeof(u64));
+	d->ptc_gen++;
+	d->ptc_seq++;
+	spin_unlock_irqrestore(&d->ptc_lock, flags);
+}
+
+/* Invalidate exactly the cache lines touched by [off, off+len).  Callers may
+ * hold pramin_lock (lock order pramin_lock -> ptc_lock); this linearizes cache
+ * invalidation with the write completion under the same lock. */
+static void ptc_invalidate_range(struct vgpu_rs_dev *d, u64 off, size_t len)
+{
+	unsigned long flags;
+	u64 l0, l1, ln;
+
+	if (!d || !d->ptc_tag || !len)
+		return;
+	l0 = off & ~7ULL;
+	l1 = (off + len - 1ULL) & ~7ULL;
+	spin_lock_irqsave(&d->ptc_lock, flags);
+	for (ln = l0; ln <= l1; ln += 8ULL) {
+		u32 idx = (u32)((ln >> 3) & (VGPU_PT_CACHE_LINES - 1u));
+
+		if (d->ptc_tag[idx] == ln + 1ULL)
+			d->ptc_tag[idx] = 0;
+		d->ptc_ver[idx]++;
+		if (l1 - ln < 8ULL)
+			break;
+	}
+	d->ptc_seq++;
+	spin_unlock_irqrestore(&d->ptc_lock, flags);
+}
+
+/* Drop every cached PT line. Called by the mdev BAR1 mapping tracker whenever
+ * the guest's BAR1 window changes: pages mapped into BAR1 are written by the
+ * guest without host exits, so any line cached before/during that mapping may
+ * be stale once the page is unmapped again. */
+void vgpu_ptc_invalidate_all(struct vgpu_rs_dev *d)
+{
+	if (d)
+		ptc_invalidate_all(d);
+}
+
+static void pramin_wc_complete_locked(struct vgpu_rs_dev *d)
+{
+	if (d->pramin_posted) {
+		mb();
+		(void)readl(d->pramin_wc);
+		rmb();
+		d->pramin_posted = false;
+	}
+}
+
+static int pramin_set_window_locked(struct vgpu_rs_dev *d, u64 addr)
+{
+	u64 win_base = addr & ~0xfffffULL;
+	u32 reg_val = (u32)(win_base >> 16);
+
+	if (d->pramin_win_valid && d->pramin_win_cur == reg_val)
+		return 0;
+	{
+		u32 win_reg = d->chip.reg_pbus_bar0_window;
+		u32 rd_win;
+
+		/* Complete posted writes in the old window before retargeting it. */
+		pramin_wc_complete_locked(d);
+		mb();
+		writel(reg_val, d->bar0_lo + win_reg);
+		rd_win = readl(d->bar0_lo + win_reg);
+		rmb();
+		if (rd_win != reg_val) {
+			d->pramin_win_valid = false;
+			return -EIO;
+		}
+		d->pramin_win_cur = reg_val;
+		d->pramin_win_valid = true;
+	}
+	return 0;
+}
+
+/* Flush the pending 8-byte write-combining line into PRAMIN.  When `complete`
+ * is true, also read back to retire posted writes (explicit ordering barrier /
+ * timer/consumer); internal line switches keep them posted for batching. */
+static int pramin_wc_flush_locked(struct vgpu_rs_dev *d, bool complete)
+{
+	if (d->pramin_wc_mask) {
+		u64 line = d->pramin_wc_addr;
+		u32 win_off = (u32)(line & 0xfffffULL);
+		u64 val = 0;
+		int rc = pramin_set_window_locked(d, line);
+
+		if (rc)
+			return rc;
+		if (d->pramin_wc_mask == 0xffu) {
+			u32 i;
+
+			for (i = 0; i < 8; i++)
+				val |= (u64)d->pramin_wc_data[i] << (8u * i);
+		} else {
+			u32 i;
+
+			/* Partial line: one read-modify-write instead of per byte.
+			 * Order against any prior posted full-line writeq. */
+			mb();
+			val = readq(d->pramin_wc + win_off);
+			for (i = 0; i < 8; i++) {
+				if (d->pramin_wc_mask & (1u << i)) {
+					val &= ~(0xffULL << (8u * i));
+					val |= (u64)d->pramin_wc_data[i] << (8u * i);
+				}
+			}
+		}
+		writeq(val, d->pramin_wc + win_off);
+		ptc_invalidate_line(d, line);
+		d->pramin_posted = true;
+		d->pramin_wc_mask = 0;
+		d->pramin_wc_addr = 0;
+	}
+	if (complete)
+		pramin_wc_complete_locked(d);
+	return 0;
+}
+
+static void pramin_wc_timer_cb(struct timer_list *t)
+{
+	struct vgpu_rs_dev *d = container_of(t, struct vgpu_rs_dev, pramin_wc_timer);
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->pramin_lock, flags);
+	if (d->pramin_wc_mask || d->pramin_posted)
+		(void)pramin_wc_flush_locked(d, true);
+	spin_unlock_irqrestore(&d->pramin_lock, flags);
+}
+
+int vgpu_rs_pramin_flush(struct vgpu_rs_dev *d)
+{
+	unsigned long flags;
+	int rc;
+
+	if (!d || !d->chip_detected || !d->bar0_lo || !d->pramin_wc)
+		return 0;
+	if (!READ_ONCE(d->pramin_wc_mask) && !READ_ONCE(d->pramin_posted))
+		return 0;
+	spin_lock_irqsave(&d->pramin_lock, flags);
+	rc = pramin_wc_flush_locked(d, true);
+	pramin_wc_complete_locked(d);
+	spin_unlock_irqrestore(&d->pramin_lock, flags);
+	return rc;
+}
+
+#define VGPU_PRAMIN_WC_MAX 64u
+
+static int pramin_write_small(struct vgpu_rs_dev *d, u64 off,
+			      const u8 *p, size_t len)
+{
+	unsigned long flags;
+	size_t i;
+	int rc = 0;
+	bool arm_timer = false;
+
+	spin_lock_irqsave(&d->pramin_lock, flags);
+	for (i = 0; i < len; i++) {
+		u64 a = off + i;
+		u64 line = a & ~7ULL;
+		u32 b = (u32)(a & 7ULL);
+
+		if (d->pramin_wc_mask && d->pramin_wc_addr != line) {
+			rc = pramin_wc_flush_locked(d, false);
+			if (rc)
+				break;
+		}
+		if (!d->pramin_wc_mask) {
+			d->pramin_wc_addr = line;
+			memset(d->pramin_wc_data, 0, sizeof(d->pramin_wc_data));
+		}
+		d->pramin_wc_data[b] = p[i];
+		d->pramin_wc_mask |= (u8)(1u << b);
+		if (d->pramin_wc_mask == 0xffu) {
+			u64 val = 0;
+			u32 j;
+
+			rc = pramin_set_window_locked(d, line);
+			if (rc)
+				break;
+			for (j = 0; j < 8; j++)
+				val |= (u64)d->pramin_wc_data[j] << (8u * j);
+			writeq(val, d->pramin_wc + (u32)(line & 0xfffffULL));
+			ptc_invalidate_line(d, line);
+			d->pramin_posted = true;
+			d->pramin_wc_mask = 0;
+			d->pramin_wc_addr = 0;
+		}
+	}
+	/* Invalidate under pramin_lock after the write is linearized; a reader
+	 * that missed the cache blocks on pramin_lock and observes pending WC data. */
+	ptc_invalidate_range(d, off, len);
+	arm_timer = (!rc && (d->pramin_wc_mask != 0 || d->pramin_posted));
+	spin_unlock_irqrestore(&d->pramin_lock, flags);
+	/* A partial line or posted full line may be polled by a running GPU without
+	 * any later host trap; guarantee visibility within one timer tick while
+	 * preserving write-combining across bursts of sequential MMIO stores. */
+	if (arm_timer && d->pramin_wc_timer_init &&
+	    !timer_pending(&d->pramin_wc_timer))
+		mod_timer(&d->pramin_wc_timer, jiffies + msecs_to_jiffies(1));
+	return rc;
+}
+
+static int pramin_read_small(struct vgpu_rs_dev *d, u64 off,
+			     u8 *p, size_t len)
+{
+	unsigned long flags;
+	size_t i = 0;
+	int rc = 0;
+
+	spin_lock_irqsave(&d->pramin_lock, flags);
+	while (i < len) {
+		u64 a = off + i;
+		u64 line = a & ~7ULL;
+		u32 b = (u32)(a & 7ULL);
+		size_t n = min_t(size_t, len - i, 8u - b);
+		u8 need = 0;
+		u32 j;
+
+		for (j = 0; j < n; j++) {
+			u32 bb = b + j;
+
+			if (d->pramin_wc_mask && d->pramin_wc_addr == line &&
+			    (d->pramin_wc_mask & (1u << bb)))
+				p[i + j] = d->pramin_wc_data[bb];
+			else
+				need |= (u8)(1u << j);
+		}
+		if (need) {
+			u64 val;
+
+			rc = pramin_set_window_locked(d, line);
+			if (rc)
+				break;
+			/* Order pending WC writes before the PCIe read. */
+			mb();
+			val = readq(d->pramin_wc + (u32)(line & 0xfffffULL));
+			for (j = 0; j < n; j++) {
+				if (need & (1u << j))
+					p[i + j] = (u8)((val >> (8u * (b + j))) & 0xffu);
+			}
+		}
+		i += n;
+	}
+	spin_unlock_irqrestore(&d->pramin_lock, flags);
+	return rc;
+}
+
 int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			 void *buf, size_t len, bool write)
 {
@@ -1060,6 +1396,25 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
 		return -ERANGE;
 
+	/* Fast path for guest MMIO-sized accesses: write-combine sub-line writes
+	 * in an 8-byte line so sequential byte stores (page-table fills, memset
+	 * of channel buffers) become full posted writeq transactions instead of
+	 * one PRAMIN RMW read + write + readback per byte. */
+	if (len <= VGPU_PRAMIN_WC_MAX && vgpu_wc_enable)
+		return write ? pramin_write_small(d, phys_fb_off, p, len)
+			     : pramin_read_small(d, phys_fb_off, p, len);
+
+	/* Flush any pending combined line before a bulk transfer. */
+	{
+		unsigned long flags;
+		int frc;
+
+		spin_lock_irqsave(&d->pramin_lock, flags);
+		frc = pramin_wc_flush_locked(d, true);
+		spin_unlock_irqrestore(&d->pramin_lock, flags);
+		if (frc)
+			return frc;
+	}
 	/* Bound pramin_lock hold to at most 4 KiB per acquire so large copies
 	 * never disable host IRQs for extended durations (Astra #25).
 	 * Cache the 1 MiB BAR0 PRAMIN window register under pramin_lock to avoid
@@ -1071,26 +1426,35 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 		u64 win_base = addr & ~0xfffffULL;
 		u32 win_off = (u32)(addr - win_base);
 		u32 win_off_start = win_off;
-		u32 reg_val = (u32)(win_base >> 16);
 		size_t win_avail = 0x100000u - win_off;
 		size_t chunk = min_t(size_t, len - done, min_t(size_t, win_avail, 4096u));
 		size_t remain = chunk;
 
 		spin_lock_irqsave(&d->pramin_lock, flags);
-		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
-			u32 win_reg = d->chip.reg_pbus_bar0_window;
-			u32 rd_win;
-			mb();
-			writel(reg_val, d->bar0_lo + win_reg);
-			rd_win = readl(d->bar0_lo + win_reg);
-			rmb();
-			if (rd_win != reg_val) {
-				d->pramin_win_valid = false;
-				spin_unlock_irqrestore(&d->pramin_lock, flags);
-				return -EIO;
+		if (pramin_set_window_locked(d, addr) != 0) {
+			spin_unlock_irqrestore(&d->pramin_lock, flags);
+			return -EIO;
+		}
+		if (!write && vgpu_pramin_bulk_mode == 1) {
+			memcpy_fromio(p + done, d->pramin_wc + win_off, chunk);
+			done += chunk;
+			win_off += (u32)chunk;
+			remain = 0;
+		} else if (!write && vgpu_pramin_bulk_mode == 2) {
+			while (remain >= 32 && (win_off & 7u) == 0) {
+				u64 v0 = readq(d->pramin_wc + win_off);
+				u64 v1 = readq(d->pramin_wc + win_off + 8u);
+				u64 v2 = readq(d->pramin_wc + win_off + 16u);
+				u64 v3 = readq(d->pramin_wc + win_off + 24u);
+
+				put_unaligned_le64(v0, p + done);
+				put_unaligned_le64(v1, p + done + 8u);
+				put_unaligned_le64(v2, p + done + 16u);
+				put_unaligned_le64(v3, p + done + 24u);
+				done += 32;
+				win_off += 32;
+				remain -= 32;
 			}
-			d->pramin_win_cur = reg_val;
-			d->pramin_win_valid = true;
 		}
 
 		while (remain > 0) {
@@ -1141,6 +1505,8 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			mb();
 			(void)readl(d->pramin_wc + flush_off);
 			rmb();
+			d->pramin_posted = false;
+			ptc_invalidate_range(d, addr, chunk);
 		}
 		spin_unlock_irqrestore(&d->pramin_lock, flags);
 	}
@@ -1161,6 +1527,9 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		return -EINVAL;
 	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
 		return -ERANGE;
+
+	/* Direct memset_io bypasses the PRAMIN write-combining line: empty it. */
+	(void)vgpu_rs_pramin_flush(d);
 
 	while (done < len) {
 		unsigned long flags;
@@ -1188,6 +1557,7 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		mb();
 		rb = readl(d->pramin_wc + ((win_off + chunk - 1u) & ~3u));
 		rmb();
+		ptc_invalidate_range(d, addr, chunk);
 		hw_ns = ktime_get_ns() - t_chunk;
 		spin_unlock_irqrestore(&d->pramin_lock, flags);
 
@@ -1286,11 +1656,15 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 		mutex_unlock(&d->rpc_lock);
 		return -ENODEV;
 	}
+	if (vgpu_ptc_rpc_inval)
+		ptc_invalidate_all(d);
 	rc = vgpu_rm_raw_rpc(&d->boot, &mmio, &clk, &qops,
 			     function, req, req_len,
 			     d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
 			     d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
 			     &res, &rlen);
+	if (vgpu_ptc_rpc_inval)
+		ptc_invalidate_all(d);
 	if (rc == VGPU_OK) {
 		if (out_rpc_result)
 			*out_rpc_result = res;
@@ -1316,10 +1690,14 @@ int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 
 	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 	mutex_lock(&d->rpc_lock);
+	if (vgpu_ptc_rpc_inval)
+		ptc_invalidate_all(d);
 	rc = vgpu_rm_alloc_host_client(&d->boot, &mmio, &clk, &qops,
 				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
 				       d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
 				       h_client, h_dev, h_subdev);
+	if (vgpu_ptc_rpc_inval)
+		ptc_invalidate_all(d);
 	mutex_unlock(&d->rpc_lock);
 	return rc;
 }
@@ -1340,10 +1718,14 @@ int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 		mutex_unlock(&d->rpc_lock);
 		return -ENODEV;
 	}
+	if (vgpu_ptc_rpc_inval)
+		ptc_invalidate_all(d);
 	rc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
 				 d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
 				 d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
 				 h_root, h_parent, h_object);
+	if (vgpu_ptc_rpc_inval)
+		ptc_invalidate_all(d);
 	mutex_unlock(&d->rpc_lock);
 	return rc;
 }
@@ -3270,6 +3652,16 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 {
 	if (!d)
 		return;
+	if (d->pramin_wc_timer_init) {
+		timer_delete_sync(&d->pramin_wc_timer);
+		d->pramin_wc_timer_init = false;
+	}
+	kvfree(d->ptc_tag);
+	kvfree(d->ptc_val);
+	kvfree(d->ptc_ver);
+	d->ptc_tag = NULL;
+	d->ptc_val = NULL;
+	d->ptc_ver = NULL;
 	vgpu_rs_mdev_exit(d);
 	run_teardown_if_needed(d);
 	/* Dispose PF-owned golden capture DMA ONLY after GSP teardown or emergency PF
@@ -3291,6 +3683,14 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 	if (d->devres_grp) {
 		devres_release_group(&d->pdev->dev, d->devres_grp);
 		d->devres_grp = NULL;
+	}
+	if (d->aspm_disabled && d->pdev && !d->boot_leaked) {
+		int aspm_rc = pci_enable_link_state(d->pdev,
+				PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1 |
+				PCIE_LINK_STATE_L1_1 | PCIE_LINK_STATE_L1_2);
+		pr_info("vgpu_rs: %s PCIe ASPM restore rc=%d\n",
+			pci_name(d->pdev), aspm_rc);
+		d->aspm_disabled = false;
 	}
 	if (d->pm_locked && !d->boot_leaked) {
 		power_unlock_dev(d->pdev, d->pdev_rpm_was_auto);
@@ -3343,6 +3743,20 @@ static int __init vgpu_rs_init(void)
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
 	spin_lock_init(&d->pramin_lock);
+	timer_setup(&d->pramin_wc_timer, pramin_wc_timer_cb, 0);
+	d->pramin_wc_timer_init = true;
+	spin_lock_init(&d->ptc_lock);
+	d->ptc_tag = kvcalloc(VGPU_PT_CACHE_LINES, sizeof(u64), GFP_KERNEL);
+	d->ptc_val = kvcalloc(VGPU_PT_CACHE_LINES, sizeof(u64), GFP_KERNEL);
+	d->ptc_ver = kvcalloc(VGPU_PT_CACHE_LINES, sizeof(u32), GFP_KERNEL);
+	if (!d->ptc_tag || !d->ptc_val || !d->ptc_ver) {
+		kvfree(d->ptc_tag);
+		kvfree(d->ptc_val);
+		kvfree(d->ptc_ver);
+		d->ptc_tag = NULL;
+		d->ptc_val = NULL;
+		d->ptc_ver = NULL;
+	}
 
 	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));
 	if (!d->pdev) {
@@ -3387,6 +3801,15 @@ static int __init vgpu_rs_init(void)
 	d->pm_locked = true;
 	msleep(50);
 
+	if (aspm_disable) {
+		int aspm_rc = pci_disable_link_state(d->pdev,
+				PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1 |
+				PCIE_LINK_STATE_L1_1 | PCIE_LINK_STATE_L1_2);
+		d->aspm_disabled = (aspm_rc == 0);
+		pr_info("vgpu_rs: %s PCIe ASPM disable (L0s/L1/L1.1/L1.2) rc=%d\n",
+			pci_name(d->pdev), aspm_rc);
+	}
+
 	device_release_driver(&d->pdev->dev);
 	/* Open a devres group on the unbound pci_dev so firmware_loader devm_fw_name
 	 * entries attached during request_firmware() are cleanly released on unload;
@@ -3408,6 +3831,8 @@ static int __init vgpu_rs_init(void)
 static void __exit vgpu_rs_exit(void)
 {
 	vgpu_fault_test_exit();
+	if (g_dev)
+		(void)vgpu_rs_pramin_flush(g_dev);
 	cleanup_dev(g_dev);
 	g_dev = NULL;
 	vgpu_rs_mdev_compat_exit();

@@ -401,6 +401,8 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 			return;
 		}
 
+		/* Register reads may observe GPU state driven by pending VRAM writes. */
+		(void)vgpu_rs_pramin_flush(d);
 		spin_lock_irqsave(&m->bar0_lock, flags);
 		handled = vgpu_guest_bar0_read32(m->bar0_model, off, ktime_get_ns(), &val);
 		spin_unlock_irqrestore(&m->bar0_lock, flags);
@@ -574,9 +576,10 @@ static void mdev_dump_active_chans(struct vgpu_rs_mdev *m)
 		const struct vgpu_guest_chan *c = &m->chans[ci];
 		if (!c->active)
 			continue;
-		pr_info("vgpu_rs[vm%u]: CHAN[%u] ho=0x%x cid=%u eng=0x%x flags=0x%x gtok=0x%x htok=0x%x mir=%d ce=%u pce=%u gr=%u dec=%u enc=%u sh=%u\n",
-			m->vm_id, ci, c->ho, c->cid, c->eng_type, c->flags,
-			c->guest_token, c->work_token, c->mirror_installed,
+		pr_info("vgpu_rs[vm%u]: CHAN[%u] ho=0x%x hc=0x%x hp=0x%x cid=%u eng=0x%x flags=0x%x gchid=%u gtok=0x%x htok=0x%x tb=%d rll=%u mir=%d ce=%u pce=%u gr=%u dec=%u enc=%u sh=%u\n",
+			m->vm_id, ci, c->ho, c->hc, c->hp, c->cid, c->eng_type, c->flags,
+			(unsigned)((((c->flags >> 12) & 0x1ffu) * 8u) + ((c->flags >> 8) & 7u)),
+			c->guest_token, c->work_token, c->token_bound, c->runlist_locked, c->mirror_installed,
 			c->is_ce_chan, c->is_phys_ce, c->has_gr_obj,
 			c->is_nvdec_chan, c->is_nvenc_chan, c->is_shadowed);
 	}
@@ -824,7 +827,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 					}
 				}
 				mutex_unlock(&m->chan_lock);
-				(void)mdev_sync_all_vas(m);
+				(void)mdev_sync_dirty_vas_roots(m);
 			}
 			continue;
 		}
@@ -861,12 +864,12 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			wait_event_timeout(m->reconcile_wq,
 					   READ_ONCE(m->ce_reconcile_pending) == 0u,
 					   msecs_to_jiffies(2000));
-		pre_rc = mdev_sync_all_vas(m);
+		pre_rc = mdev_sync_dirty_vas_roots(m);
 
 		mutex_lock(&m->chan_lock);
 		if (pre_rc == 0 && m->mmu_flush_pending) {
 			mutex_unlock(&m->chan_lock);
-			pre_rc = mdev_sync_all_vas(m);
+			pre_rc = mdev_sync_dirty_vas_roots(m);
 			mutex_lock(&m->chan_lock);
 		}
 		if (ring_db && pre_sync_ci < ARRAY_SIZE(m->chans)) {
@@ -956,7 +959,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			overlay_seq = 0ULL;
 			/* Re-sync from real guest VRAM to evict speculative overlay entries;
 			 * quarantine if eviction or MMU flush fails (Astra R5/R6 #8). */
-			ev_rc = mdev_sync_all_vas(m);
+			ev_rc = mdev_sync_dirty_vas_roots(m);
 			mutex_lock(&m->chan_lock);
 			if (ev_rc != 0) {
 				if (m->rel_fsm)
@@ -1103,6 +1106,22 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 	int tlk_rc;
 	u64 db_t0 = ktime_get_ns();
 
+	/* Flush host-RAM BAR3 shadow pages before the GPU/GSP consumes guest
+	 * page tables/instance memory, then retire any combined PRAMIN line. */
+	mdev_bar3_shadow_flush(m);
+	mdev_bar3_shadow_sync_epoch(m);
+	/* Doorbell submission consumes guest page tables/instance memory from
+	 * VRAM: make every pending write-combined line visible to GPU/GSP first. */
+	(void)vgpu_rs_pramin_flush(m->parent);
+	if (vgpu_ptc_event_inval)
+		vgpu_ptc_invalidate_all(m->parent);
+
+	{
+		static atomic_t diag_db_logged = ATOMIC_INIT(0);
+		if (atomic_inc_return(&diag_db_logged) <= 300)
+			pr_debug("vgpu_rs[vm%u]: DIAG DB off=0x%x tok=0x%x\n", m->vm_id, off, guest_tok);
+	}
+
 	/* Gate admission AND account this doorbell in active_doorbells BEFORE
 	 * preliminary BAR1/VAS sync so teardown cannot race hardware programming
 	 * after dropping chan_lock for root FREE (Astra R4 #4, R11 #10). */
@@ -1112,7 +1131,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		return;
 	}
 
-	if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m) != 0) {
+	if (mdev_bar1_sync_required(m) && mdev_sync_bar1_hw(m) != 0) {
 		pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (BAR1 sync/flush failed)\n",
 				   m->vm_id, guest_tok);
 		goto doorbell_out;
@@ -1133,7 +1152,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 	{
 		int vas_rc = (tlk_rc == VGPU_OK)
 			? mdev_sync_vas_for_doorbell(m, host_tok)
-			: mdev_sync_all_vas(m);
+			: mdev_sync_dirty_vas_roots(m);
 		if (vas_rc != 0) {
 			pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (VAS sync/MMU flush failed rc=%d)\n",
 					   m->vm_id, guest_tok, vas_rc);
@@ -1223,8 +1242,10 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		}
 	} else {
 		static u32 unmap_dump = 0;
-		pr_info_ratelimited("vgpu_rs[vm%u]: DOORBELL off=0x%x tok=0x%x (unmapped — blocked)\n",
-				    m->vm_id, off, guest_tok);
+		pr_info_ratelimited("vgpu_rs[vm%u]: DOORBELL off=0x%x tok=0x%x rl=%u chid=%u (unmapped — blocked)\n",
+				    m->vm_id, off, guest_tok,
+				    mdev_is_v3(m) ? ((guest_tok >> 16) & 0x7fu) : (guest_tok >> 16),
+				    mdev_is_v3(m) ? (guest_tok & 0xfffu) : (guest_tok & 0xffffu));
 		if (unmap_dump++ == 0u)
 			mdev_dump_active_chans(m);
 	}
@@ -1235,6 +1256,12 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		vgpu_db_lat_record(&m->prof_db_lat, db_dt_ns);
 	}
 doorbell_out:
+	{
+		u64 db_ms = (ktime_get_ns() - db_t0) / 1000000ULL;
+		if (db_ms >= 50ULL)
+			pr_debug("vgpu_rs[vm%u]: DIAG DB_SLOW off=0x%x tok=0x%x ms=%llu\n",
+				m->vm_id, off, guest_tok, db_ms);
+	}
 	mdev_doorbell_exit(m);
 }
 
@@ -1277,9 +1304,14 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		m->xp_cya1_init = true;
 		return;
 	}
+	/* Register writes can trigger GPU/GSP work that consumes pending VRAM
+	 * writes (doorbells, VAS updates): flush the combining line first. */
+	(void)vgpu_rs_pramin_flush(m->parent);
 	if (count == 4 && off == 0x00001704u) {
 		u32 bval = get_unaligned_le32(src);
 		if ((bval & 0x80000000u) && mdev_doorbell_enter(m)) {
+			mdev_bar3_shadow_flush(m);
+			mdev_bar3_shadow_sync_epoch(m);
 			mdev_bar1_mark_dirty(m);
 			(void)mdev_sync_bar1_hw(m);
 			mdev_doorbell_exit(m);
@@ -1287,6 +1319,8 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 	}
 	if (count == 4 && off == 0x00100cb8u) {
 		if (mdev_doorbell_enter(m)) {
+			mdev_bar3_shadow_flush(m);
+			mdev_bar3_shadow_sync_epoch(m);
 			(void)mdev_sync_bar1_hw(m);
 			mdev_doorbell_exit(m);
 		}
@@ -1322,17 +1356,23 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		case VGPU_TRAP_BOOTER_LOADED:
 			pr_info("vgpu_rs[vm%u]: guest Booter Load -> rmargs_gpa=0x%llx\n",
 				m->vm_id, act.arg_u64);
+			mdev_bar3_shadow_flush(m);
+			mdev_bar3_shadow_sync_epoch(m);
 			atomic_set(&m->gsp_kick, 1);
 			wake_up_interruptible(&m->gsp_wq);
 			break;
 		case VGPU_TRAP_GB202_COT_BOOT:
 			pr_info("vgpu_rs[vm%u]: guest GB202 FSP-COT boot -> boot_params_gpa=0x%llx\n",
 				m->vm_id, act.arg_u64);
+			mdev_bar3_shadow_flush(m);
+			mdev_bar3_shadow_sync_epoch(m);
 			atomic_set(&m->gsp_kick, 1);
 			wake_up_interruptible(&m->gsp_wq);
 			break;
 		case VGPU_TRAP_BOOTER_UNLOADED:
 			pr_info("vgpu_rs[vm%u]: guest Booter Unload -> cold reset\n", m->vm_id);
+			mdev_bar3_shadow_flush(m);
+			mdev_bar3_shadow_sync_epoch(m);
 			wake_up_interruptible(&m->gsp_wq);
 			if (m->gsp_thread)
 				(void)wait_event_timeout(m->reset_wq,
@@ -1340,16 +1380,47 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 							 msecs_to_jiffies(5000));
 			break;
 		case VGPU_TRAP_GSP_QUEUE_KICK:
+			mdev_bar3_shadow_flush(m);
+			mdev_bar3_shadow_sync_epoch(m);
 			atomic_set(&m->gsp_kick, 1);
 			wake_up_interruptible(&m->gsp_wq);
 			break;
 		case VGPU_TRAP_MMU_INVALIDATE:
+			mdev_bar3_shadow_flush(m);
+			mdev_bar3_shadow_sync_epoch(m);
 			/* Join the same admission/drain barrier as doorbells so teardown
 			 * cannot race BAR1/VAS hardware sync (Astra R5 #4, R11 #10). */
 			if (mdev_doorbell_enter(m)) {
-				(void)mdev_sync_bar1_hw(m);
+				u32 pdb = 0, updb = 0;
+				u64 pdb_pa = 0ULL;
+				bool pdb_hint = false;
+
+				if (vgpu_ptc_event_inval)
+					vgpu_ptc_invalidate_all(m->parent);
+				/* BAR1 PT pages can live in SYS memory or inside the
+				 * direct BAR1 aperture, neither of which is tracked by
+				 * bar1_sync.dirty_gen.  Then bar1_sync_unsafe stays true
+				 * and every MMU invalidate refreshes the HW mirror; when
+				 * all PT pages are trapped VRAM pages, dirty_gen suffices. */
+				if (mdev_bar1_sync_required(m))
+					(void)mdev_sync_bar1_hw(m);
 				mdev_mark_bar1_mapped_pts_dirty(m);
-				(void)mdev_sync_all_vas(m);
+				/* Guest OpenRM programs NV_PMMU_INVALIDATE_PDB with PDB>>8
+				 * before triggering.  When it names an existing root, sync
+				 * that root (plus tracked dirty roots) instead of every
+				 * SYS-containing VAS in the VM. */
+				if (!vgpu_guest_bar0_read32(m->bar0_model, 0x00b830a0u,
+							    0ULL, &pdb) &&
+				    !vgpu_guest_bar0_read32(m->bar0_model, 0x00b830a4u,
+							    0ULL, &updb) &&
+				    pdb != 0u && updb == 0u) {
+					pdb_pa = (u64)pdb << 8;
+					pdb_hint = true;
+				}
+				if (pdb_hint)
+					(void)mdev_sync_dirty_vas_for_pdb(m, pdb_pa);
+				else
+					(void)mdev_sync_dirty_vas_roots(m);
 				mdev_doorbell_exit(m);
 			}
 			break;

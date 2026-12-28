@@ -5,6 +5,12 @@
 
 #include "vgpu_rs_mdev_internal.h"
 
+/* NVIDIA's 570.144 UMD submits pushbuffer segments larger than 64K dwords
+ * (observed: 122897 dw during NVENC init on GA106). The legacy CE guard scans
+ * guest memory directly with heap-backed buffers, so allow large GPEs up to
+ * 1M dwords (4 MiB); the hardware GPFIFO length field permits up to 2M. */
+#define MDEV_CE_LEGACY_PB_MAX_DW 1048576u
+
 static int mdev_ce_rw_va(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			 u64 va, void *buf, size_t len, bool write);
 static u32 mdev_reap_shadow_chan_locked(struct vgpu_rs_mdev *m,
@@ -1370,7 +1376,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		}
 		pb_va = (mdev_is_v3(m) ? batch_pb_ext_base : 0ULL) |
 			((u64)(gpe[1] & 0xffu) << 32) | (u64)(gpe[0] & ~3u);
-		if (dw > 65536u) {
+		if (dw > MDEV_CE_LEGACY_PB_MAX_DW) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: dw=%u gpe=[0x%x,0x%x]\n",
 					    m->vm_id, dw, gpe[0], gpe[1]);
 			ok_all = false;
@@ -1879,7 +1885,7 @@ void mdev_finish_ce_reconcile(struct vgpu_rs_mdev *m, u32 pending_claims)
 
 	if (pending_claims == 0u)
 		return;
-	rec_rc = mdev_sync_all_vas(m);
+	rec_rc = mdev_sync_dirty_vas_roots(m);
 
 	if (rec_rc == 0 &&
 	    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_RECONCILE_FAIL))
@@ -2142,7 +2148,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					break;
 				}
 				dw = (gpe1 >> 10) & 0x1fffffu;
-				if (dw > 65536u) {
+				if (dw > VGPU_CE_SHADOW_PB_CAP_DW) {
 					ok_all = false;
 					break;
 				}
@@ -2363,7 +2369,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 						}
 					}
 					mutex_unlock(&m->chan_lock);
-					(void)mdev_sync_all_vas(m);
+					(void)mdev_sync_dirty_vas_roots(m);
 				}
 				continue;
 			}
@@ -2559,12 +2565,12 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				wait_event_timeout(m->reconcile_wq,
 						   READ_ONCE(m->ce_reconcile_pending) == 0u,
 						   msecs_to_jiffies(2000));
-			pre_rc = mdev_sync_all_vas(m);
+			pre_rc = mdev_sync_dirty_vas_roots(m);
 
 			mutex_lock(&m->chan_lock);
 			if (pre_rc == 0 && m->mmu_flush_pending) {
 				mutex_unlock(&m->chan_lock);
-				pre_rc = mdev_sync_all_vas(m);
+				pre_rc = mdev_sync_dirty_vas_roots(m);
 				mutex_lock(&m->chan_lock);
 			}
 			if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_UNMAP_DURING_PREP)) {
@@ -2628,7 +2634,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				int ev_rc;
 				mdev_detach_ce_pre_overlays(m, overlay_seq);
 				overlay_seq = 0ULL;
-				ev_rc = mdev_sync_all_vas(m);
+				ev_rc = mdev_sync_dirty_vas_roots(m);
 				if (ev_rc != 0) {
 					mutex_lock(&m->chan_lock);
 					if (m->rel_fsm)
@@ -2780,7 +2786,7 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work)
 		if (do_rescan) {
 			bool sync_ok = true;
 
-			if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m) != 0)
+			if (mdev_bar1_sync_required(m) && mdev_sync_bar1_hw(m) != 0)
 				sync_ok = false;
 			if (sync_ok && READ_ONCE(m->ce_reconcile_pending) != 0u)
 				wait_event_timeout(m->reconcile_wq,
@@ -2788,7 +2794,7 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work)
 						   msecs_to_jiffies(2000));
 			if (sync_ok) {
 				mdev_mark_bar1_mapped_pts_dirty(m);
-				if (mdev_sync_all_vas(m) != 0)
+				if (mdev_sync_dirty_vas_roots(m) != 0)
 					sync_ok = false;
 			}
 			if (sync_ok)

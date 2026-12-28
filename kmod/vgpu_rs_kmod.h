@@ -68,6 +68,8 @@ enum vgpu_pf_stop_state {
 	VGPU_PF_STOP_FAILED = 3,
 };
 
+#define VGPU_PT_CACHE_LINES 8192u
+
 struct vgpu_rs_dev {
 	struct pci_dev *pdev;
 	struct pci_dev *bridge;
@@ -82,6 +84,7 @@ struct vgpu_rs_dev {
 	bool region_req;
 	bool dev_enabled;
 	bool pm_locked;
+	bool aspm_disabled;
 	bool bridge_rpm_was_auto;
 	bool sibling_rpm_was_auto;
 	bool pdev_rpm_was_auto;
@@ -177,6 +180,24 @@ struct vgpu_rs_dev {
 	spinlock_t pramin_lock;
 	u32 pramin_win_cur;
 	bool pramin_win_valid;
+	/* PRAMIN write-combining line (protected by pramin_lock): coalesces
+	 * sequential sub-8-byte guest MMIO writes (page-table fills, memset on
+	 * VRAM mappings) into full posted writeq transactions instead of one
+	 * RMW read + write + readback per byte. */
+	u64 pramin_wc_addr;      /* 8-byte-aligned VRAM offset of pending line */
+	u8 pramin_wc_data[8];
+	u8 pramin_wc_mask;       /* bit i: byte i pending write */
+	bool pramin_posted;      /* posted PRAMIN writes await readback */
+	struct timer_list pramin_wc_timer; /* delayed flush for pending WC line */
+	bool pramin_wc_timer_init;
+	/* 8-byte-line read cache for guest page-table VRAM reads (host VAS/BAR1
+	 * walkers and mirror snapshots). Invalidated on every VRAM write. */
+	spinlock_t ptc_lock;
+	u64 ptc_gen;
+	u64 ptc_seq; /* monotonic invalidation sequence for whole-page cache fills */
+	u64 *ptc_tag;            /* line_addr + 1; 0 = empty */
+	u64 *ptc_val;
+	u32 *ptc_ver;
 	u8 *rpc_tx_buf;
 	u8 *rpc_rx_buf;
 	struct vgpu_gsp_static_info static_info;
@@ -242,6 +263,10 @@ u32 vgpu_rs_phys_read32(struct vgpu_rs_dev *d, u32 off);
 void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val);
 int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			 void *buf, size_t len, bool write);
+/* Flush pending PRAMIN write-combining line and complete posted writes. Call
+ * before any GPU/GSP consumer can observe VRAM (doorbells, RPCs, registers). */
+int vgpu_rs_pramin_flush(struct vgpu_rs_dev *d);
+void vgpu_ptc_invalidate_all(struct vgpu_rs_dev *d);
 int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,
