@@ -117,7 +117,7 @@ pub fn ce_validate_and_rebuild_gpe_slot(
     if pb_cap_dw == 0u32 || pb_cap_dw > 262_144u32 || pb_cap_dw > CE_SHADOW_MAX_PB_DW {
         return None;
     }
-    if host_dw == 0u32 || host_dw > 65536u32 {
+    if host_dw == 0u32 || host_dw > 262_144u32 {
         return None;
     }
     let end_dw = pb_off_dw.checked_add(host_dw)?;
@@ -856,6 +856,61 @@ fn is_gb202_mem_scrub_launch(profile_id: u32, val: u32) -> bool {
         && (val & (1u32 << 10)) == 0
 }
 
+/// Compute the exact byte span a physical block-linear SRC or DST operand
+/// touches, mirroring the block-linear geometry used by
+/// [`shadow_check_virt_footprint`] for the virtual case.
+///
+/// Returns `None` when the destination/source surface geometry is invalid or
+/// unmodeled (reserved `blk_size` bits, zero `width`/`height`/`comp_mult`,
+/// `origin`/`layer` out of range, or origin+line overflow), in which case the
+/// launch MUST be rejected (unlike the virtual path, there is no shadow-hole
+/// interest, but the aperture / pin planning still needs a span).  The returned
+/// `Some(surf_bytes)` is the full aligned block-linear surface footprint, which
+/// upper-bounds every byte the hardware touches and is therefore a safe span
+/// for slice containment (`ce_plan_phys_vid`), Astra C1 `inst_base` exclusion,
+/// and sysmem pinning.
+#[allow(clippy::too_many_arguments)]
+fn phys_blocklinear_span(st: &CeBatchState, val: u32, lc: u64, is_src: bool) -> Option<u64> {
+    let (cm, blk_size, width, height, depth, layer, origin) = if is_src {
+        let (scm, _) = remap_comp_multipliers(val, st.regs.remap_comp);
+        (
+            scm,
+            st.regs.src_blk_size,
+            st.regs.src_width,
+            st.regs.src_height,
+            st.regs.src_depth,
+            st.regs.src_layer,
+            st.regs.src_origin,
+        )
+    } else {
+        let (_, dcm) = remap_comp_multipliers(val, st.regs.remap_comp);
+        (
+            dcm,
+            st.regs.dst_blk_size,
+            st.regs.dst_width,
+            st.regs.dst_height,
+            st.regs.dst_depth,
+            st.regs.dst_layer,
+            st.regs.dst_origin,
+        )
+    };
+    let lc_u32 = u32::try_from(lc).unwrap_or(u32::MAX);
+    let ox = origin & 0xffffu32;
+    let oy = (origin >> 16) & 0xffffu32;
+    ce_blocklinear_surface_bytes(
+        blk_size,
+        width,
+        height,
+        depth,
+        layer,
+        ox,
+        oy,
+        st.regs.line_len,
+        lc_u32,
+        cm,
+    )
+}
+
 /// Hardware-accurate virtual SRC (read) & virtual DST (write) footprint check
 /// for shadowed physical-CE channels (`clc6b5.h` / `clc7b5.h`).
 ///
@@ -1318,22 +1373,37 @@ fn ce_handle_one_method<O: CeScanOps>(
             // which zero-fills OFFSET_OUT without reading OFFSET_IN).
             if (val & (1u32 << 12)) != 0 && !is_gb202_mem_scrub_launch(st.profile_id, val) {
                 let g_pa = ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
-                let pitch_neg = lc > 1 && (st.regs.pitch_in & 0x8000_0000u32) != 0;
                 let (Some(hp_idx), Some(lp_idx)) = (*in_hi_p, *in_lo_p) else {
                     return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
                 };
-                if (val & (1u32 << 7)) == 0 || pitch_neg {
-                    return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
-                }
+                // Pitch SRC uses the linear `ce_launch_spans` span and rejects a
+                // negative multiline pitch. Block-linear SRC uses the exact
+                // surface footprint (no pitch register) and rejects ONLY when the
+                // geometry is invalid/unmodeled (isolation-preserving: no false
+                // rejects for valid block-linear physical SRC).
+                let src_is_pitch = (val & (1u32 << 7)) != 0;
+                let phys_src_span = if src_is_pitch {
+                    if lc > 1 && (st.regs.pitch_in & 0x8000_0000u32) != 0 {
+                        return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                    }
+                    src_span
+                } else {
+                    match phys_blocklinear_span(st, val, lc, true) {
+                        Some(s) => s,
+                        None => {
+                            return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                        }
+                    }
+                };
                 let h_pa = if st.regs.src_pm == 0 {
-                    ce_plan_phys_vid(st.slice, g_pa, src_span, false, &[], 0)
+                    ce_plan_phys_vid(st.slice, g_pa, phys_src_span, false, &[], 0)
                 } else if st.regs.src_pm == 1 || st.regs.src_pm == 2 {
-                    pin_contiguous_sys(ops, g_pa, src_span)
+                    pin_contiguous_sys(ops, g_pa, phys_src_span)
                 } else {
                     None
                 };
                 let Some(h_pa) = h_pa else {
-                    return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                    return st.fail(CeFailReason::PhysSrcBlocked, g_pa, phys_src_span);
                 };
                 let h_hi = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
                 let h_lo = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
@@ -1355,22 +1425,38 @@ fn ce_handle_one_method<O: CeScanOps>(
             // Physical DST validation & relocation (with Astra C1 inst_base guard).
             if (val & (1u32 << 13)) != 0 {
                 let g_pa = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
-                let pitch_neg = lc > 1 && (st.regs.pitch_out & 0x8000_0000u32) != 0;
                 let (Some(hp_idx), Some(lp_idx)) = (*out_hi_p, *out_lo_p) else {
                     return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
                 };
-                if (val & (1u32 << 8)) == 0 || pitch_neg {
-                    return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
-                }
+                // Pitch DST uses the linear `ce_launch_spans` span and rejects a
+                // negative multiline pitch. Block-linear DST uses the exact
+                // surface footprint (no pitch register) and rejects ONLY when the
+                // geometry is invalid/unmodeled, out of slice, overlapping an
+                // inst_base, or unpinnable (isolation-preserving: no false rejects
+                // for valid block-linear physical DST).
+                let dst_is_pitch = (val & (1u32 << 8)) != 0;
+                let phys_dst_span = if dst_is_pitch {
+                    if lc > 1 && (st.regs.pitch_out & 0x8000_0000u32) != 0 {
+                        return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                    }
+                    dst_span
+                } else {
+                    match phys_blocklinear_span(st, val, lc, false) {
+                        Some(s) => s,
+                        None => {
+                            return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                        }
+                    }
+                };
                 let h_pa = if st.regs.dst_pm == 0 {
-                    ce_plan_phys_vid(st.slice, g_pa, dst_span, true, &st.insts, st.inst_cnt)
+                    ce_plan_phys_vid(st.slice, g_pa, phys_dst_span, true, &st.insts, st.inst_cnt)
                 } else if st.regs.dst_pm == 1 || st.regs.dst_pm == 2 {
-                    pin_contiguous_sys(ops, g_pa, dst_span)
+                    pin_contiguous_sys(ops, g_pa, phys_dst_span)
                 } else {
                     None
                 };
                 let Some(h_pa) = h_pa else {
-                    return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                    return st.fail(CeFailReason::PhysDstBlocked, g_pa, phys_dst_span);
                 };
                 let h_hi = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
                 let h_lo = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
@@ -1396,7 +1482,7 @@ fn ce_handle_one_method<O: CeScanOps>(
                         orig_src_gpa,
                         g_pa,
                         h_pa,
-                        dst_span,
+                        phys_dst_span,
                     )
                 {
                     return false;
