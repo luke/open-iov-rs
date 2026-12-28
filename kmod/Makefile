@@ -114,7 +114,26 @@ SYMS := \
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
 	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
-	vgpu_allowlist_decide vgpu_fbheap_avail_slices_v1 \
+	vgpu_allowlist_decide \
+	vgpu_rpc_decode_record vgpu_rpc_encode_reply \
+	vgpu_fbheap_storage_size vgpu_fbheap_init \
+	vgpu_fbheap_note_rm_alloc vgpu_fbheap_build vgpu_fbheap_scrub_begin \
+	vgpu_fbheap_scrub_submit vgpu_fbheap_scrub_done vgpu_fbheap_alloc_slice \
+	vgpu_fbheap_in_slice vgpu_fbheap_release_slice vgpu_fbheap_avail_slices_v1 \
+	vgpu_guest_bar0_storage_size \
+	vgpu_guest_bar0_init_profile vgpu_guest_bar0_init_chip_v1 \
+	vgpu_guest_bar0_mark_gb202_halted \
+	vgpu_guest_bar0_reset vgpu_guest_bar0_read32 vgpu_guest_bar0_write32 \
+	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq \
+	vgpu_guest_bar0_raise_nonstall \
+	vgpu_guest_bar0_window \
+	vgpu_handlemap_storage_size vgpu_handlemap_init \
+	vgpu_handlemap_insert vgpu_handlemap_lookup \
+	vgpu_handlemap_remove vgpu_handlemap_purge_owner \
+	vgpu_tokenmap_storage_size \
+	vgpu_tokenmap_init vgpu_tokenmap_insert \
+	vgpu_tokenmap_lookup vgpu_tokenmap_remove vgpu_tokenmap_remove_by_host \
+	vgpu_tokenmap_purge_owner \
 	vgpu_release_storage_size \
 	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \

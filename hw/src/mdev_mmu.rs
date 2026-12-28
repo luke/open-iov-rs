@@ -701,8 +701,8 @@ pub struct Bar1MirrorScratch {
     pub h_pt: [u64; 512],
     pub staged_sml: [[u64; 512]; BAR1_MAX_PD0_SLOTS],
     pub staged_pt: [[u64; 32]; BAR1_MAX_PD0_SLOTS],
-    pub staged_sml_present: [bool; BAR1_MAX_PD0_SLOTS],
-    pub staged_pt_present: [bool; BAR1_MAX_PD0_SLOTS],
+    pub staged_sml_present: [u8; BAR1_MAX_PD0_SLOTS],
+    pub staged_pt_present: [u8; BAR1_MAX_PD0_SLOTS],
 }
 
 #[cfg(test)]
@@ -716,8 +716,8 @@ impl Bar1MirrorScratch {
             h_pt: [0; 512],
             staged_sml: [[0; 512]; BAR1_MAX_PD0_SLOTS],
             staged_pt: [[0; 32]; BAR1_MAX_PD0_SLOTS],
-            staged_sml_present: [false; BAR1_MAX_PD0_SLOTS],
-            staged_pt_present: [false; BAR1_MAX_PD0_SLOTS],
+            staged_sml_present: [0; BAR1_MAX_PD0_SLOTS],
+            staged_pt_present: [0; BAR1_MAX_PD0_SLOTS],
         }
     }
 }
@@ -1261,10 +1261,10 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
     while pi < slots {
         let in_ept = pi >= ept_lo && pi < ept_hi;
         if let Some(sp) = scratch.staged_sml_present.get_mut(pi) {
-            *sp = false;
+            *sp = 0;
         }
         if let Some(pp) = scratch.staged_pt_present.get_mut(pi) {
-            *pp = false;
+            *pp = 0;
         }
         if !in_ept {
             pi = pi.saturating_add(1);
@@ -1294,7 +1294,7 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                     return stats;
                 }
                 if let Some(sp) = scratch.staged_sml_present.get_mut(pi) {
-                    *sp = true;
+                    *sp = 1;
                 }
                 let mut k: usize = 0;
                 while k < 512 {
@@ -1330,7 +1330,7 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                     return stats;
                 }
                 if let Some(pp) = scratch.staged_pt_present.get_mut(pi) {
-                    *pp = true;
+                    *pp = 1;
                 }
                 let mut j: usize = 0;
                 while j < 32 {
@@ -1384,12 +1384,12 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
             break;
         };
         let g_sml_sparse = matches!(GmmuV3::decode_pde(g_sml, false), PdeTarget::Sparse);
-        let sml_tbl = if scratch.staged_sml_present.get(i).copied().unwrap_or(false) {
+        let sml_tbl = if scratch.staged_sml_present.get(i).copied().unwrap_or(0) != 0 {
             scratch.staged_sml.get(i)
         } else {
             None
         };
-        let pt_tbl = if scratch.staged_pt_present.get(i).copied().unwrap_or(false) {
+        let pt_tbl = if scratch.staged_pt_present.get(i).copied().unwrap_or(0) != 0 {
             scratch.staged_pt.get(i)
         } else {
             None

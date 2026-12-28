@@ -1106,13 +1106,18 @@ fn prove_ce_batch_finish_ffi_contract() {
     unsafe {
         assert!(vgpu_ce_batch_size_v1() <= core::mem::size_of_val(&storage));
         let st_ptr = storage.as_mut_ptr().cast::<core::ffi::c_void>();
+        // Uninitialized storage (magic == 0) must be rejected before dereferencing inner state.
+        assert_eq!(
+            vgpu_ce_batch_finish_v1(st_ptr, sum.as_mut_ptr(), dirty_out.as_mut_ptr(), 2, miss_out.as_mut_ptr(), 2),
+            VGPU_ERR_INVAL
+        );
         assert_eq!(
             vgpu_ce_batch_init_v1(st_ptr, &regs, 1, 0, 0x1_0000_0000, 0x1000_0000, ptr::null(), 0),
             VGPU_OK
         );
         // Seed nonempty dirty_pages and miss_vas lists so truncation at zero, short,
         // and exact capacities is actually exercised (Astra Round-2 #14).
-        let st_mut = &mut *st_ptr.cast::<vgpu_hw::mdev_ce::CeBatchState>();
+        let st_mut = &mut (*st_ptr.cast::<crate::ce_ffi::VgpuCeBatchC>()).inner;
         st_mut.dirty_pages[0] = 0x1000;
         st_mut.dirty_pages[1] = 0x2000;
         st_mut.dirty_cnt = 2;
@@ -1186,6 +1191,9 @@ fn prove_ce_shadow_zero_max_wrap_and_abort_unpublished() {
     unsafe {
         assert!(vgpu_ce_shadow_size_v1() <= core::mem::size_of_val(&storage));
         let st = storage.as_mut_ptr().cast::<core::ffi::c_void>();
+        // Uninitialized ring storage (magic == 0) must be rejected fail-closed.
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 4, 1, 1, &mut res), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_shadow_stats_v1(st, &mut stats), VGPU_ERR_INVAL);
         assert_eq!(vgpu_ce_shadow_init_v1(ptr::null_mut(), 64, 8, 8), VGPU_ERR_INVAL);
         assert_eq!(vgpu_ce_shadow_init_v1(st, 0, 8, 8), VGPU_ERR_INVAL);
         assert_eq!(vgpu_ce_shadow_init_v1(st, 64, 1, 8), VGPU_ERR_INVAL);

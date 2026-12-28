@@ -684,7 +684,35 @@ fn ce_shadow_addr_domain_flags_persist_across_ffi_batches() {
 fn ce_shadow_completion_ends_on_sem_execute_and_next_batch_restores_sticky_regs() {
     let mut ring_buf = [0u64; 1024];
     let ring = ring_buf.as_mut_ptr().cast::<c_void>();
+    let mut dummy_res: VgpuCeShadowReservationC = unsafe { core::mem::zeroed() };
+    let mut dummy_retire: VgpuCeShadowRetireC = unsafe { core::mem::zeroed() };
+    let mut dummy_hw_put = 0u32;
+    let mut dummy_g0 = 0u32;
+    let mut dummy_g1 = 0u32;
+    // Uninitialized / bad-magic storage must be rejected fail-closed before touching inner enums.
     unsafe {
+        assert_eq!(vgpu_ce_shadow_reserve_v1(ring, 16, 1, 1, &raw mut dummy_res), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_shadow_seal_v1(ring), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_shadow_publish_v1(ring, 1, 1, 1, &raw mut dummy_hw_put), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_shadow_retire_v1(ring, 1, 1, 1, &raw mut dummy_retire), VGPU_ERR_INVAL);
+        assert_eq!(
+            vgpu_ce_shadow_rebuild_gpe_slot_v1(ring, 1, 0, 0, 0, 0, 4, &raw mut dummy_g0, &raw mut dummy_g1),
+            VGPU_ERR_INVAL
+        );
+        // Also verify uninitialized CE batch storage is rejected by vgpu_ce_batch_finish_v1.
+        let batch_buf = [0xffu8; 8192];
+        let mut sum: VgpuCeBatchSummaryC = core::mem::zeroed();
+        assert_eq!(
+            vgpu_ce_batch_finish_v1(
+                batch_buf.as_ptr().cast(),
+                &raw mut sum,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+            ),
+            VGPU_ERR_INVAL
+        );
         assert_eq!(vgpu_ce_shadow_init_v1(ring, 64, 16, 16), VGPU_OK);
     }
 

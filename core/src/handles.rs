@@ -491,7 +491,9 @@ impl HandleMap {
             if e.used && owner_eq(e.owner, owner) {
                 let ghost pre = *self;
                 arr_set(&mut self.entries, i, EMPTY_HANDLE_ENTRY);
-                removed += 1;
+                if removed < MAX_HANDLES {
+                    removed += 1;
+                }
                 proof {
                     assert(self.wf()) by {
                         assert forall|k: int|
@@ -1122,7 +1124,9 @@ impl TokenMap {
             if e.used && owner_eq(e.owner, owner) {
                 let ghost pre = *self;
                 arr_set(&mut self.entries, i, EMPTY_TOKEN_ENTRY);
-                removed += 1;
+                if removed < MAX_TOKENS {
+                    removed += 1;
+                }
                 proof {
                     assert(self.wf()) by {
                         assert forall|k: int|
@@ -1212,7 +1216,9 @@ impl TokenMap {
             if e.used && e.host_token == host_token {
                 let ghost pre = *self;
                 arr_set(&mut self.entries, i, EMPTY_TOKEN_ENTRY);
-                removed += 1;
+                if removed < MAX_TOKENS {
+                    removed += 1;
+                }
                 proof {
                     assert(self.wf()) by {
                         assert forall|k: int|

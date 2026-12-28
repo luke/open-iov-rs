@@ -87,3 +87,32 @@ fn slice_and_va_hole_checks() {
     assert!(!window_in_host_va_hole(HOST_VA_HOLE_END));
     assert!(touches_host_va_hole(u64::MAX - 0x100, 0x200));
 }
+
+#[test]
+fn ga102_sys_pde_big_roundtrip_above_52_bits() {
+    use vgpu_core::gmmu_ga102::{Ga102PdeTarget, decode_ga102_pde, encode_sys_pde_big};
+
+    for pa in [
+        0x0000_0000_0000_0100u64,
+        0x000f_ffff_ffff_ff00u64,
+        0x0010_0000_0000_0100u64,
+        0x00a5_5a00_1234_5600u64,
+        0x00ff_ffff_ffff_ff00u64,
+    ] {
+        let enc = encode_sys_pde_big(0x0000_0000_0000_0008, pa);
+        assert_eq!(decode_ga102_pde(enc, true), Ga102PdeTarget::Sys(pa));
+    }
+}
+
+#[test]
+fn bar1_sync_quarantined_never_needs_sync() {
+    use vgpu_core::submission::Bar1SyncState;
+
+    let mut st = Bar1SyncState::new();
+    assert!(st.needs_sync());
+    st.mark_revoked(false);
+    assert!(st.quarantined);
+    assert!(!st.needs_sync());
+    st.mark_dirty();
+    assert!(!st.needs_sync());
+}

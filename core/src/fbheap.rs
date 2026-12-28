@@ -581,12 +581,16 @@ fn block_hits_range(base: u64, size: u64, b: u32) -> (r: bool)
         base as int + size as int <= u64::MAX as int + 1
             ==> r == rm_touches(RmAlloc { base, size }, b as int),
 {
+    if b >= MAX_BLOCKS {
+        return false;
+    }
     let b_start: u64 = (b as u64) * BLOCK_SIZE;
     let b_end: u64 = b_start + BLOCK_SIZE;
     match base.checked_add(size) {
         Some(end) => b_end > base && b_start < end,
         None => {
-            let wrap_end: u64 = size - (u64::MAX - base) - 1;
+            let rem: u64 = u64::MAX - base;
+            let wrap_end: u64 = if size > rem { size - rem - 1 } else { 0 };
             b_end > base || b_start < wrap_end
         },
     }
@@ -603,12 +607,18 @@ fn block_hit_by_rm_ledger(rm: &[RmAlloc; MAX_RM_ALLOCS], n_rm: u32, b: u32) -> (
     ensures
         r == !rm_clear(rm@, n_rm as int, b as int),
 {
+    let limit: usize = if (n_rm as usize) <= MAX_RM_ALLOCS {
+        n_rm as usize
+    } else {
+        MAX_RM_ALLOCS
+    };
     let mut k: usize = 0;
-    while k < n_rm as usize
+    while k < limit
         invariant
-            k <= n_rm as usize,
+            limit == n_rm as usize,
+            k <= limit,
             forall|j: int| 0 <= j < k as int ==> !rm_touches(#[trigger] rm@[j], b as int),
-        decreases (n_rm as usize) - k,
+        decreases limit - k,
     {
         if block_hits_range(rm[k].base, rm[k].size, b) {
             return true;
@@ -679,7 +689,7 @@ impl FbHeap {
         if self.built {
             return Err(FbHeapError::Busy);
         }
-        if self.rm_incomplete {
+        if self.rm_incomplete || (self.n_rm as usize) > MAX_RM_ALLOCS {
             return Err(FbHeapError::Io);
         }
         if fb_length == 0 || fb_length > FB_MAX_ADDR {
@@ -702,10 +712,10 @@ impl FbHeap {
         }
         let raw_first = (usable_base / BLOCK_SIZE) as u32;
         let raw_count = (usable_size / BLOCK_SIZE) as u32;
-        if raw_first > nblocks || raw_count > nblocks - raw_first {
-            return Err(FbHeapError::Inval);
-        }
-        let usable_end = raw_first + raw_count;
+        let usable_end = match raw_first.checked_add(raw_count) {
+            Some(e) if e <= nblocks => e,
+            _ => return Err(FbHeapError::Inval),
+        };
         let usable_first = if raw_first == 0 { 1 } else { raw_first };
         if usable_first >= usable_end {
             return Err(FbHeapError::Inval);
@@ -799,7 +809,11 @@ impl FbHeap {
         if size == 0 {
             return Err(FbHeapError::Inval);
         }
-        if self.built && (bstate.len() < self.nblocks as usize || bowner.len() < self.nblocks as usize) {
+        if self.built
+            && (self.nblocks > MAX_BLOCKS
+                || bstate.len() < self.nblocks as usize
+                || bowner.len() < self.nblocks as usize)
+        {
             return Err(FbHeapError::Inval);
         }
 
@@ -807,10 +821,11 @@ impl FbHeap {
             Some(end) => !self.built || end <= self.fb_length,
             None => false,
         };
-        if fits_u64 && (self.n_rm as usize) < MAX_RM_ALLOCS {
-            let slot = self.n_rm as usize;
+        let n_rm_cur = self.n_rm;
+        if fits_u64 && (n_rm_cur as usize) < MAX_RM_ALLOCS {
+            let slot = n_rm_cur as usize;
             arr_set(&mut self.rm, slot, RmAlloc { base, size });
-            self.n_rm += 1;
+            self.n_rm = n_rm_cur + 1;
         } else {
             self.rm_incomplete = true;
             self.poisoned = true;
@@ -913,7 +928,13 @@ impl FbHeap {
                     && final(self).scrubs[t.slot as int].ticket == t.ticket
             ),
     {
-        if !self.built || bstate.len() < self.nblocks as usize || bowner.len() < self.nblocks as usize {
+        if !self.built
+            || self.nblocks > MAX_BLOCKS
+            || self.usable_end > self.nblocks
+            || self.usable_first > self.usable_end
+            || bstate.len() < self.nblocks as usize
+            || bowner.len() < self.nblocks as usize
+        {
             return Err(FbHeapError::Inval);
         }
         if self.poisoned {
@@ -922,24 +943,30 @@ impl FbHeap {
         if count == 0 || first < self.usable_first || first > self.usable_end || count > self.usable_end - first {
             return Err(FbHeapError::Inval);
         }
+        let end_blk = match first.checked_add(count) {
+            Some(e) if e <= self.usable_end => e,
+            _ => return Err(FbHeapError::Inval),
+        };
         if self.next_ticket == u64::MAX {
             return Err(FbHeapError::NoSpace);
         }
 
         // Verify every block in `[first, first + count)` is currently `FreeDirty`.
-        let mut c: u32 = 0;
-        while c < count
+        let mut cb: u32 = first;
+        while cb < end_blk
             invariant
-                c <= count,
-                forall|k: int| first as int <= k < first as int + c as int ==> (
+                first <= cb <= end_blk,
+                end_blk as int == first as int + count as int,
+                end_blk <= self.nblocks,
+                forall|k: int| first as int <= k < cb as int ==> (
                     #[trigger] bstate@[k] == BlockState::FreeDirty
                 ),
-            decreases count - c,
+            decreases end_blk - cb,
         {
-            if !state_eq(bstate[(first + c) as usize], BlockState::FreeDirty) {
+            if !state_eq(bstate[cb as usize], BlockState::FreeDirty) {
                 return Err(FbHeapError::Inval);
             }
-            c += 1;
+            cb += 1;
         }
 
         // Find a free scrub slot.
@@ -962,7 +989,7 @@ impl FbHeap {
         }
 
         let ticket = self.next_ticket;
-        self.next_ticket += 1;
+        self.next_ticket = ticket + 1;
         arr_set(
             &mut self.scrubs,
             slot,
@@ -977,25 +1004,27 @@ impl FbHeap {
         );
 
         let tag = (slot + 1) as u8;
-        let mut i: u32 = 0;
-        while i < count
+        let mut b: u32 = first;
+        while b < end_blk
             invariant
-                i <= count,
+                first <= b <= end_blk,
+                end_blk as int == first as int + count as int,
+                end_blk <= self.nblocks,
                 bstate@.len() == old(bstate)@.len(),
                 bowner@.len() == old(bowner)@.len(),
                 forall|x: int| 0 <= x < self.nblocks as int ==> (
-                    if first as int <= x < first as int + i as int {
+                    if first as int <= x < b as int {
                         #[trigger] bstate@[x] == BlockState::Scrubbing && bowner@[x] == tag
                     } else {
                         #[trigger] bstate@[x] == old(bstate)@[x] && bowner@[x] == old(bowner)@[x]
                     }
                 ),
-            decreases count - i,
+            decreases end_blk - b,
         {
-            let idx = (first + i) as usize;
+            let idx = b as usize;
             bstate[idx] = BlockState::Scrubbing;
             bowner[idx] = tag;
-            i += 1;
+            b += 1;
         }
 
         // Every block in `[first, first + count)` was `FreeDirty`, so it cannot belong
@@ -1137,6 +1166,13 @@ impl FbHeap {
         if !op.live || op.ticket != ticket.ticket {
             return Err(FbHeapError::Stale);
         }
+        if self.nblocks > MAX_BLOCKS {
+            return Err(FbHeapError::Inval);
+        }
+        let op_end = match op.first.checked_add(op.count) {
+            Some(e) if e <= self.nblocks => e,
+            _ => return Err(FbHeapError::Inval),
+        };
 
         let tag = (ticket.slot + 1) as u8;
         if ok && trusted {
@@ -1145,31 +1181,35 @@ impl FbHeap {
             }
             // Check whether every block of the scrub op is still intact (not quarantined by RM).
             let mut all_intact = true;
-            let mut c: u32 = 0;
-            while c < op.count
+            let mut cb: u32 = op.first;
+            while cb < op_end
                 invariant
-                    c <= op.count,
-                    all_intact ==> forall|k: int| op.first as int <= k < op.first as int + c as int ==> (
+                    op.first <= cb <= op_end,
+                    op_end as int == op.first as int + op.count as int,
+                    op_end <= self.nblocks,
+                    all_intact ==> forall|k: int| op.first as int <= k < cb as int ==> (
                         #[trigger] bstate@[k] == BlockState::Scrubbing && bowner@[k] == tag
                     ),
-                decreases op.count - c,
+                decreases op_end - cb,
             {
-                let idx = (op.first + c) as usize;
+                let idx = cb as usize;
                 if !state_eq(bstate[idx], BlockState::Scrubbing) || bowner[idx] != tag {
                     all_intact = false;
                 }
-                c += 1;
+                cb += 1;
             }
 
             let next_st = if all_intact { BlockState::FreeClean } else { BlockState::Quarantined };
-            let mut i: u32 = 0;
-            while i < op.count
+            let mut b: u32 = op.first;
+            while b < op_end
                 invariant
-                    i <= op.count,
+                    op.first <= b <= op_end,
+                    op_end as int == op.first as int + op.count as int,
+                    op_end <= self.nblocks,
                     bstate@.len() == old(bstate)@.len(),
                     bowner@.len() == old(bowner)@.len(),
                     forall|x: int| 0 <= x < self.nblocks as int ==> (
-                        if op.first as int <= x < op.first as int + i as int {
+                        if op.first as int <= x < b as int {
                             if old(bstate)@[x] == BlockState::Scrubbing && old(bowner)@[x] == tag {
                                 #[trigger] bstate@[x] == next_st && bowner@[x] == 0u8
                             } else {
@@ -1179,14 +1219,14 @@ impl FbHeap {
                             #[trigger] bstate@[x] == old(bstate)@[x] && bowner@[x] == old(bowner)@[x]
                         }
                     ),
-                decreases op.count - i,
+                decreases op_end - b,
             {
-                let idx = (op.first + i) as usize;
+                let idx = b as usize;
                 if state_eq(bstate[idx], BlockState::Scrubbing) && bowner[idx] == tag {
                     bstate[idx] = next_st;
                     bowner[idx] = 0;
                 }
-                i += 1;
+                b += 1;
             }
             arr_set(&mut self.scrubs, ticket.slot, empty_scrub_op());
             if all_intact {
@@ -1195,14 +1235,16 @@ impl FbHeap {
                 Err(FbHeapError::Io)
             }
         } else {
-            let mut i: u32 = 0;
-            while i < op.count
+            let mut b: u32 = op.first;
+            while b < op_end
                 invariant
-                    i <= op.count,
+                    op.first <= b <= op_end,
+                    op_end as int == op.first as int + op.count as int,
+                    op_end <= self.nblocks,
                     bstate@.len() == old(bstate)@.len(),
                     bowner@.len() == old(bowner)@.len(),
                     forall|x: int| 0 <= x < self.nblocks as int ==> (
-                        if op.first as int <= x < op.first as int + i as int {
+                        if op.first as int <= x < b as int {
                             if old(bstate)@[x] == BlockState::Scrubbing && old(bowner)@[x] == tag {
                                 #[trigger] bstate@[x] == BlockState::Quarantined && bowner@[x] == 0u8
                             } else {
@@ -1212,14 +1254,14 @@ impl FbHeap {
                             #[trigger] bstate@[x] == old(bstate)@[x] && bowner@[x] == old(bowner)@[x]
                         }
                     ),
-                decreases op.count - i,
+                decreases op_end - b,
             {
-                let idx = (op.first + i) as usize;
+                let idx = b as usize;
                 if state_eq(bstate[idx], BlockState::Scrubbing) && bowner[idx] == tag {
                     bstate[idx] = BlockState::Quarantined;
                     bowner[idx] = 0;
                 }
-                i += 1;
+                b += 1;
             }
             arr_set(&mut self.scrubs, ticket.slot, empty_scrub_op());
             Ok(())
@@ -1259,6 +1301,9 @@ impl FbHeap {
         }
         if op.submitted {
             return Err(FbHeapError::Busy);
+        }
+        if self.nblocks > MAX_BLOCKS || op.first > self.nblocks || op.count > self.nblocks - op.first {
+            return Err(FbHeapError::Inval);
         }
 
         let tag = (ticket.slot + 1) as u8;
@@ -1327,7 +1372,13 @@ impl FbHeap {
                                 && #[trigger] final(bstate)@[b] == BlockState::Assigned)
             ),
     {
-        if !self.built || bstate.len() < self.nblocks as usize || bowner.len() < self.nblocks as usize {
+        if !self.built
+            || self.nblocks > MAX_BLOCKS
+            || self.usable_end > self.nblocks
+            || self.usable_first >= self.usable_end
+            || bstate.len() < self.nblocks as usize
+            || bowner.len() < self.nblocks as usize
+        {
             return Err(FbHeapError::Inval);
         }
         if self.poisoned {
@@ -1375,7 +1426,9 @@ impl FbHeap {
             decreases self.usable_end - b,
         {
             if state_eq(bstate[b as usize], BlockState::FreeClean) {
-                run += 1;
+                if run < num_blocks {
+                    run += 1;
+                }
                 b += 1;
                 if run == num_blocks {
                     found = true;
@@ -1389,6 +1442,10 @@ impl FbHeap {
         if !found {
             return Err(FbHeapError::NoSpace);
         }
+        let alloc_end = match first.checked_add(num_blocks) {
+            Some(e) if e <= self.usable_end => e,
+            _ => return Err(FbHeapError::Inval),
+        };
 
         arr_set(
             &mut self.slices,
@@ -1403,25 +1460,27 @@ impl FbHeap {
         );
 
         let tag = (slot + 1) as u8;
-        let mut i: u32 = 0;
-        while i < num_blocks
+        let mut ab: u32 = first;
+        while ab < alloc_end
             invariant
-                i <= num_blocks,
+                first <= ab <= alloc_end,
+                alloc_end as int == first as int + num_blocks as int,
+                alloc_end <= self.nblocks,
                 bstate@.len() == old(bstate)@.len(),
                 bowner@.len() == old(bowner)@.len(),
                 forall|x: int| 0 <= x < self.nblocks as int ==> (
-                    if first as int <= x < first as int + i as int {
+                    if first as int <= x < ab as int {
                         #[trigger] bstate@[x] == BlockState::Assigned && bowner@[x] == tag
                     } else {
                         #[trigger] bstate@[x] == old(bstate)@[x] && bowner@[x] == old(bowner)@[x]
                     }
                 ),
-            decreases num_blocks - i,
+            decreases alloc_end - ab,
         {
-            let idx = (first + i) as usize;
+            let idx = ab as usize;
             bstate[idx] = BlockState::Assigned;
             bowner[idx] = tag;
-            i += 1;
+            ab += 1;
         }
 
         proof {
@@ -1711,10 +1770,16 @@ impl FbHeap {
             Some(e) => e,
             None => return false,
         };
-        let last_byte = end - 1u64;
+        let last_byte = match end.checked_sub(1u64) {
+            Some(v) => v,
+            None => return false,
+        };
         let b_first_u64 = addr / BLOCK_SIZE;
         let b_last_u64 = last_byte / BLOCK_SIZE;
-        if b_last_u64 >= bstate.len() as u64 || b_last_u64 >= bowner.len() as u64 {
+        if b_last_u64 >= bstate.len() as u64
+            || b_last_u64 >= bowner.len() as u64
+            || b_last_u64 >= MAX_BLOCKS as u64
+        {
             return false;
         }
         let b_first = b_first_u64 as usize;
@@ -1792,16 +1857,25 @@ impl FbHeap {
         if !s.live || s.releasing || !owner_eq(s.owner, handle.owner) {
             return Err(FbHeapError::Stale);
         }
+        if self.nblocks > MAX_BLOCKS {
+            return Err(FbHeapError::Inval);
+        }
+        let s_end = match s.first.checked_add(s.n) {
+            Some(e) if e <= self.nblocks => e,
+            _ => return Err(FbHeapError::Inval),
+        };
 
         let tag = (handle.slot + 1) as u8;
-        let mut i: u32 = 0;
-        while i < s.n
+        let mut b: u32 = s.first;
+        while b < s_end
             invariant
-                i <= s.n,
+                s.first <= b <= s_end,
+                s_end as int == s.first as int + s.n as int,
+                s_end <= self.nblocks,
                 bstate@.len() == old(bstate)@.len(),
                 bowner@.len() == old(bowner)@.len(),
                 forall|x: int| 0 <= x < self.nblocks as int ==> (
-                    if s.first as int <= x < s.first as int + i as int {
+                    if s.first as int <= x < b as int {
                         if old(bstate)@[x] == BlockState::Assigned && old(bowner)@[x] == tag {
                             #[trigger] bstate@[x] == BlockState::Releasing && bowner@[x] == tag
                         } else {
@@ -1811,13 +1885,13 @@ impl FbHeap {
                         #[trigger] bstate@[x] == old(bstate)@[x] && bowner@[x] == old(bowner)@[x]
                     }
                 ),
-            decreases s.n - i,
+            decreases s_end - b,
         {
-            let idx = (s.first + i) as usize;
+            let idx = b as usize;
             if state_eq(bstate[idx], BlockState::Assigned) && bowner[idx] == tag {
                 bstate[idx] = BlockState::Releasing;
             }
-            i += 1;
+            b += 1;
         }
 
         arr_set(
@@ -1876,17 +1950,26 @@ impl FbHeap {
         if !s.live || !s.releasing || !owner_eq(s.owner, handle.owner) {
             return Err(FbHeapError::Stale);
         }
+        if self.nblocks > MAX_BLOCKS {
+            return Err(FbHeapError::Inval);
+        }
+        let s_end = match s.first.checked_add(s.n) {
+            Some(e) if e <= self.nblocks => e,
+            _ => return Err(FbHeapError::Inval),
+        };
 
         let tag = (handle.slot + 1) as u8;
         let next_st = if clean { BlockState::FreeDirty } else { BlockState::Quarantined };
-        let mut i: u32 = 0;
-        while i < s.n
+        let mut b: u32 = s.first;
+        while b < s_end
             invariant
-                i <= s.n,
+                s.first <= b <= s_end,
+                s_end as int == s.first as int + s.n as int,
+                s_end <= self.nblocks,
                 bstate@.len() == old(bstate)@.len(),
                 bowner@.len() == old(bowner)@.len(),
                 forall|x: int| 0 <= x < self.nblocks as int ==> (
-                    if s.first as int <= x < s.first as int + i as int {
+                    if s.first as int <= x < b as int {
                         if old(bstate)@[x] == BlockState::Releasing && old(bowner)@[x] == tag {
                             #[trigger] bstate@[x] == next_st && bowner@[x] == 0u8
                         } else {
@@ -1896,14 +1979,14 @@ impl FbHeap {
                         #[trigger] bstate@[x] == old(bstate)@[x] && bowner@[x] == old(bowner)@[x]
                     }
                 ),
-            decreases s.n - i,
+            decreases s_end - b,
         {
-            let idx = (s.first + i) as usize;
+            let idx = b as usize;
             if state_eq(bstate[idx], BlockState::Releasing) && bowner[idx] == tag {
                 bstate[idx] = next_st;
                 bowner[idx] = 0;
             }
-            i += 1;
+            b += 1;
         }
 
         arr_set(&mut self.slices, handle.slot, empty_slice_entry());

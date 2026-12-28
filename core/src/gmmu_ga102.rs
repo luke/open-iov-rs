@@ -165,8 +165,12 @@ pub fn decode_ga102_pde(entry: u64, is_big_pt: bool) -> (r: Ga102PdeTarget)
         r matches Ga102PdeTarget::Sys(pa) ==> (
             !entry_valid_spec(entry)
                 && spec_pde_ap(entry) == Some(Ap::Sys)
-                && ((!is_big_pt && (pa & 0xfffu64) == 0u64)
-                    || (is_big_pt && (pa & 0xffu64) == 0u64))
+                && ((!is_big_pt
+                    && pa == (((entry >> 8u64) & 0x0fff_ffff_ffffu64) << 12u64)
+                    && (pa & 0xfffu64) == 0u64)
+                    || (is_big_pt
+                        && pa == (((entry >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64)
+                        && (pa & 0xffu64) == 0u64))
         ),
 {
     if entry_valid(entry) {
@@ -194,12 +198,12 @@ pub fn decode_ga102_pde(entry: u64, is_big_pt: bool) -> (r: Ga102PdeTarget)
         },
         Some(Ap::Sys) => {
             let pa = if is_big_pt {
-                ((entry >> 4) & 0x0fff_ffff_ffffu64) << 8
+                ((entry >> 4) & 0x0000_ffff_ffff_ffffu64) << 8
             } else {
                 ((entry >> 8) & 0x0fff_ffff_ffffu64) << 12
             };
             proof {
-                assert(((((entry >> 4u64) & 0x0fff_ffff_ffffu64) << 8u64) & 0xffu64) == 0u64) by (bit_vector);
+                assert(((((entry >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) & 0xffu64) == 0u64) by (bit_vector);
                 assert(((((entry >> 8u64) & 0x0fff_ffff_ffffu64) << 12u64) & 0xfffu64) == 0u64) by (bit_vector);
             }
             Ga102PdeTarget::Sys(pa)
@@ -327,6 +331,36 @@ pub fn encode_sys_pde_big(guest_pde: u64, child_dma: u64) -> (r: u64)
         ) by (bit_vector);
     }
     out
+}
+
+/// Proof: `encode_sys_pde_big` followed by `decode_ga102_pde(_, true)` preserves
+/// every 256-byte-aligned 56-bit DMA address (including addresses `>= 2^52`).
+pub proof fn lemma_sys_pde_big_roundtrip(guest_pde: u64, child_dma: u64)
+    requires
+        (child_dma & 0xffu64) == 0u64,
+        (child_dma >> 56u64) == 0u64,
+    ensures
+        ({
+            let enc: u64 = (guest_pde & 0xfff0_0000_0000_0008u64)
+                | 0x8u64
+                | 0x4u64
+                | ((child_dma >> 4u64) & 0x000f_ffff_ffff_fff0u64);
+            !entry_valid_spec(enc)
+                && spec_pde_ap(enc) == Some(Ap::Sys)
+                && ((((enc >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) == child_dma)
+        }),
+{
+    assert(
+        ((child_dma & 0xffu64) == 0u64 && (child_dma >> 56u64) == 0u64) ==> ({
+            let enc: u64 = (guest_pde & 0xfff0_0000_0000_0008u64)
+                | 0x8u64
+                | 0x4u64
+                | ((child_dma >> 4u64) & 0x000f_ffff_ffff_fff0u64);
+            (enc & 1u64) == 0u64
+                && ((enc >> 1u64) & 3u64) == 2u64
+                && ((((enc >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) == child_dma)
+        })
+    ) by (bit_vector);
 }
 
 /// Encode a host VRAM (`AP=1 = VID`) 4 KiB-aligned `PT_SMALL` PDE for BAR1 pool.

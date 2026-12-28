@@ -603,7 +603,7 @@ impl Bar1SyncState {
         requires
             self.wf(),
         ensures
-            r <==> (!self.quarantined && (!self.synced || self.synced_gen < self.dirty_gen)),
+            r == spec_bar1_needs_sync(*self),
     {
         !self.quarantined && (!self.synced || self.synced_gen < self.dirty_gen)
     }
@@ -694,7 +694,7 @@ pub proof fn lemma_stale_or_failed_ticket_cannot_commit(
 
 /// Pure spec of [`Bar1SyncState::needs_sync`].
 pub open spec fn spec_bar1_needs_sync(st: Bar1SyncState) -> bool {
-    st.quarantined || !st.synced || st.synced_gen < st.dirty_gen
+    !st.quarantined && (!st.synced || st.synced_gen < st.dirty_gen)
 }
 
 /// Pure spec transition of [`Bar1SyncState::finish_sync`].
@@ -745,10 +745,11 @@ pub proof fn lemma_bar1_failed_sync_never_drops_work(
             let (next, ok) = spec_bar1_finish_sync(st, target_gen, alloc_ok, pd0_read_ok, flush_ok);
             !ok
                 && next.wf()
-                && spec_bar1_needs_sync(next)
+                && (next.quarantined || spec_bar1_needs_sync(next))
+                && (flush_ok ==> spec_bar1_needs_sync(next))
+                && (!flush_ok ==> (next.quarantined && !spec_bar1_needs_sync(next)))
                 && next.synced_gen == st.synced_gen
                 && next.synced == st.synced
-                && (!flush_ok ==> next.quarantined)
         }),
 {
 }

@@ -55,13 +55,14 @@ pub const CE_SHADOW_MAX_GUEST_GPE_CAP: u32 = 65_536u32;
 
 /// Lifecycle phase of the single in-progress (unpublished) transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 pub enum ShadowPhase {
     /// No active unpublished transaction.
-    Idle,
+    Idle = 0u32,
     /// Space reserved in shadow ring; host is copying/validating guest bytes.
-    Reserved,
+    Reserved = 1u32,
     /// All bytes in the reserved span validated and relocated; ready to publish.
-    Sealed,
+    Sealed = 2u32,
 }
 
 /// Outcome of [`CeShadowRing::reserve`].
