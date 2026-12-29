@@ -99,7 +99,7 @@ All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware
 | :---: | :--- | :---: | :---: |
 | `10de:2204` | GeForce RTX 3090 | Desktop | **Verified** |
 | `10de:2203` | GeForce RTX 3090 Ti | Desktop | Experimental (Untested) |
-| `10de:2206` | GeForce RTX 3080 (10 GB) | Desktop | **Community-Tested** (2× Linux VM CUDA + NVENC/NVDEC, [#47](https://github.com/luke/open-iov-rs/pull/47) by `@0ut5ider`; managed-memory `FAULT_PDE` noted) |
+| `10de:2206` | GeForce RTX 3080 (10 GB) | Desktop | **Community-Tested** (2× Linux VM CUDA + NVENC/NVDEC, [#47](https://github.com/luke/open-iov-rs/pull/47) by `@0ut5ider`; managed-memory `FAULT_PDE` noted; [details](#rtx-3080-linux-results)) |
 | `10de:2207` | GeForce RTX 3070 Ti (GA102) | Desktop | Experimental (Untested) |
 | `10de:2208` | GeForce RTX 3080 Ti | Desktop | Experimental (Untested) |
 | `10de:220a` | GeForce RTX 3080 (12 GB) | Desktop | Experimental (Untested) |
@@ -113,6 +113,18 @@ All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware
 | `10de:2236` | NVIDIA A10 (24 GB) | Server / Data Center | Experimental (Untested) |
 | `10de:2237` | NVIDIA A10G (24 GB) | Server / Data Center | Experimental (Untested) |
 | `10de:2238` | NVIDIA A10M | Server / Data Center | Experimental (Untested) |
+
+#### RTX 3080 Linux results
+
+Community test on `e04762d`, RTX 3080 10 GB (`10de:2206`), driver
+570.144 and Debian guest kernel 6.12.38. Two Linux guests each used
+a 4 GiB slice. Both passed 39 benchmark steps, including CUDA matrix
+multiplication and video encoding and decoding.
+
+A separate 16 MiB managed-memory test returned `cudaErrorIllegalAddress`
+at `cudaMemset`. The host logged `FAULT_PDE`. A later RPC timed out
+and the driver quarantined teardown. The test did not establish a causal
+link. The host rebooted before GPU reuse.
 
 ### `GA103` (`0x173`) — 4 PCI IDs
 
