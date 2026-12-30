@@ -945,6 +945,7 @@ pub unsafe extern "C" fn vgpu_rm_raw_rpc(
     function: u32,
     req_payload: *const u8,
     req_len: usize,
+    flags: u32,
     tx_buf: *mut u8,
     tx_cap: usize,
     rx_buf: *mut u8,
@@ -952,7 +953,9 @@ pub unsafe extern "C" fn vgpu_rm_raw_rpc(
     out_rpc_result: *mut u32,
     out_reply_len: *mut usize,
 ) -> i32 {
-    if tx_buf.is_null()
+    const FLAG_HEADER_ONLY_DRAIN: u32 = 1;
+    if (flags & !FLAG_HEADER_ONLY_DRAIN) != 0
+        || tx_buf.is_null()
         || tx_cap < 4096
         || rx_buf.is_null()
         || rx_cap < 4096
@@ -1008,13 +1011,24 @@ pub unsafe extern "C" fn vgpu_rm_raw_rpc(
     {
         return map_hw_error(e);
     }
-    let (res, plen) = match fsm.wait_rpc_reply(
-        &mut c_clock,
-        &mut c_queue,
-        function,
-        RAW_RPC_TIMEOUT_US,
-        rx_slice,
-    ) {
+    let reply_res = if (flags & FLAG_HEADER_ONLY_DRAIN) != 0 {
+        fsm.wait_rpc_reply_header_only(
+            &mut c_clock,
+            &mut c_queue,
+            function,
+            RAW_RPC_TIMEOUT_US,
+            rx_slice,
+        )
+    } else {
+        fsm.wait_rpc_reply(
+            &mut c_clock,
+            &mut c_queue,
+            function,
+            RAW_RPC_TIMEOUT_US,
+            rx_slice,
+        )
+    };
+    let (res, plen) = match reply_res {
         Ok(v) => v,
         Err(e) => return map_hw_error(e),
     };

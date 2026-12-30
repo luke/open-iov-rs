@@ -641,6 +641,8 @@ int32_t vgpu_tokenmap_remove(struct vgpu_tokenmap *m, uint32_t vm_id, uint64_t g
 size_t  vgpu_tokenmap_remove_by_host(struct vgpu_tokenmap *m, uint32_t host_token);
 size_t  vgpu_tokenmap_purge_owner(struct vgpu_tokenmap *m, uint32_t vm_id, uint64_t generation);
 
+#define VGPU_RPC_FLAG_HEADER_ONLY_DRAIN 1u
+
 int32_t vgpu_rm_raw_rpc(
     struct vgpu_host_boot       *ctx,
     const struct vgpu_mmio_ops  *mmio,
@@ -649,6 +651,7 @@ int32_t vgpu_rm_raw_rpc(
     uint32_t                     function,
     const uint8_t               *req_payload,
     size_t                       req_len,
+    uint32_t                     flags,
     uint8_t                     *tx_buf,
     size_t                       tx_cap,
     uint8_t                     *rx_buf,

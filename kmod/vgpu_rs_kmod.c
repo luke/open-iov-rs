@@ -1416,11 +1416,11 @@ static int kmod_wait_gsp_init_done(struct vgpu_rs_dev *d,
 	return rc;
 }
 
-int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
-			 const void *req, size_t req_len,
-			 u32 *out_rpc_result,
-			 void *out_reply, size_t out_cap,
-			 size_t *out_reply_len)
+static int vgpu_rs_host_raw_rpc_flags(struct vgpu_rs_dev *d, u32 function,
+				      const void *req, size_t req_len,
+				      u32 flags, u32 *out_rpc_result,
+				      void *out_reply, size_t out_cap,
+				      size_t *out_reply_len)
 {
 	struct vgpu_mmio_ops mmio;
 	struct vgpu_clock_ops clk;
@@ -1440,7 +1440,7 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 		return -ENODEV;
 	}
 	rc = vgpu_rm_raw_rpc(&d->boot, &mmio, &clk, &qops,
-			     function, req, req_len,
+			     function, req, req_len, flags,
 			     d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
 			     d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
 			     &res, &rlen);
@@ -1457,6 +1457,17 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	}
 	mutex_unlock(&d->rpc_lock);
 	return rc;
+}
+
+int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
+			 const void *req, size_t req_len,
+			 u32 *out_rpc_result,
+			 void *out_reply, size_t out_cap,
+			 size_t *out_reply_len)
+{
+	return vgpu_rs_host_raw_rpc_flags(d, function, req, req_len, 0u,
+					  out_rpc_result, out_reply,
+					  out_cap, out_reply_len);
 }
 
 int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
@@ -1592,9 +1603,12 @@ static int vgpu_rs_host_ctrl_rpc(struct vgpu_rs_dev *d, u32 h_client, u32 h_subd
 	if (params && params_len > 0u)
 		memcpy(req_buf + ctrl_hdr, params, params_len);
 
-	rc = vgpu_rs_host_raw_rpc(d, 76u /* RPC_FN_GSP_RM_CONTROL */,
-				  req_buf, req_len, &rpc_res,
-				  rsp_buf, rsp_cap, &rlen);
+	rc = vgpu_rs_host_raw_rpc_flags(d, 76u /* RPC_FN_GSP_RM_CONTROL */,
+					req_buf, req_len,
+					(!out_reply_params || out_reply_cap == 0u)
+						? VGPU_RPC_FLAG_HEADER_ONLY_DRAIN
+						: 0u,
+					&rpc_res, rsp_buf, rsp_cap, &rlen);
 	if (rc == VGPU_OK) {
 		if (rlen >= 16u)
 			status = get_unaligned_le32(rsp_buf + 12u);
@@ -1785,15 +1799,16 @@ rollback_boost:
 						VGPU_CTRL_PERF_BOOST_SET_2X,
 						clear_boost, sizeof(clear_boost),
 						&cst, NULL, 0u);
-		if (crc == VGPU_OK && cst == 0u)
+		if (crc == VGPU_OK && cst == 0u) {
 			d->gpc_boost_applied = false;
-		if (vgpu_rs_rpc_transport_fatal(crc)) {
-			pr_err("vgpu_rs: GSP transport failed rolling back PERF_BOOST_SET_2X (rc=%d) — aborting boot\n", crc);
+		} else {
+			pr_err("vgpu_rs: failed to roll back PERF_BOOST_SET_2X after floor failure (floor rc=%d status=0x%x; rollback rc=%d status=0x%x) — aborting boot\n",
+			       rc, st, crc, cst);
 			return -EIO;
 		}
 	}
-	pr_warn("vgpu_rs: discrete GPC clock floor unavailable (rc=%d status=0x%x; boost_active=%d)\n",
-		rc, st, d->gpc_boost_applied ? 1 : 0);
+	pr_warn("vgpu_rs: discrete GPC clock floor unavailable (rc=%d status=0x%x)\n",
+		rc, st);
 	return 0;
 }
 

@@ -2462,12 +2462,15 @@ static bool vgpu_ioeventfd_bar0_off_allowed(const struct vgpu_rs_mdev *m, u32 ba
 {
 	u32 pcfg_off = mdev_pcfg_off(m);
 
-	/* Allow ONLY idempotent fast-path BAR0 registers so virqfd workqueue
-	 * coalescing can never lose stateful writes or touch PRAMIN/reset:
-	 * 1. NV_PCFG mirror window (QEMU's built-in NVIDIA quirk, e.g. 0x88704).
+	/* Allow ONLY idempotent/stateless fast-path BAR0 registers so virqfd
+	 * workqueue deferral can never reorder/clobber stateful PCI config writes
+	 * (0x00..0xff) or touch PRAMIN/reset:
+	 * 1. Extended read-only NV_PCFG quirk window (pcfg_off + 0x100 .. +0x1000,
+	 *    e.g. QEMU's NVIDIA quirk at 0x88704 where mdev_cfg_byte_wmask == 0).
 	 * 2. GSP command-queue head kick (0x110c00, handled inline atomically).
 	 * 3. Channel work-submit doorbells (0xbb0090 / 0x30090 / 0x810090). */
-	if (bar0_off >= pcfg_off && bar0_off + 4u <= pcfg_off + VGPU_MDEV_PCFG_SIZE)
+	if (bar0_off >= pcfg_off + 0x100u &&
+	    bar0_off + 4u <= pcfg_off + VGPU_MDEV_PCFG_SIZE)
 		return true;
 	if (bar0_off == 0x00110c00u)
 		return true;
@@ -2485,6 +2488,14 @@ static int vgpu_ioeventfd_handler(void *opaque, void *unused)
 	if (atomic_read(&m->open_count) <= 0)
 		return 0;
 	atomic64_inc(&m->prof_ioeventfd_ops);
+	/* Extended NV_PCFG offsets (>= 0x100, e.g. 0x88704) have wmask == 0 in
+	 * mdev_cfg_byte_wmask(): complete inline with zero workqueue hop. */
+	{
+		u32 pcfg_off = mdev_pcfg_off(m);
+		if (e->bar0_off >= pcfg_off + 0x100u &&
+		    e->bar0_off + 4u <= pcfg_off + VGPU_MDEV_PCFG_SIZE)
+			return 0;
+	}
 	/* Fast atomic wakeup for GSP command-queue head kick (0x110c00): avoids
 	 * workqueue scheduling hop while keeping bar0_model shadow consistent. */
 	if (e->bar0_off == 0x00110c00u && m->bar0_model) {
