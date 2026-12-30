@@ -1766,12 +1766,9 @@ impl HostBootFsm {
         // (both lead frame and FN_CONTINUATION_RECORD frames) sets rpc.length to
         // `32 + chunk.len()` (<= 65536 - 48). GSP determines total size from the
         // inner RPC struct (e.g. rpc_gsp_rm_control_v03_00.paramsSize).
-        self.pending_oversized_reply_len =
-            if function == 76 && payload.len() > MAX_RPC_PAYLOAD_SINGLE {
-                payload.len()
-            } else {
-                0
-            };
+        // Clear pending_oversized_reply_len up front and publish it ONLY after
+        // every chunk submits cleanly so a failed encode cannot poison the next RPC.
+        self.pending_oversized_reply_len = 0;
         for chunk in split_continuation(function, payload)? {
             let chunk_u32 = u32::try_from(chunk.data.len()).map_err(|_| HwError::BufferTooSmall)?;
             let seq = self.tx_seq;
@@ -1780,7 +1777,6 @@ impl HostBootFsm {
             let total_bytes = encode_record(seq, &rpc_hdr, chunk.data, tx_buf)?;
             let record = tx_buf.get(..total_bytes).ok_or(HwError::BufferTooSmall)?;
             if let Err(e) = queue.submit(record) {
-                self.pending_oversized_reply_len = 0;
                 if chunk.index > 0 {
                     self.transport_desynced = true;
                 }
@@ -1788,6 +1784,9 @@ impl HostBootFsm {
             }
             mmio.write32(REG_GSP_QUEUE_DOORBELL, 0);
             self.tx_seq = self.tx_seq.wrapping_add(1);
+        }
+        if function == 76 && payload.len() > MAX_RPC_PAYLOAD_SINGLE {
+            self.pending_oversized_reply_len = payload.len();
         }
         Ok(())
     }
@@ -1991,6 +1990,7 @@ impl HostBootFsm {
         if self.transport_desynced {
             return Err(HwError::QuarantineRequired);
         }
+        self.pending_oversized_reply_len = 0;
         self.submit_host_rpc(mmio, queue, function, payload)
     }
 
@@ -3070,5 +3070,27 @@ mod tests {
         );
         assert_eq!(queue2.rx_idx, 2, "final continuation was polled and timed out");
         assert!(fsm2.is_transport_desynced());
+
+        // Case 3: failed oversized encode (4 KiB tx_buf) must not poison the next small RPC.
+        let mut fsm3 = HostBootFsm::new();
+        let mut tiny_tx = vec![0u8; QUEUE_ELEM_SIZE];
+        let (_sl, small_reply) = make_test_rpc_frame(0, 76, &[0u8; 32]);
+        let mut queue3 = ScriptedContQueue {
+            tx_fns: Vec::new(),
+            tx_lens: Vec::new(),
+            rx_frames: vec![small_reply],
+            rx_idx: 0,
+        };
+        assert_eq!(
+            fsm3.submit_rpc_with_buf(&mut mmio, &mut queue3, 76, &payload, &mut tiny_tx),
+            Err(HwError::BufferTooSmall)
+        );
+        fsm3.submit_rpc(&mut mmio, &clock, &mut queue3, 76, &[0u8; 32])
+            .unwrap();
+        let (sres, splen) = fsm3
+            .wait_rpc_reply(&mut clock, &mut queue3, 76, 10_000, &mut rx)
+            .unwrap();
+        assert_eq!((sres, splen), (0, 32));
+        assert!(!fsm3.is_transport_desynced());
     }
 }

@@ -944,16 +944,29 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 	}
 	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
 	if (rc != VGPU_OK) {
+		/* Pre-enqueue rejections (quarantined transport, device gone, invalid args)
+		 * never touch the GSP command ring; mark unsubmitted so bounce rollback runs. */
+		bool never_sent = (rc == VGPU_ERR_QUARANTINE || rc == -ENODEV ||
+				   rc == VGPU_ERR_INVAL);
+
 		if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY ||
 		    fn_num == RPC_FN_DUP_OBJECT) {
 			mutex_lock(&m->pin_lock);
-			if (m->rpc_alloc_inflight)
-				m->rpc_alloc_ambiguous_reply = true;
+			if (m->rpc_alloc_inflight) {
+				if (never_sent)
+					m->rpc_alloc_submitted = false;
+				else
+					m->rpc_alloc_ambiguous_reply = true;
+			}
 			mutex_unlock(&m->pin_lock);
 		} else if (fn_num == RPC_FN_GSP_RM_CONTROL) {
 			mutex_lock(&m->pin_lock);
-			if (m->rpc_ctrl_bounce_inflight)
-				m->rpc_ctrl_bounce_ambiguous = true;
+			if (m->rpc_ctrl_bounce_inflight) {
+				if (never_sent)
+					m->rpc_ctrl_bounce_submitted = false;
+				else
+					m->rpc_ctrl_bounce_ambiguous = true;
+			}
 			mutex_unlock(&m->pin_lock);
 		}
 		pr_warn("vgpu_rs[vm%u]: RPC fn=%u host_rpc rc=%d\n", m->vm_id, fn_num, rc);
@@ -2836,6 +2849,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	bool track_dup_mem = false;
 	bool track_dup_tsg = false;
 	bool track_dup_other = false;
+	bool ctrl_owner_is_chan = false;
+	u32 ctrl_owner_hc = 0u, ctrl_owner_ho = 0u;
 	u32 dup_tsg_eng_type = 0u;
 	u32 dup_hc = 0, dup_hp = 0, dup_ho = 0, dup_hcs = 0, dup_hos = 0;
 	bool track_free = (fn == RPC_FN_FREE);
@@ -3060,10 +3075,19 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		mutex_lock(&m->chan_lock);
 		if (has_owner) {
 			u32 tk;
+			ctrl_owner_hc = ctrl_hc;
+			ctrl_owner_ho = ctrl_ho;
 			for (tk = 0; tk < ARRAY_SIZE(m->tsgs); tk++) {
 				if (m->tsgs[tk].active && m->tsgs[tk].dup_shared &&
 				    m->tsgs[tk].hc == ctrl_hc && m->tsgs[tk].ho == ctrl_ho) {
 					ctrl_dup_shared = true;
+					break;
+				}
+			}
+			for (tk = 0; tk < m->chan_hi_water; tk++) {
+				const struct vgpu_guest_chan *ch = &m->chans[tk];
+				if (ch->active && ch->hc == ctrl_hc && ch->ho == ctrl_ho) {
+					ctrl_owner_is_chan = true;
 					break;
 				}
 			}
@@ -3275,6 +3299,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		u64 bounce_tx_id = 0ULL;
 		bool bounce_rb = false, bounce_ambig = false;
 
+		mutex_lock(&m->chan_lock);
 		mutex_lock(&m->pin_lock);
 		if (m->rpc_ctrl_bounce_inflight) {
 			bounce_tx_id = m->rpc_ctrl_bounce_tx_id;
@@ -3284,9 +3309,30 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			m->rpc_ctrl_bounce_submitted = false;
 			m->rpc_ctrl_bounce_rejected = false;
 			m->rpc_ctrl_bounce_ambiguous = false;
+			if (!bounce_rb && !bounce_ambig) {
+				bool chan_still_active = !ctrl_owner_is_chan;
+				if (ctrl_owner_is_chan) {
+					u32 ck;
+					for (ck = 0; ck < m->chan_hi_water; ck++) {
+						const struct vgpu_guest_chan *ch = &m->chans[ck];
+						if (ch->active && ch->hc == ctrl_owner_hc &&
+						    ch->ho == ctrl_owner_ho) {
+							chan_still_active = true;
+							break;
+						}
+					}
+				}
+				if (!chan_still_active)
+					/* Concurrent dma_unmap already preempted, freed, and
+					 * MMU-flushed this channel after firmware handled CONTROL. */
+					bounce_rb = true;
+				else
+					mdev_commit_rpc_bounces_locked(m, bounce_tx_id);
+			}
 		}
 		mutex_unlock(&m->pin_lock);
-		if (bounce_tx_id)
+		mutex_unlock(&m->chan_lock);
+		if (bounce_tx_id && (bounce_rb || bounce_ambig))
 			mdev_finalize_rpc_bounces(m, bounce_tx_id, bounce_rb, bounce_ambig);
 	}
 	if (fn == RPC_FN_UNLOAD_GUEST && mdev_is_v3(m)) {
