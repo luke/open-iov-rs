@@ -274,6 +274,16 @@ struct vgpu_rs_dev {
 	struct mutex ce_scrub_lock;
 	struct vgpu_host_ce_scrub *ce_scrub;
 
+	/* Discrete GPU automatic GPC clock floor state (released back to P8 on unload) */
+	bool gpc_floor_applied;
+	bool gpc_boost_applied;
+	u32 gpc_clk_domain;
+	u32 gpc_freq_adj_pct;
+	u32 gpc_floor_client;
+	u32 gpc_floor_subdev;
+	u32 gpc_boost_client;
+	u32 gpc_boost_subdev;
+
 	/* Per-boot cryptographic 128-bit SipHash-2-4 key for VAS & BAR1 PT caches */
 	u64 pt_hash_key[2];
 

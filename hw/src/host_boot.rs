@@ -64,9 +64,9 @@ use crate::tu102::{
     Tu102DirectParams, is_tu10x_boot0, tu102_falcon_exec_direct, tu102_falcon_reset,
 };
 use crate::rpc_codec::{
-    EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_GSP_SET_SYSTEM_INFO, FN_SET_REGISTRY,
-    FN_UNLOADING_GUEST_DRIVER, QUEUE_ELEM_SIZE, RpcHeader, decode_record, encode_record,
-    read_le_u32,
+    EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_CONTINUATION_RECORD, FN_GSP_SET_SYSTEM_INFO,
+    FN_SET_REGISTRY, FN_UNLOADING_GUEST_DRIVER, MAX_RPC_PAYLOAD_SINGLE, QUEUE_ELEM_SIZE,
+    RECORD_PAYLOAD_OFF, RpcHeader, decode_record, encode_record, read_le_u32, split_continuation,
 };
 use crate::traits::{Clock, Dma, DmaBuf, GspQueue, HwError, Mmio};
 
@@ -226,6 +226,7 @@ pub struct HostBootFsm {
     sequencer_ops_executed: u32,
     reg_save_area: [u32; SEQ_REG_SAVE_SLOTS],
     transport_desynced: bool,
+    pending_oversized_reply_len: usize,
 }
 
 impl Default for HostBootFsm {
@@ -252,6 +253,7 @@ impl HostBootFsm {
             sequencer_ops_executed: 0,
             reg_save_area: [0u32; SEQ_REG_SAVE_SLOTS],
             transport_desynced: false,
+            pending_oversized_reply_len: 0,
         }
     }
 
@@ -1695,8 +1697,10 @@ impl HostBootFsm {
     // -----------------------------------------------------------------------
 
     /// Submits a framed host RPC on the GSP command queue using a caller-owned
-    /// `tx_buf` (avoiding kernel stack pressure and supporting multi-element
-    /// RPCs up to 64 KiB) and rings the GSP queue doorbell (`0x110c00`).
+    /// `tx_buf` (avoiding kernel stack pressure and supporting both single-record
+    /// RPCs up to `MAX_RPC_PAYLOAD_SINGLE` and oversized `FN_CONTINUATION_RECORD`
+    /// RPCs such as `PERF_LIMITS_SET_STATUS_V2`) and rings the GSP queue doorbell
+    /// (`0x110c00`).
     ///
     /// Refuses submission with [`HwError::QuarantineRequired`] if a prior
     /// [`Self::wait_rpc_reply`] timed out and left the transport desynchronized.
@@ -1711,20 +1715,51 @@ impl HostBootFsm {
         if self.transport_desynced {
             return Err(HwError::QuarantineRequired);
         }
-        let payload_u32 = u32::try_from(payload.len()).map_err(|_| HwError::BufferTooSmall)?;
-        let seq = self.tx_seq;
-        let rpc_hdr = RpcHeader::new_tx(function, payload_u32).ok_or(HwError::BufferTooSmall)?;
-        let total_bytes = encode_record(seq, &rpc_hdr, payload, tx_buf)?;
-        let record = tx_buf.get(..total_bytes).ok_or(HwError::BufferTooSmall)?;
-        queue.submit(record)?;
-        mmio.write32(REG_GSP_QUEUE_DOORBELL, 0);
-        self.tx_seq = self.tx_seq.wrapping_add(1);
+        if payload.len() <= MAX_RPC_PAYLOAD_SINGLE {
+            self.pending_oversized_reply_len = 0;
+            let payload_u32 = u32::try_from(payload.len()).map_err(|_| HwError::BufferTooSmall)?;
+            let seq = self.tx_seq;
+            let rpc_hdr = RpcHeader::new_tx(function, payload_u32).ok_or(HwError::BufferTooSmall)?;
+            let total_bytes = encode_record(seq, &rpc_hdr, payload, tx_buf)?;
+            let record = tx_buf.get(..total_bytes).ok_or(HwError::BufferTooSmall)?;
+            queue.submit(record)?;
+            mmio.write32(REG_GSP_QUEUE_DOORBELL, 0);
+            self.tx_seq = self.tx_seq.wrapping_add(1);
+            return Ok(());
+        }
+        // Per OpenRM 570.144 (rpc.c + message_queue_cpu.c): every queue entry
+        // (both lead frame and FN_CONTINUATION_RECORD frames) sets rpc.length to
+        // `32 + chunk.len()` (<= 65536 - 48). GSP determines total size from the
+        // inner RPC struct (e.g. rpc_gsp_rm_control_v03_00.paramsSize).
+        self.pending_oversized_reply_len = if function == 76 { payload.len() } else { 0 };
+        for chunk in split_continuation(function, payload)? {
+            let chunk_u32 = u32::try_from(chunk.data.len()).map_err(|_| HwError::BufferTooSmall)?;
+            let seq = self.tx_seq;
+            let rpc_hdr = RpcHeader::new_tx(chunk.function, chunk_u32).ok_or(HwError::BufferTooSmall)?;
+            let total_bytes = encode_record(seq, &rpc_hdr, chunk.data, tx_buf)?;
+            let record = tx_buf.get(..total_bytes).ok_or(HwError::BufferTooSmall)?;
+            if let Err(e) = queue.submit(record) {
+                self.pending_oversized_reply_len = 0;
+                if chunk.index > 0 {
+                    self.transport_desynced = true;
+                }
+                return Err(e);
+            }
+            mmio.write32(REG_GSP_QUEUE_DOORBELL, 0);
+            self.tx_seq = self.tx_seq.wrapping_add(1);
+        }
         Ok(())
     }
 
     /// Polls the GSP status queue until a reply matching `expected_fn` arrives
     /// (skipping asynchronous events >= `0x1000`), returning `(rpc_result,
     /// payload_len)` with the decoded payload located at `rx_buf[0x50..0x50 + payload_len]`.
+    ///
+    /// For oversized replies spanning [`FN_CONTINUATION_RECORD`] frames (where
+    /// `rpc.payload_len() > lead_payload.len()`), drains all trailing continuation
+    /// records so the status queue stays synchronized and preserves up to the first
+    /// 64 bytes of the lead payload (including RM control headers/status) at
+    /// `rx_buf[0x50..0x50 + saved_len]`.
     ///
     /// Enforces `timeout_us` on every loop iteration (even under continuous
     /// unrelated traffic). On timeout, marks `transport_desynced = true` so
@@ -1749,7 +1784,78 @@ impl HostBootFsm {
                 let raw = rx_buf.get(..n).ok_or(HwError::BadProtocol)?;
                 let (_elem, rpc, payload) = decode_record(raw)?;
                 if rpc.function == expected_fn {
-                    return Ok((rpc.rpc_result, payload.len()));
+                    let lead_res = rpc.rpc_result;
+                    let lead_len = payload.len();
+                    let expected_oversized = self.pending_oversized_reply_len;
+                    self.pending_oversized_reply_len = 0;
+                    // OpenRM 570.144 sends lead frame with rpc.length = 32 + lead_len
+                    // (<= 65488), followed by FN_CONTINUATION_RECORD frames until the
+                    // full bidirectional payload is returned (or a short error frame).
+                    let claimed = if expected_oversized > lead_len && lead_len >= 65_000 {
+                        expected_oversized
+                    } else {
+                        usize::try_from(rpc.payload_len().unwrap_or(0)).unwrap_or(lead_len)
+                    };
+                    if claimed <= lead_len {
+                        return Ok((lead_res, lead_len));
+                    }
+                    // Oversized reply: preserve lead header bytes and drain all
+                    // trailing FN_CONTINUATION_RECORD frames under the same timeout.
+                    let saved_len = lead_len.min(64);
+                    let mut saved_hdr = [0u8; 64];
+                    if let (Some(src), Some(dst)) =
+                        (payload.get(..saved_len), saved_hdr.get_mut(..saved_len))
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    let mut received = lead_len;
+                    while received < claimed {
+                        if let Some(cn) = queue.poll_status(rx_buf)? {
+                            let craw = rx_buf.get(..cn).ok_or(HwError::BadProtocol)?;
+                            let (_celem, crpc, cpayload) = decode_record(craw)?;
+                            if crpc.function == FN_CONTINUATION_RECORD {
+                                if cpayload.is_empty() {
+                                    self.transport_desynced = true;
+                                    return Err(HwError::BadProtocol);
+                                }
+                                received = received.saturating_add(cpayload.len());
+                                continue;
+                            }
+                            unrelated_polls = unrelated_polls.saturating_add(1);
+                            let elapsed = clock.mono_us().saturating_sub(start);
+                            if elapsed >= timeout_us
+                                || waited >= timeout_us
+                                || unrelated_polls >= MAX_UNRELATED_RPC_POLLS
+                            {
+                                self.transport_desynced = true;
+                                return Err(HwError::Timeout);
+                            }
+                        } else {
+                            let elapsed = clock.mono_us().saturating_sub(start);
+                            if elapsed >= timeout_us || waited >= timeout_us {
+                                self.transport_desynced = true;
+                                return Err(HwError::Timeout);
+                            }
+                            let step_us: u64 = if waited < 250 {
+                                5
+                            } else if waited < 5_000 {
+                                50
+                            } else {
+                                1_000
+                            };
+                            clock.delay_us(step_us);
+                            waited = waited.saturating_add(step_us);
+                        }
+                    }
+                    let end = RECORD_PAYLOAD_OFF
+                        .checked_add(saved_len)
+                        .ok_or(HwError::BufferTooSmall)?;
+                    if let (Some(src), Some(dst)) =
+                        (saved_hdr.get(..saved_len), rx_buf.get_mut(RECORD_PAYLOAD_OFF..end))
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    return Ok((lead_res, saved_len));
                 }
                 unrelated_polls = unrelated_polls.saturating_add(1);
                 let elapsed = clock.mono_us().saturating_sub(start);
@@ -2595,5 +2701,173 @@ mod tests {
             Err(HwError::QuarantineRequired)
         );
         assert_eq!(queue.submitted, 1);
+    }
+
+    #[test]
+    fn oversized_rpc_splits_and_drains_continuation_reply() {
+        extern crate alloc;
+        use alloc::vec;
+        use alloc::vec::Vec;
+        use crate::rpc_codec::{RPC_SIGNATURE, RPC_VERSION_3_0};
+
+        struct EchoContQueue {
+            tx_fns: Vec<u32>,
+            tx_lens: Vec<u32>,
+            rx_frames: Vec<Vec<u8>>,
+            rx_idx: usize,
+        }
+
+        impl GspQueue for EchoContQueue {
+            fn submit(&mut self, record: &[u8]) -> Result<(), HwError> {
+                let (_e, rpc, _p) = decode_record(record)?;
+                assert!(
+                    (0x30usize + rpc.length as usize) <= 16 * QUEUE_ELEM_SIZE,
+                    "each queue entry must fit within 64 KiB GSP element max"
+                );
+                self.tx_fns.push(rpc.function);
+                self.tx_lens.push(rpc.length);
+                Ok(())
+            }
+
+            fn poll_status(&mut self, out: &mut [u8]) -> Result<Option<usize>, HwError> {
+                if self.rx_idx >= self.rx_frames.len() {
+                    return Ok(None);
+                }
+                let f = &self.rx_frames[self.rx_idx];
+                self.rx_idx += 1;
+                out[..f.len()].copy_from_slice(f);
+                Ok(Some(f.len()))
+            }
+        }
+
+        let mut fsm = HostBootFsm::new();
+        let mut mmio = DummyMmio;
+        let mut clock = TickingClock {
+            now_us: 0,
+            step_per_read: 10,
+        };
+        let payload = vec![0xab_u8; 80_928];
+        let mut lead_pl = vec![0u8; MAX_RPC_PAYLOAD_SINGLE];
+        lead_pl[12..16].copy_from_slice(&0x0000_0000u32.to_le_bytes()); // status == NV_OK
+        lead_pl[8..12].copy_from_slice(&0x2080_e0afu32.to_le_bytes()); // cmd
+        let cont_pl = vec![0xcd_u8; 80_928 - MAX_RPC_PAYLOAD_SINGLE];
+
+        let mut lead_frame = vec![0u8; 16 * QUEUE_ELEM_SIZE];
+        let lead_hdr = RpcHeader {
+            version: RPC_VERSION_3_0,
+            signature: RPC_SIGNATURE,
+            length: (32 + lead_pl.len()) as u32,
+            function: 76,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            sequence: 0,
+            spare: 0,
+        };
+        let lead_n = encode_record(0, &lead_hdr, &lead_pl, &mut lead_frame).unwrap();
+        lead_frame.truncate(lead_n);
+
+        let mut cont_frame = vec![0u8; 16 * QUEUE_ELEM_SIZE];
+        let cont_hdr = RpcHeader {
+            version: RPC_VERSION_3_0,
+            signature: RPC_SIGNATURE,
+            length: (32 + cont_pl.len()) as u32,
+            function: FN_CONTINUATION_RECORD,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            sequence: 1,
+            spare: 0,
+        };
+        let cont_n = encode_record(1, &cont_hdr, &cont_pl, &mut cont_frame).unwrap();
+        cont_frame.truncate(cont_n);
+
+        let mut queue = EchoContQueue {
+            tx_fns: Vec::new(),
+            tx_lens: Vec::new(),
+            rx_frames: vec![lead_frame, cont_frame],
+            rx_idx: 0,
+        };
+        let mut tx = vec![0u8; 16 * QUEUE_ELEM_SIZE];
+        let mut rx = vec![0u8; 16 * QUEUE_ELEM_SIZE];
+
+        fsm.submit_rpc_with_buf(&mut mmio, &mut queue, 76, &payload, &mut tx)
+            .unwrap();
+        assert_eq!(queue.tx_fns, vec![76, FN_CONTINUATION_RECORD]);
+        assert_eq!(
+            queue.tx_lens,
+            vec![(32 + MAX_RPC_PAYLOAD_SINGLE) as u32, (32 + cont_pl.len()) as u32]
+        );
+
+        let (res, plen) = fsm
+            .wait_rpc_reply(&mut clock, &mut queue, 76, 10_000, &mut rx)
+            .unwrap();
+        assert_eq!(res, 0);
+        assert_eq!(plen, 64);
+        assert_eq!(queue.rx_idx, 2, "must drain trailing continuation frame");
+        assert_eq!(
+            read_le_u32(&rx[RECORD_PAYLOAD_OFF..RECORD_PAYLOAD_OFF + 64], 8),
+            Some(0x2080_e0af)
+        );
+        assert!(!fsm.is_transport_desynced());
+    }
+
+    #[test]
+    fn oversized_rpc_times_out_and_desyncs_on_missing_continuation() {
+        extern crate alloc;
+        use alloc::vec;
+        use alloc::vec::Vec;
+        use crate::rpc_codec::{RPC_SIGNATURE, RPC_VERSION_3_0};
+
+        struct TruncContQueue {
+            lead: Option<Vec<u8>>,
+        }
+
+        impl GspQueue for TruncContQueue {
+            fn submit(&mut self, _record: &[u8]) -> Result<(), HwError> {
+                Ok(())
+            }
+            fn poll_status(&mut self, out: &mut [u8]) -> Result<Option<usize>, HwError> {
+                if let Some(f) = self.lead.take() {
+                    out[..f.len()].copy_from_slice(&f);
+                    return Ok(Some(f.len()));
+                }
+                Ok(None)
+            }
+        }
+
+        let mut fsm = HostBootFsm::new();
+        let mut mmio = DummyMmio;
+        let mut clock = TickingClock {
+            now_us: 0,
+            step_per_read: 50,
+        };
+        let payload = vec![0xab_u8; 80_928];
+        let lead_pl = vec![0u8; MAX_RPC_PAYLOAD_SINGLE];
+        let mut lead_frame = vec![0u8; 16 * QUEUE_ELEM_SIZE];
+        let lead_hdr = RpcHeader {
+            version: RPC_VERSION_3_0,
+            signature: RPC_SIGNATURE,
+            length: (32 + lead_pl.len()) as u32,
+            function: 76,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            sequence: 0,
+            spare: 0,
+        };
+        let lead_n = encode_record(0, &lead_hdr, &lead_pl, &mut lead_frame).unwrap();
+        lead_frame.truncate(lead_n);
+
+        let mut queue = TruncContQueue {
+            lead: Some(lead_frame),
+        };
+        let mut tx = vec![0u8; 16 * QUEUE_ELEM_SIZE];
+        let mut rx = vec![0u8; 16 * QUEUE_ELEM_SIZE];
+
+        fsm.submit_rpc_with_buf(&mut mmio, &mut queue, 76, &payload, &mut tx)
+            .unwrap();
+        let err = fsm
+            .wait_rpc_reply(&mut clock, &mut queue, 76, 500, &mut rx)
+            .unwrap_err();
+        assert_eq!(err, HwError::Timeout);
+        assert!(fsm.is_transport_desynced());
     }
 }

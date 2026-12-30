@@ -38,6 +38,45 @@ pub const CLASS_FERMI_VASPACE_A: u32 = 0x0000_90f1;
 /// `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO` (`0x2080_1320`).
 pub const CTRL_FB_GET_FB_REGION_INFO: u32 = 0x2080_1320;
 
+/// `NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAIN_INFO_V2` (`0x2080_9064`).
+pub const CTRL_CLK_GET_PUBLIC_DOMAIN_INFO_V2: u32 = 0x2080_9064;
+
+/// `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2` (`0x2080_e0af`).
+pub const CTRL_PERF_LIMITS_SET_STATUS_V2: u32 = 0x2080_e0af;
+
+/// `NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X` (`0x2080_0a9a`).
+pub const CTRL_PERF_BOOST_SET_2X: u32 = 0x2080_0a9a;
+
+/// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` (`0x2080_2068`).
+pub const CTRL_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
+
+/// Parameter size of `NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAIN_INFO_V2` (`520` B).
+pub const CLK_PUBLIC_DOMAIN_V2_PARAMS_SIZE: usize = 520;
+
+/// Parameter size of `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2` (`80,904` B).
+pub const PERF_LIMITS_SET_STATUS_V2_PARAMS_SIZE: usize = 80_904;
+
+/// `NV2080_CTRL_PERF_LIMIT_ID_LOCKED_CLOCKS_MIN` (`0x79`).
+pub const PERF_LIMIT_ID_LOCKED_CLOCKS_MIN: u32 = 0x79;
+
+/// `NV2080_CTRL_PERF_LIMIT_INPUT_TYPE_DISABLED` (`0`).
+pub const PERF_LIMIT_INPUT_DISABLED: u32 = 0;
+
+/// `NV2080_CTRL_PERF_LIMIT_INPUT_TYPE_PSTATE` (`1`).
+pub const PERF_LIMIT_INPUT_PSTATE: u32 = 1;
+
+/// `NV2080_CTRL_PERF_LIMIT_INPUT_TYPE_FREQ` (`2`).
+pub const PERF_LIMIT_INPUT_FREQ: u32 = 2;
+
+/// `NV2080_CTRL_PERF_PSTATES_P0` (`1`).
+pub const PERF_PSTATE_P0: u32 = 1;
+
+/// `NV2080_CTRL_PERF_LIMIT_PSTATE_POINT_MAX` (`2`).
+pub const PERF_PSTATE_POINT_MAX: u32 = 2;
+
+/// Default `NV2080_CTRL_CLK_DOMAIN_GPCCLK` (`0x1`).
+pub const CLK_DOMAIN_GPCCLK: u32 = 0x1;
+
 /// Exact byte size of `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_PARAMS` (`8 + 16 * 56 = 904`).
 pub const FB_REGION_INFO_PARAMS_SIZE: usize = 904;
 
@@ -405,10 +444,179 @@ pub fn decode_fb_region_info(params: &[u8]) -> Result<FbRegionInfo, HwError> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// 5. Discrete GPC clock scaling & PERF_LIMITS_SET_STATUS_V2 helpers
+// ---------------------------------------------------------------------------
+
+/// Converts a public graphics clock target in MHz into the raw GSP-RM clock
+/// domain frequency in kHz using `freq_adj_pct` from
+/// `CLK_GET_PUBLIC_DOMAIN_INFO_V2` (`100` for 1x `GPCCLK`, `50` for 2x `GPC2CLK`).
+///
+/// Returns `None` on zero `freq_adj_pct` or arithmetic overflow.
+#[must_use]
+pub const fn clk_mhz_to_raw_khz(mhz: u32, freq_adj_pct: u32) -> Option<u32> {
+    if freq_adj_pct == 0 {
+        return None;
+    }
+    let Some(num) = (mhz as u64).checked_mul(100_000u64) else {
+        return None;
+    };
+    let raw = num / (freq_adj_pct as u64);
+    if raw > u32::MAX as u64 {
+        return None;
+    }
+    Some(raw as u32)
+}
+
+/// Converts a raw GSP-RM clock domain measurement in kHz into the public
+/// graphics clock in kHz using `freq_adj_pct` (`100` = 1x, `50` = 2x).
+#[must_use]
+pub const fn clk_raw_khz_to_pub_khz(raw_khz: u32, freq_adj_pct: u32) -> Option<u32> {
+    if freq_adj_pct == 0 {
+        return None;
+    }
+    let Some(num) = (raw_khz as u64).checked_mul(freq_adj_pct as u64) else {
+        return None;
+    };
+    let pub_khz = num / 100u64;
+    if pub_khz > u32::MAX as u64 {
+        return None;
+    }
+    Some(pub_khz as u32)
+}
+
+/// Mode for `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2` GPC clock floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpcFloorMode {
+    /// Clear the `LOCKED_CLOCKS_MIN` floor (returns GPU to normal P8 idle).
+    Disabled,
+    /// Hold VBIOS P0 `POINT_MAX` floor (respecting all GSP-RM power/thermal caps).
+    AutoP0Max,
+    /// Hold an explicit raw frequency in kHz on `clk_domain`.
+    FreqKhz {
+        /// Raw clock domain target in kHz (already adjusted for 1x/2x domain).
+        raw_khz: u32,
+        /// Clock domain ID (e.g. `CLK_DOMAIN_GPCCLK`).
+        clk_domain: u32,
+    },
+}
+
+/// Encodes `NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAIN_INFO_V2` (`0x2080_9064`)
+/// parameters querying `PUBLIC_DOMAIN_GRAPHICS` (`1`).
+pub fn encode_clk_public_domain_v2_req(out: &mut [u8]) -> Result<usize, HwError> {
+    let dst = out
+        .get_mut(..CLK_PUBLIC_DOMAIN_V2_PARAMS_SIZE)
+        .ok_or(HwError::BufferTooSmall)?;
+    dst.fill(0);
+    write_le_u32(dst, 4, 1)?; // numDomains = 1
+    write_le_u32(dst, 8, 1)?; // publicDomain = PUBLIC_DOMAIN_GRAPHICS
+    Ok(CLK_PUBLIC_DOMAIN_V2_PARAMS_SIZE)
+}
+
+/// Decodes `(clk_domain, freq_adj_pct)` from a
+/// `NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAIN_INFO_V2` reply parameter block.
+pub fn decode_clk_public_domain_v2_rsp(params: &[u8]) -> Result<(u32, u32), HwError> {
+    if params.len() < 24 {
+        return Err(HwError::BadProtocol);
+    }
+    let dom = read_le_u32(params, 12).ok_or(HwError::BadProtocol)?;
+    let adj = read_le_u32(params, 20).ok_or(HwError::BadProtocol)?;
+    Ok((
+        if dom != 0 { dom } else { CLK_DOMAIN_GPCCLK },
+        if adj != 0 { adj } else { 100 },
+    ))
+}
+
+/// Encodes `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2` (`0x2080_e0af`)
+/// parameter block (`80,904` bytes) for `LOCKED_CLOCKS_MIN` (`0x79`).
+pub fn encode_perf_limits_gpc_floor_v2(
+    mode: GpcFloorMode,
+    out: &mut [u8],
+) -> Result<usize, HwError> {
+    let dst = out
+        .get_mut(..PERF_LIMITS_SET_STATUS_V2_PARAMS_SIZE)
+        .ok_or(HwError::BufferTooSmall)?;
+    dst.fill(0);
+    write_le_u32(dst, 0, 1)?; // numLimits = 1
+    write_le_u32(dst, 8, PERF_LIMIT_ID_LOCKED_CLOCKS_MIN)?;
+    match mode {
+        GpcFloorMode::Disabled => {
+            write_le_u32(dst, 12, PERF_LIMIT_INPUT_DISABLED)?;
+        }
+        GpcFloorMode::AutoP0Max => {
+            write_le_u32(dst, 12, PERF_LIMIT_INPUT_PSTATE)?;
+            write_le_u32(dst, 20, PERF_PSTATE_P0)?;
+            write_le_u32(dst, 24, PERF_PSTATE_POINT_MAX)?;
+        }
+        GpcFloorMode::FreqKhz {
+            raw_khz,
+            clk_domain,
+        } => {
+            write_le_u32(dst, 12, PERF_LIMIT_INPUT_FREQ)?;
+            write_le_u32(dst, 20, raw_khz)?;
+            write_le_u32(dst, 24, clk_domain)?;
+        }
+    }
+    Ok(PERF_LIMITS_SET_STATUS_V2_PARAMS_SIZE)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clk_scaling_handles_1x_2x_zero_and_overflow() {
+        assert_eq!(clk_mhz_to_raw_khz(1920, 100), Some(1_920_000));
+        assert_eq!(clk_mhz_to_raw_khz(1920, 50), Some(3_840_000));
+        assert_eq!(clk_mhz_to_raw_khz(1920, 0), None);
+        assert_eq!(clk_mhz_to_raw_khz(u32::MAX, 1), None);
+
+        assert_eq!(clk_raw_khz_to_pub_khz(1_920_000, 100), Some(1_920_000));
+        assert_eq!(clk_raw_khz_to_pub_khz(3_840_000, 50), Some(1_920_000));
+        assert_eq!(clk_raw_khz_to_pub_khz(1_920_000, 0), None);
+    }
+
+    #[test]
+    fn perf_limits_and_public_domain_wire_encoding() {
+        extern crate alloc;
+        use alloc::vec;
+
+        let mut pub_buf = [0u8; CLK_PUBLIC_DOMAIN_V2_PARAMS_SIZE];
+        assert_eq!(
+            encode_clk_public_domain_v2_req(&mut pub_buf).unwrap(),
+            CLK_PUBLIC_DOMAIN_V2_PARAMS_SIZE
+        );
+        assert_eq!(read_le_u32(&pub_buf, 4), Some(1));
+        assert_eq!(read_le_u32(&pub_buf, 8), Some(1));
+        pub_buf[12..16].copy_from_slice(&0x2u32.to_le_bytes());
+        pub_buf[20..24].copy_from_slice(&50u32.to_le_bytes());
+        assert_eq!(decode_clk_public_domain_v2_rsp(&pub_buf).unwrap(), (2, 50));
+
+        let mut lim = vec![0u8; PERF_LIMITS_SET_STATUS_V2_PARAMS_SIZE];
+        encode_perf_limits_gpc_floor_v2(GpcFloorMode::AutoP0Max, &mut lim).unwrap();
+        assert_eq!(read_le_u32(&lim, 0), Some(1));
+        assert_eq!(read_le_u32(&lim, 8), Some(PERF_LIMIT_ID_LOCKED_CLOCKS_MIN));
+        assert_eq!(read_le_u32(&lim, 12), Some(PERF_LIMIT_INPUT_PSTATE));
+        assert_eq!(read_le_u32(&lim, 20), Some(PERF_PSTATE_P0));
+        assert_eq!(read_le_u32(&lim, 24), Some(PERF_PSTATE_POINT_MAX));
+
+        encode_perf_limits_gpc_floor_v2(
+            GpcFloorMode::FreqKhz {
+                raw_khz: 1_860_000,
+                clk_domain: 1,
+            },
+            &mut lim,
+        )
+        .unwrap();
+        assert_eq!(read_le_u32(&lim, 12), Some(PERF_LIMIT_INPUT_FREQ));
+        assert_eq!(read_le_u32(&lim, 20), Some(1_860_000));
+        assert_eq!(read_le_u32(&lim, 24), Some(1));
+
+        encode_perf_limits_gpc_floor_v2(GpcFloorMode::Disabled, &mut lim).unwrap();
+        assert_eq!(read_le_u32(&lim, 12), Some(PERF_LIMIT_INPUT_DISABLED));
+        assert_eq!(read_le_u32(&lim, 20), Some(0));
+    }
 
     #[test]
     fn decode_r580_static_info_extracts_gb20b_offsets() {
