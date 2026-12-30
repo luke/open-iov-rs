@@ -357,12 +357,14 @@ static void kmod_delay_us(void *ctx, uint64_t us)
 	(void)ctx;
 	if (us == 0)
 		return;
-	if (us <= 1000ULL)
+	if (us <= 50ULL) {
 		udelay((unsigned long)us);
-	else if (us <= 20000ULL)
-		usleep_range((unsigned long)us, (unsigned long)us + 200UL);
-	else
+	} else if (us <= 20000ULL) {
+		unsigned long slack = max_t(unsigned long, (unsigned long)(us >> 2), 25UL);
+		usleep_range((unsigned long)us, (unsigned long)us + slack);
+	} else {
 		msleep(DIV_ROUND_UP_ULL(us, 1000ULL));
+	}
 }
 
 static u32 ring_distance(u32 from, u32 to, u32 count)
@@ -3360,7 +3362,7 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	 * never leaves devres nodes on `d->pdev->dev.devres_head` after unload
 	 * (Linux 7.0 `really_probe()` rejects rebinding `vfio-pci`/`nvidia` with
 	 * `Resources present before probing` if `pdev->dev.devres_head` is non-empty). */
-	fw_dev = root_device_register("vgpu_rs_fw");
+	fw_dev = root_device_register(KBUILD_MODNAME "_fw");
 	if (IS_ERR(fw_dev)) {
 		rc = PTR_ERR(fw_dev);
 		fw_dev = NULL;

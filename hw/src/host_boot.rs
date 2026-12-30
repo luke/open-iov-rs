@@ -1766,7 +1766,13 @@ impl HostBootFsm {
                     self.transport_desynced = true;
                     return Err(HwError::Timeout);
                 }
-                let step_us: u64 = if waited < 5_000 { 100 } else { 1_000 };
+                let step_us: u64 = if waited < 250 {
+                    5
+                } else if waited < 5_000 {
+                    50
+                } else {
+                    1_000
+                };
                 clock.delay_us(step_us);
                 waited = waited.saturating_add(step_us);
             }

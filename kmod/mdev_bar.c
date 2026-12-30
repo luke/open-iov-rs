@@ -1229,7 +1229,9 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 			mdev_dump_active_chans(m);
 	}
 	{
-		u64 db_dt_ns = ktime_get_ns() - db_t0;
+		u64 db_now_ns = ktime_get_ns();
+		u64 db_dt_ns = db_now_ns - db_t0;
+		atomic64_set(&m->last_activity_ns, db_now_ns);
 		atomic64_inc(&m->prof_db_ops);
 		atomic64_add(db_dt_ns, &m->prof_db_ns);
 		vgpu_db_lat_record(&m->prof_db_lat, db_dt_ns);

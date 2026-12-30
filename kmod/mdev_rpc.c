@@ -387,13 +387,17 @@ static bool guest_track_root_client(struct vgpu_rs_mdev *m, u32 host_client)
  * Guest queue chain parser (LibOS -> RMARGS -> MESSAGE_QUEUE_INIT_ARGUMENTS)
  * ------------------------------------------------------------------------- */
 
+static unsigned int vgpu_rpc_warm_poll_us = 250u;
+module_param_named(rpc_warm_poll_us, vgpu_rpc_warm_poll_us, uint, 0644);
+MODULE_PARM_DESC(rpc_warm_poll_us, "Warm active-poll window in microseconds after RPC/doorbell/IRQ activity (default 250; 0 disables, max 5000)");
+
 static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, bool is_gb202_cot)
 {
 	struct gsprm_libos_region *regions;
 	struct gsprm_mq_init_args mq;
 	struct gsprm_tx_hdr tx;
 	u64 gsp_args_gpa = 0;
-	u32 total_size, i, zero = 0;
+	u32 i, zero = 0;
 	int rc;
 
 	if (!rmargs_gpa || atomic_read(&m->open_count) <= 0)
@@ -491,7 +495,6 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 			m->q_ptes = NULL;
 			return -EINVAL;
 		}
-		total_size = (u32)total64;
 		m->q_pte_count = mq.pte_count;
 		m->q_cmd_off = mq.cmd_queue_off;
 		m->q_stat_off = mq.stat_queue_off;
@@ -3218,20 +3221,21 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	}
 }
 
-static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
+static bool guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 {
 	__le32 wp_le = 0;
 	u32 wp;
+	bool handled = false;
 
 	if (!m->queue_linked || atomic_read(&m->open_count) <= 0)
-		return;
+		return false;
 
 	/* Command queue TX header writePtr is at cmd_off + 0x10 */
 	if (guest_q_rw(m, m->q_cmd_off + 0x10u, &wp_le, 4, false))
-		return;
+		return false;
 	wp = le32_to_cpu(wp_le);
 	if (wp >= m->q_cmd_mc)
-		return;
+		return false;
 
 	while (m->q_cmd_rp != wp && !kthread_should_stop()) {
 		u32 slot = m->q_cmd_rp;
@@ -3244,10 +3248,10 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		 * quarantined/closed the VM or a VFIO reset is pending (Astra R8 #4). */
 		if (!READ_ONCE(m->queue_linked) || !mdev_rpc_dispatch_allowed(m) ||
 		    READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen))
-			return;
+			return handled;
 
 		if (guest_q_rw(m, off0, m->rpc_req_buf, GSPRM_ELEM_SIZE, false))
-			return;
+			return handled;
 
 		elem_count = get_unaligned_le32(m->rpc_req_buf + 0x28u);
 		{
@@ -3255,7 +3259,7 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 			if (!elem_count || elem_count > 16u || elem_count > pending) {
 				pr_err_ratelimited("vgpu_rs[vm%u]: bad guest cmd elem_count=%u pending=%u at slot=%u\n",
 						   m->vm_id, elem_count, pending, slot);
-				return;
+				return handled;
 			}
 		}
 		for (i = 1; i < elem_count; i++) {
@@ -3263,7 +3267,7 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 			u64 offi = m->q_cmd_off + m->q_entry_off + (u64)s * GSPRM_ELEM_SIZE;
 			if (guest_q_rw(m, offi, m->rpc_req_buf + (size_t)i * GSPRM_ELEM_SIZE,
 				       GSPRM_ELEM_SIZE, false))
-				return;
+				return handled;
 		}
 		total_bytes = (size_t)elem_count * GSPRM_ELEM_SIZE;
 		m->q_cmd_rp = (m->q_cmd_rp + elem_count) % m->q_cmd_mc;
@@ -3369,6 +3373,7 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		guest_handle_one_rpc(m, fn, rpc_seq,
 				     m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF,
 				     payload_len);
+		handled = true;
 		if (!READ_ONCE(m->queue_linked))
 			break;
 
@@ -3379,6 +3384,9 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		if (wp >= m->q_cmd_mc)
 			break;
 	}
+	if (handled)
+		atomic64_set(&m->last_activity_ns, ktime_get_ns());
+	return handled;
 }
 
 static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
@@ -3408,8 +3416,10 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 			spin_lock_irqsave(&vm->bar0_lock, bflags);
 			inj = vgpu_guest_bar0_raise_nonstall(vm->bar0_model, l0, l1);
 			spin_unlock_irqrestore(&vm->bar0_lock, bflags);
-			if (inj == 1)
+			if (inj == 1) {
+				atomic64_set(&vm->last_activity_ns, ktime_get_ns());
 				mdev_inject_irq(vm, 0);
+			}
 		}
 	}
 	spin_unlock_irqrestore(&d->nonstall_lock, flags);
@@ -3528,9 +3538,25 @@ int vgpu_rs_gsp_thread(void *data)
 		}
 
 		if (READ_ONCE(m->queue_linked) && mdev_rpc_dispatch_allowed(m)) {
-			guest_poll_cmd_queue(m);
+			(void)guest_poll_cmd_queue(m);
 			mdev_poll_phys_nonstall_irqs(m->parent);
 			mdev_reap_all_shadows(m);
+
+			if (!kthread_should_stop() &&
+			    READ_ONCE(m->reset_req_gen) <= READ_ONCE(m->reset_done_gen) &&
+			    READ_ONCE(m->pending_rmargs_gpa) == 0ULL) {
+				u32 warm_us = min_t(u32, READ_ONCE(vgpu_rpc_warm_poll_us), 5000u);
+				if (warm_us > 0u) {
+					u64 now_ns = ktime_get_ns();
+					u64 last_ns = (u64)atomic64_read(&m->last_activity_ns);
+					if (last_ns != 0ULL && now_ns >= last_ns &&
+					    (now_ns - last_ns) < (u64)warm_us * 1000ULL) {
+						if (atomic_xchg(&m->gsp_kick, 0) == 0)
+							usleep_range(10, 25);
+						continue;
+					}
+				}
+			}
 		}
 
 		wait_event_interruptible_timeout(

@@ -195,6 +195,13 @@ struct vgpu_rs_mdev {
 	bool msix_enabled;
 	bool msi_enabled;
 
+	/* KVM/VFIO BAR0 ioeventfd fast path (VFIO_DEVICE_IOEVENTFD) */
+	struct mutex ioeventfd_lock;
+	struct list_head ioeventfd_list;
+	u32 ioeventfd_count;
+	atomic64_t last_activity_ns;
+	atomic64_t prof_ioeventfd_ops;
+
 	/* Guest GSP queue & proxy thread */
 	struct task_struct *gsp_thread;
 	wait_queue_head_t gsp_wq;
@@ -608,6 +615,15 @@ struct vgpu_rs_mdev {
 };
 
 #define VGPU_MDEV_MAX_ALLOC_MEMS 131072u
+#define VGPU_MDEV_MAX_IOEVENTFDS 32u
+
+struct vgpu_ioeventfd_entry {
+	struct list_head lnode;
+	struct vgpu_rs_mdev *m;
+	struct virqfd *virqfd;
+	u32 bar0_off;
+	u32 data;
+};
 
 struct vgpu_alloc_mem_entry {
 	struct list_head lnode;
