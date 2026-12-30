@@ -67,10 +67,12 @@ All findings from the independent **Astra Pro T3** audit on `feat/windows-guest`
        ```powershell
        # Run as Administrator in Windows 11 guest, then reboot BEFORE installing 572.83:
        New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" -Name HwSchMode -Value 1 -PropertyType DWord -Force
-       New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm" -Force | Out-Null
+       if (-not (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm")) {
+           New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm" | Out-Null
+       }
        New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm" -Name EnableGpuFirmware -Value 1 -PropertyType DWord -Force
        ```
-       *(Also set `EnableGpuFirmware=1` on the adapter's Display Class key under `HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\00xx` if upgrading an existing VM; keep Memory Integrity / HVCI disabled.)*
+       *(Do not pass `-Force` to `New-Item` on an existing `Services\nvlddmkm` key — PowerShell recreates the key and wipes existing subkeys such as `Parameters`, `NVAPI`, and `NGXCore`, causing Code 43. Also set `EnableGpuFirmware=1` on the adapter's Display Class key under `HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\00xx` if upgrading an existing VM; keep Memory Integrity / HVCI disabled.)*
   - **Verified Live Windows 11 26H2 Output (`pve-bmc-102`, RTX 3090 `0000:01:00.0`, `pci-4g`, `ich9-intel-hda` + `hda-duplex`):**
     - `nvidia-smi`: `NVIDIA GeForce RTX 3090, 572.83, 4096 MiB, 0x87D51043` (`Status: OK`, `CM_PROB_NONE`)
     - Media devices: `NVIDIA Virtual Audio Device (Wave Extensible) (WDM)` + `High Definition Audio Device` (`Status: OK`, `CM_PROB_NONE`)

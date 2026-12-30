@@ -479,6 +479,7 @@ struct vgpu_rs_mdev {
 	DECLARE_BITMAP(inst_pdb_bloom, 4096); /* pdb_lock monotonic bloom of 4K VRAM pages containing channel inst+0x200 */
 	struct {
 		bool active;
+		bool dup_shared; /* true once duplicated via DUP_OBJECT; retain TSG bounces until VM teardown */
 		u32 hc;
 		u32 hp;
 		u32 ho;
@@ -563,9 +564,21 @@ struct vgpu_rs_mdev {
 	struct list_head shadow_confirmed_free;  /* protected by chan_lock: confirmed destroyed in FW */
 	struct list_head shadow_unresolved_free; /* protected by chan_lock: ambiguous FW ownership */
 	u32 rpc_alloc_guest_hc;                  /* protected by pin_lock: guest root of active ALLOC */
+	u32 rpc_alloc_guest_hp;                  /* protected by pin_lock: guest parent of active ALLOC */
+	u32 rpc_alloc_guest_ho;                  /* protected by pin_lock: guest object of active ALLOC */
+	bool rpc_alloc_parent_dup_shared;        /* protected by pin_lock: parent TSG is dup-shared */
+	bool rpc_ctrl_bounce_inflight;           /* protected by pin_lock: active CONTROL that may alloc bounce DMA */
+	bool rpc_ctrl_bounce_dup_shared;         /* protected by pin_lock: target TSG is dup-shared */
+	bool rpc_ctrl_bounce_submitted;          /* protected by pin_lock */
+	bool rpc_ctrl_bounce_rejected;           /* protected by pin_lock */
+	bool rpc_ctrl_bounce_ambiguous;          /* protected by pin_lock */
+	u64 rpc_ctrl_bounce_tx_id;               /* protected by pin_lock */
+	u32 rpc_ctrl_bounce_hc;                  /* protected by pin_lock: guest client of active bounce CONTROL */
+	u32 rpc_ctrl_bounce_ho;                  /* protected by pin_lock: guest target object of active bounce CONTROL */
 	u64 rpc_alloc_host_inst_dma[2];          /* protected by pin_lock: 0FB coherent inst/ramfc buffers of active ALLOC */
 	u32 rpc_alloc_host_inst_cnt;
 	u64 rpc_free_host_dmas[VGPU_MDEV_MAX_CHANS * 2]; /* protected by chan_lock: scratch for channel FREE reclaim */
+	u32 rpc_free_cascade_hos[VGPU_MDEV_MAX_CHANS + 128u]; /* protected by chan_lock: freed TSG/chan handles for bounce reclaim */
 	struct vgpu_db_lat_hist prof_db_lat;
 	u64 prof_shadow_copied_bytes;
 	u64 prof_shadow_stalls;
@@ -632,6 +645,19 @@ struct vgpu_contig_entry {
 	void *cpu;
 	dma_addr_t dma;
 	size_t size;
+	/* Per-object ownership for non-contig SYSMEM bounce buffers (Issue #55):
+	 * freed on confirmed NV_RM_RPC_FREE after physical MMU flush, or rolled
+	 * back immediately when the owning ALLOC/CONTROL is not submitted or is
+	 * definitively rejected by firmware. Ambiguous or DUP_OBJECT-shared
+	 * entries set pinned_until_teardown=true so they are retained until VM
+	 * teardown (fail-closed, zero UAF). */
+	bool owned_by_obj;
+	bool committed;
+	bool pinned_until_teardown;
+	u64 owner_tx_id;
+	u32 owner_hc;
+	u32 owner_hp;
+	u32 owner_ho;
 };
 
 struct vgpu_pin_entry {
@@ -748,6 +774,15 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma);
 void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_sz);
 void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma);
+void mdev_free_contig_list(struct vgpu_rs_mdev *m, struct list_head *list);
+void mdev_restore_contig_list(struct vgpu_rs_mdev *m, struct list_head *list);
+void mdev_mark_contig_dup_shared(struct vgpu_rs_mdev *m, u32 hc, u32 ho);
+void mdev_finalize_rpc_bounces(struct vgpu_rs_mdev *m, u64 tx_id,
+			       bool rollback, bool ambiguous);
+void mdev_collect_free_bounces_locked(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
+				      bool is_root_free,
+				      const u32 *cascade_hos, u32 cascade_cnt,
+				      struct list_head *out_list);
 void mdev_msix_flush_pending(struct vgpu_rs_mdev *m);
 bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session);
 bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m);
@@ -995,7 +1030,7 @@ static inline u32 mdev_pcfg_off(const struct vgpu_rs_mdev *m)
 	return mdev_is_v3(m) ? VGPU_MDEV_PCFG_OFF_GB202 : VGPU_MDEV_PCFG_OFF;
 }
 
-#define VGPU_MDEV_MAX_CONTIG_BUFS 512u
+#define VGPU_MDEV_MAX_CONTIG_BUFS 1024u
 
 static inline u32 mdev_msix_cap_off(const struct vgpu_rs_mdev *m)
 {

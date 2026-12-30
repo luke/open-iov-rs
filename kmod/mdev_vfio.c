@@ -1114,7 +1114,125 @@ void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_s
 	return cpu;
 }
 
-static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev *m, size_t size)
+void mdev_free_contig_list(struct vgpu_rs_mdev *m, struct list_head *list)
+{
+	struct vgpu_rs_dev *d = m ? m->parent : NULL;
+	struct vgpu_contig_entry *ce, *tmp;
+
+	if (!m || !d || !d->pdev || !list)
+		return;
+	list_for_each_entry_safe(ce, tmp, list, lnode) {
+		list_del(&ce->lnode);
+		dma_free_coherent(&d->pdev->dev, ce->size, ce->cpu, ce->dma);
+		kfree(ce);
+	}
+}
+
+void mdev_restore_contig_list(struct vgpu_rs_mdev *m, struct list_head *list)
+{
+	struct vgpu_contig_entry *ce, *tmp;
+
+	if (!m || !list || list_empty(list))
+		return;
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry_safe(ce, tmp, list, lnode) {
+		list_move_tail(&ce->lnode, &m->contig_list);
+		m->contig_buf_count++;
+	}
+	mutex_unlock(&m->pin_lock);
+}
+
+void mdev_mark_contig_dup_shared(struct vgpu_rs_mdev *m, u32 hc, u32 ho)
+{
+	struct vgpu_contig_entry *ce;
+
+	if (!m || !hc || !ho)
+		return;
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry(ce, &m->contig_list, lnode) {
+		if (ce->owned_by_obj && ce->owner_hc == hc &&
+		    (ce->owner_ho == ho || (ce->owner_hp != 0u && ce->owner_hp == ho)))
+			ce->pinned_until_teardown = true;
+	}
+	mutex_unlock(&m->pin_lock);
+}
+
+void mdev_finalize_rpc_bounces(struct vgpu_rs_mdev *m, u64 tx_id,
+			       bool rollback, bool ambiguous)
+{
+	struct vgpu_contig_entry *ce, *tmp;
+	LIST_HEAD(rb_list);
+
+	if (!m || !tx_id)
+		return;
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry_safe(ce, tmp, &m->contig_list, lnode) {
+		if (!ce->owned_by_obj || ce->committed || ce->owner_tx_id != tx_id)
+			continue;
+		if (rollback) {
+			list_move_tail(&ce->lnode, &rb_list);
+			if (m->contig_buf_count > 0u)
+				m->contig_buf_count--;
+		} else {
+			ce->committed = true;
+			if (ambiguous)
+				ce->pinned_until_teardown = true;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
+	if (!list_empty(&rb_list))
+		mdev_free_contig_list(m, &rb_list);
+}
+
+void mdev_collect_free_bounces_locked(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
+				      bool is_root_free,
+				      const u32 *cascade_hos, u32 cascade_cnt,
+				      struct list_head *out_list)
+{
+	struct vgpu_contig_entry *ce, *tmp;
+
+	lockdep_assert_held(&m->chan_lock);
+	if (!m || !hr || !out_list)
+		return;
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry_safe(ce, tmp, &m->contig_list, lnode) {
+		bool match = false;
+
+		if (!ce->owned_by_obj || !ce->committed || ce->pinned_until_teardown)
+			continue;
+		if (ce->owner_hc != hr)
+			continue;
+		if (is_root_free) {
+			match = true;
+		} else if (ho != 0u) {
+			if (ce->owner_ho == ho ||
+			    (ce->owner_hp != 0u && ce->owner_hp == ho)) {
+				match = true;
+			} else if (cascade_hos && cascade_cnt > 0u) {
+				u32 i;
+				for (i = 0; i < cascade_cnt; i++) {
+					u32 cho = cascade_hos[i];
+					if (cho != 0u &&
+					    (ce->owner_ho == cho ||
+					     (ce->owner_hp != 0u && ce->owner_hp == cho))) {
+						match = true;
+						break;
+					}
+				}
+			}
+		}
+		if (match) {
+			list_move_tail(&ce->lnode, out_list);
+			if (m->contig_buf_count > 0u)
+				m->contig_buf_count--;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
+}
+
+static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev *m,
+							     size_t size,
+							     bool record_alloc)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_contig_entry *ce;
@@ -1146,6 +1264,25 @@ static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev
 		dma_free_coherent(&d->pdev->dev, alen, cpu, dma);
 		kfree(ce);
 		return NULL;
+	}
+	if (record_alloc) {
+		if (m->rpc_alloc_inflight &&
+		    m->rpc_alloc_guest_hc != 0u && m->rpc_alloc_guest_ho != 0u) {
+			ce->owned_by_obj = true;
+			ce->pinned_until_teardown = m->rpc_alloc_parent_dup_shared;
+			ce->owner_tx_id = m->rpc_alloc_tx_id;
+			ce->owner_hc = m->rpc_alloc_guest_hc;
+			ce->owner_hp = m->rpc_alloc_guest_hp;
+			ce->owner_ho = m->rpc_alloc_guest_ho;
+		} else if (m->rpc_ctrl_bounce_inflight &&
+			   m->rpc_ctrl_bounce_hc != 0u && m->rpc_ctrl_bounce_ho != 0u) {
+			ce->owned_by_obj = true;
+			ce->pinned_until_teardown = m->rpc_ctrl_bounce_dup_shared;
+			ce->owner_tx_id = m->rpc_ctrl_bounce_tx_id;
+			ce->owner_hc = m->rpc_ctrl_bounce_hc;
+			ce->owner_hp = 0u;
+			ce->owner_ho = m->rpc_ctrl_bounce_ho;
+		}
 	}
 	list_add_tail(&ce->lnode, &m->contig_list);
 	m->contig_buf_count++;
@@ -1333,7 +1470,7 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 			return -ENOMEM;
 		if (atomic_read(&m->open_count) <= 0)
 			return -EIO;
-		ce = mdev_alloc_contig_dma_entry(m, (size_t)size);
+		ce = mdev_alloc_contig_dma_entry(m, (size_t)size, record_alloc);
 		if (!ce) {
 			/* Never fall back to non-contiguous hpa0 on allocation failure (Astra #10). */
 			pr_warn("vgpu_rs[vm%u]: %s non-contig SYSMEM sz=0x%llx coherent alloc FAILED\n",
