@@ -385,6 +385,7 @@ static int32_t kmod_queue_submit(void *ctx, const uint8_t *data, size_t len)
 	struct vgpu_rs_dev *d = ctx;
 	struct msgq_tx_hdr *cmd_hdr;
 	u32 msg_count, wp, elem_count, i, slot, new_wp;
+	u64 wait_start_us;
 
 	if (!d || !d->queue.pages || !data || len == 0 ||
 	    (len % VGPU_PAGE_SIZE) != 0)
@@ -396,6 +397,38 @@ static int32_t kmod_queue_submit(void *ctx, const uint8_t *data, size_t len)
 	wp = le32_to_cpu(READ_ONCE(cmd_hdr->write_ptr));
 	if (msg_count == 0 || wp >= msg_count || elem_count >= msg_count)
 		return VGPU_ERR_INVAL;
+
+	/* Verify command ring free space against firmware's consumer read_ptr
+	 * (in STAT page rx_hdr_off under SWAP_RX) before writing so multi-record
+	 * continuation RPCs can never overwrite unread firmware commands. */
+	wait_start_us = (u64)ktime_to_us(ktime_get());
+	for (;;) {
+		u32 rp = 0u, used, free_slots;
+
+		if (d->stat_linked) {
+			const u8 *stat_page = chunk_page_va(&d->queue, VGPU_QUEUE_STAT_PAGE);
+			const struct msgq_tx_hdr *stat_hdr = (const struct msgq_tx_hdr *)stat_page;
+			u32 rx_off = le32_to_cpu(READ_ONCE(stat_hdr->rx_hdr_off));
+
+			if (rx_off >= sizeof(*stat_hdr) && rx_off + 4u <= VGPU_PAGE_SIZE) {
+				dma_rmb();
+				rp = le32_to_cpu(READ_ONCE(*(const __le32 *)(stat_page + rx_off)));
+				if (rp >= msg_count)
+					return VGPU_ERR_PRI;
+			}
+		}
+		used = ring_distance(rp, wp, msg_count);
+		free_slots = (msg_count - 1u) - used;
+		if (free_slots >= elem_count)
+			break;
+		if (!d->stat_linked ||
+		    ((u64)ktime_to_us(ktime_get()) - wait_start_us) >= 1000000ULL)
+			return VGPU_ERR_TIMEOUT;
+		if (((u64)ktime_to_us(ktime_get()) - wait_start_us) < 250ULL)
+			udelay(10);
+		else
+			usleep_range(50, 100);
+	}
 
 	for (i = 0; i < elem_count; i++) {
 		slot = wp + i;
@@ -1587,34 +1620,48 @@ static u32 vgpu_rs_pstate_mask_to_num(u32 mask)
 	return (u32)__ffs(mask);
 }
 
-static u32 vgpu_rs_query_pstate_best_effort(struct vgpu_rs_dev *d, u32 hc, u32 hsub)
+static u32 vgpu_rs_query_pstate_best_effort(struct vgpu_rs_dev *d, u32 hc, u32 hsub,
+					    int *out_rc)
 {
 	__le32 p = 0;
 	u32 st = 0;
+	int rc;
 
-	if (vgpu_rs_host_ctrl_rpc(d, hc, hsub, VGPU_CTRL_PERF_GET_CURRENT_PSTATE,
-				  &p, sizeof(p), &st, &p, sizeof(p)) == VGPU_OK && st == 0u)
+	rc = vgpu_rs_host_ctrl_rpc(d, hc, hsub, VGPU_CTRL_PERF_GET_CURRENT_PSTATE,
+				   &p, sizeof(p), &st, &p, sizeof(p));
+	if (out_rc)
+		*out_rc = rc;
+	if (rc == VGPU_OK && st == 0u)
 		return vgpu_rs_pstate_mask_to_num(le32_to_cpu(p));
 	return 99u;
 }
 
-static void vgpu_rs_discrete_gpc_floor_apply(struct vgpu_rs_dev *d)
+static bool vgpu_rs_rpc_transport_fatal(int rc)
+{
+	return rc != VGPU_OK && rc != -ENOMEM && rc != -EINVAL;
+}
+
+static int vgpu_rs_discrete_gpc_floor_apply(struct vgpu_rs_dev *d)
 {
 	int floor_cfg = READ_ONCE(gpc_clk_floor);
 	u32 hc, hsub, pstate_before, pstate_after, st = 0;
 	u32 dom = 0x1u, adj = 100u;
 	__le32 *pub, *lim;
 	__le32 boost[2];
-	int rc;
+	int rc = VGPU_OK;
 
 	if (!d || d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB || floor_cfg == 0)
-		return;
+		return 0;
 	if (!d->host_client || !d->host_subdevice)
-		return;
+		return 0;
 
 	hc = d->host_client;
 	hsub = d->host_subdevice;
-	pstate_before = vgpu_rs_query_pstate_best_effort(d, hc, hsub);
+	pstate_before = vgpu_rs_query_pstate_best_effort(d, hc, hsub, &rc);
+	if (vgpu_rs_rpc_transport_fatal(rc)) {
+		pr_err("vgpu_rs: GSP transport failed during P-state query (rc=%d) — aborting boot\n", rc);
+		return -EIO;
+	}
 
 	/* 1. Discover graphics clock domain & 1x/2x scaling factor (0x20809064). */
 	pub = kvzalloc(VGPU_CLK_PUBLIC_DOMAIN_V2_SIZE, GFP_KERNEL);
@@ -1633,21 +1680,35 @@ static void vgpu_rs_discrete_gpc_floor_apply(struct vgpu_rs_dev *d)
 				adj = qadj;
 		}
 		kvfree(pub);
+		if (vgpu_rs_rpc_transport_fatal(rc)) {
+			pr_err("vgpu_rs: GSP transport failed during CLK_GET_PUBLIC_DOMAIN_V2 (rc=%d) — aborting boot\n", rc);
+			return -EIO;
+		}
 	}
-	d->gpc_clk_domain = dom;
-	d->gpc_freq_adj_pct = adj;
 
 	/* 2. Hold PERF_BOOST_SET_2X (BOOST_TO_MAX) so GPU leaves P8 boot idle. */
 	boost[0] = cpu_to_le32(0x2u);        /* BOOST_TO_MAX */
 	boost[1] = cpu_to_le32(0xffffffffu); /* infinite duration */
 	rc = vgpu_rs_host_ctrl_rpc(d, hc, hsub, VGPU_CTRL_PERF_BOOST_SET_2X,
 				   boost, sizeof(boost), &st, NULL, 0u);
-	if ((rc != VGPU_OK || st != 0u) &&
+	if (vgpu_rs_rpc_transport_fatal(rc)) {
+		pr_err("vgpu_rs: GSP transport failed during PERF_BOOST_SET_2X (rc=%d) — aborting boot\n", rc);
+		return -EIO;
+	}
+	if (st != 0u &&
 	    d->static_info.h_internal_client && d->static_info.h_internal_subdevice) {
-		hc = d->static_info.h_internal_client;
-		hsub = d->static_info.h_internal_subdevice;
-		rc = vgpu_rs_host_ctrl_rpc(d, hc, hsub, VGPU_CTRL_PERF_BOOST_SET_2X,
+		u32 ihc = d->static_info.h_internal_client;
+		u32 ihsub = d->static_info.h_internal_subdevice;
+		rc = vgpu_rs_host_ctrl_rpc(d, ihc, ihsub, VGPU_CTRL_PERF_BOOST_SET_2X,
 					   boost, sizeof(boost), &st, NULL, 0u);
+		if (vgpu_rs_rpc_transport_fatal(rc)) {
+			pr_err("vgpu_rs: GSP transport failed during internal PERF_BOOST_SET_2X (rc=%d) — aborting boot\n", rc);
+			return -EIO;
+		}
+		if (rc == VGPU_OK && st == 0u) {
+			hc = ihc;
+			hsub = ihsub;
+		}
 	}
 	if (rc == VGPU_OK && st == 0u) {
 		d->gpc_boost_applied = true;
@@ -1657,8 +1718,10 @@ static void vgpu_rs_discrete_gpc_floor_apply(struct vgpu_rs_dev *d)
 
 	/* 3. Apply PERF_LIMITS_SET_STATUS_V2 (LOCKED_CLOCKS_MIN, 80904 B via continuation). */
 	lim = kvzalloc(VGPU_PERF_LIMITS_V2_PARAMS_SIZE, GFP_KERNEL);
-	if (!lim)
-		return;
+	if (!lim) {
+		rc = -ENOMEM;
+		goto rollback_boost;
+	}
 	lim[0] = cpu_to_le32(1u);
 	lim[2] = cpu_to_le32(VGPU_PERF_LIMIT_LOCKED_CLOCKS_MIN);
 	if (floor_cfg < 0) {
@@ -1674,7 +1737,7 @@ static void vgpu_rs_discrete_gpc_floor_apply(struct vgpu_rs_dev *d)
 	}
 	rc = vgpu_rs_host_ctrl_rpc(d, hc, hsub, VGPU_CTRL_PERF_LIMITS_SET_STATUS_V2,
 				   lim, VGPU_PERF_LIMITS_V2_PARAMS_SIZE, &st, NULL, 0u);
-	if ((rc != VGPU_OK || st != 0u) &&
+	if (!vgpu_rs_rpc_transport_fatal(rc) && st != 0u &&
 	    hc == d->host_client &&
 	    d->static_info.h_internal_client && d->static_info.h_internal_subdevice) {
 		u32 ihc = d->static_info.h_internal_client;
@@ -1688,11 +1751,21 @@ static void vgpu_rs_discrete_gpc_floor_apply(struct vgpu_rs_dev *d)
 	}
 	kvfree(lim);
 
+	if (vgpu_rs_rpc_transport_fatal(rc)) {
+		pr_err("vgpu_rs: GSP transport failed during PERF_LIMITS_SET_STATUS_V2 (rc=%d) — aborting boot\n", rc);
+		return -EIO;
+	}
 	if (rc == VGPU_OK && st == 0u) {
+		int prc = VGPU_OK;
+
 		d->gpc_floor_applied = true;
 		d->gpc_floor_client = hc;
 		d->gpc_floor_subdev = hsub;
-		pstate_after = vgpu_rs_query_pstate_best_effort(d, hc, hsub);
+		pstate_after = vgpu_rs_query_pstate_best_effort(d, hc, hsub, &prc);
+		if (vgpu_rs_rpc_transport_fatal(prc)) {
+			pr_err("vgpu_rs: GSP transport failed during post-floor P-state query (rc=%d) — aborting boot\n", prc);
+			return -EIO;
+		}
 		if (floor_cfg < 0)
 			pr_info("vgpu_rs: discrete GPC clock floor active (mode=auto-P0-max dom=0x%x adj=%u%% pstate=P%u->P%u)\n",
 				dom, adj, pstate_before, pstate_after);
@@ -1700,21 +1773,39 @@ static void vgpu_rs_discrete_gpc_floor_apply(struct vgpu_rs_dev *d)
 			pr_info("vgpu_rs: discrete GPC clock floor active (mode=%dMHz dom=0x%x adj=%u%% pstate=P%u->P%u)\n",
 				clamp_t(int, floor_cfg, 100, 5000), dom, adj,
 				pstate_before, pstate_after);
-	} else {
-		pr_warn("vgpu_rs: discrete GPC clock floor unavailable (rc=%d status=0x%x; boost=%d)\n",
-			rc, st, d->gpc_boost_applied ? 1 : 0);
+		return 0;
 	}
+
+rollback_boost:
+	/* Do not leave an infinite-duration boost active if the floor itself failed. */
+	if (d->gpc_boost_applied) {
+		__le32 clear_boost[2] = { 0, 0 };
+		u32 cst = 0;
+		int crc = vgpu_rs_host_ctrl_rpc(d, d->gpc_boost_client, d->gpc_boost_subdev,
+						VGPU_CTRL_PERF_BOOST_SET_2X,
+						clear_boost, sizeof(clear_boost),
+						&cst, NULL, 0u);
+		if (crc == VGPU_OK && cst == 0u)
+			d->gpc_boost_applied = false;
+		if (vgpu_rs_rpc_transport_fatal(crc)) {
+			pr_err("vgpu_rs: GSP transport failed rolling back PERF_BOOST_SET_2X (rc=%d) — aborting boot\n", crc);
+			return -EIO;
+		}
+	}
+	pr_warn("vgpu_rs: discrete GPC clock floor unavailable (rc=%d status=0x%x; boost_active=%d)\n",
+		rc, st, d->gpc_boost_applied ? 1 : 0);
+	return 0;
 }
 
 static void vgpu_rs_discrete_gpc_floor_release(struct vgpu_rs_dev *d)
 {
+	bool floor_ok = true, boost_ok = true;
 	u32 st = 0;
 
 	if (!d || (!d->gpc_floor_applied && !d->gpc_boost_applied))
 		return;
 	if (!d->rpc_tx_buf || !d->rpc_rx_buf) {
-		d->gpc_floor_applied = false;
-		d->gpc_boost_applied = false;
+		pr_warn("vgpu_rs: skipping discrete GPC clock floor release (RPC buffers unavailable)\n");
 		return;
 	}
 
@@ -1725,28 +1816,43 @@ static void vgpu_rs_discrete_gpc_floor_release(struct vgpu_rs_dev *d)
 			? kvzalloc(VGPU_PERF_LIMITS_V2_PARAMS_SIZE, GFP_KERNEL)
 			: NULL;
 		if (lim) {
+			int rc;
 			lim[0] = cpu_to_le32(1u);
 			lim[2] = cpu_to_le32(VGPU_PERF_LIMIT_LOCKED_CLOCKS_MIN);
 			lim[3] = cpu_to_le32(VGPU_PERF_LIMIT_INPUT_DISABLED);
-			(void)vgpu_rs_host_ctrl_rpc(d, fhc, fhsub,
-						    VGPU_CTRL_PERF_LIMITS_SET_STATUS_V2,
-						    lim, VGPU_PERF_LIMITS_V2_PARAMS_SIZE,
-						    &st, NULL, 0u);
+			rc = vgpu_rs_host_ctrl_rpc(d, fhc, fhsub,
+						   VGPU_CTRL_PERF_LIMITS_SET_STATUS_V2,
+						   lim, VGPU_PERF_LIMITS_V2_PARAMS_SIZE,
+						   &st, NULL, 0u);
 			kvfree(lim);
+			if (rc == VGPU_OK && st == 0u)
+				d->gpc_floor_applied = false;
+			else
+				floor_ok = false;
+		} else {
+			floor_ok = false;
 		}
-		d->gpc_floor_applied = false;
 	}
 	if (d->gpc_boost_applied) {
 		u32 bhc = d->gpc_boost_client ? d->gpc_boost_client : d->host_client;
 		u32 bhsub = d->gpc_boost_subdev ? d->gpc_boost_subdev : d->host_subdevice;
 		if (bhc && bhsub) {
 			__le32 boost[2] = { 0, 0 }; /* CLEAR */
-			(void)vgpu_rs_host_ctrl_rpc(d, bhc, bhsub, VGPU_CTRL_PERF_BOOST_SET_2X,
-						    boost, sizeof(boost), &st, NULL, 0u);
+			int rc = vgpu_rs_host_ctrl_rpc(d, bhc, bhsub, VGPU_CTRL_PERF_BOOST_SET_2X,
+						       boost, sizeof(boost), &st, NULL, 0u);
+			if (rc == VGPU_OK && st == 0u)
+				d->gpc_boost_applied = false;
+			else
+				boost_ok = false;
+		} else {
+			boost_ok = false;
 		}
-		d->gpc_boost_applied = false;
 	}
-	pr_info("vgpu_rs: discrete GPC clock floor released cleanly before unload\n");
+	if (floor_ok && boost_ok)
+		pr_info("vgpu_rs: discrete GPC clock floor released cleanly before unload\n");
+	else
+		pr_warn("vgpu_rs: discrete GPC clock floor release incomplete (floor_ok=%d boost_ok=%d)\n",
+			floor_ok ? 1 : 0, boost_ok ? 1 : 0);
 }
 
 static int run_teardown_if_needed(struct vgpu_rs_dev *d)
@@ -2070,7 +2176,9 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 
 	if (ce_scrub)
 		(void)vgpu_rs_ce_scrub_init(d);
-	vgpu_rs_discrete_gpc_floor_apply(d);
+	rc = vgpu_rs_discrete_gpc_floor_apply(d);
+	if (rc)
+		return rc;
 
 	d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
 	d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);

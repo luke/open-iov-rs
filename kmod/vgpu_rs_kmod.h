@@ -277,8 +277,6 @@ struct vgpu_rs_dev {
 	/* Discrete GPU automatic GPC clock floor state (released back to P8 on unload) */
 	bool gpc_floor_applied;
 	bool gpc_boost_applied;
-	u32 gpc_clk_domain;
-	u32 gpc_freq_adj_pct;
 	u32 gpc_floor_client;
 	u32 gpc_floor_subdev;
 	u32 gpc_boost_client;

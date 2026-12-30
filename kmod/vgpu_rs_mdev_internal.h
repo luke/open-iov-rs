@@ -623,6 +623,7 @@ struct vgpu_ioeventfd_entry {
 	struct virqfd *virqfd;
 	u32 bar0_off;
 	u32 data;
+	atomic64_t armed_reset_gen;
 };
 
 struct vgpu_alloc_mem_entry {
