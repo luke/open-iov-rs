@@ -416,16 +416,23 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 	}
 }
 
-static bool mdev_doorbell_enter(struct vgpu_rs_mdev *m)
+static bool mdev_doorbell_enter_gen(struct vgpu_rs_mdev *m, bool check_gen,
+				    u64 expected_gen)
 {
 	bool admitted;
 
 	mutex_lock(&m->chan_lock);
-	admitted = mdev_hw_admitted_locked(m);
+	admitted = mdev_hw_admitted_locked(m) &&
+		   (!check_gen || READ_ONCE(m->session_gen) == expected_gen);
 	if (admitted)
 		m->active_doorbells++;
 	mutex_unlock(&m->chan_lock);
 	return admitted;
+}
+
+static bool mdev_doorbell_enter(struct vgpu_rs_mdev *m)
+{
+	return mdev_doorbell_enter_gen(m, false, 0ULL);
 }
 
 static void mdev_doorbell_exit(struct vgpu_rs_mdev *m)
@@ -1097,18 +1104,20 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 	(void)wait_ce_touched_pt;
 }
 
-static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
+static void mdev_handle_doorbell_gen(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok,
+				     bool check_gen, u64 expected_gen)
 {
 	u32 host_tok = 0;
 	int tlk_rc;
 	u64 db_t0 = ktime_get_ns();
 
-	/* Gate admission AND account this doorbell in active_doorbells BEFORE
-	 * preliminary BAR1/VAS sync so teardown cannot race hardware programming
-	 * after dropping chan_lock for root FREE (Astra R4 #4, R11 #10). */
-	if (!mdev_doorbell_enter(m)) {
-		pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (admission closed / quarantined)\n",
-				    m->vm_id, guest_tok);
+	/* Gate admission (and deferred session_gen match) AND account this doorbell
+	 * in active_doorbells atomically under chan_lock BEFORE preliminary BAR1/VAS
+	 * sync so reset/teardown/reload cannot race hardware programming. */
+	if (!mdev_doorbell_enter_gen(m, check_gen, expected_gen)) {
+		if (!check_gen)
+			pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (admission closed / quarantined)\n",
+					    m->vm_id, guest_tok);
 		return;
 	}
 
@@ -1356,12 +1365,18 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			}
 			break;
 		case VGPU_TRAP_DOORBELL:
-			mdev_handle_doorbell(m, off, act.arg_u32);
+			mdev_handle_doorbell_gen(m, off, act.arg_u32, false, 0ULL);
 			break;
 		default:
 			break;
 		}
 	}
+}
+
+void mdev_bar0_doorbell_deferred(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok,
+				 u64 expected_session_gen)
+{
+	mdev_handle_doorbell_gen(m, off, guest_tok, true, expected_session_gen);
 }
 
 /* Translate a BAR1 or BAR3 (BAR2) guest MMIO read/write through its GMMU v2

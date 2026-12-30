@@ -1794,6 +1794,7 @@ impl HostBootFsm {
 
     /// Drain trailing `FN_CONTINUATION_RECORD` frames for an oversized reply while
     /// preserving the lead header bytes in `rx_buf[RECORD_PAYLOAD_OFF..]`.
+    /// Propagates any nonzero `rpc_result` from continuation frames.
     /// Any poll/decode/timeout error mid-drain quarantines the transport.
     #[allow(clippy::too_many_arguments)]
     fn drain_rx_continuations<C: Clock, Q: GspQueue>(
@@ -1801,11 +1802,12 @@ impl HostBootFsm {
         clock: &mut C,
         queue: &mut Q,
         budget: &mut RpcPollBudget,
+        lead_res: u32,
         lead_len: usize,
         claimed: usize,
         header_only_drain: bool,
         rx_buf: &mut [u8],
-    ) -> Result<usize, HwError> {
+    ) -> Result<(u32, usize), HwError> {
         let saved_len = lead_len.min(64);
         let mut saved_hdr = [0u8; 64];
         let hdr_end = RECORD_PAYLOAD_OFF
@@ -1819,6 +1821,7 @@ impl HostBootFsm {
                 dst.copy_from_slice(src);
             }
         }
+        let mut final_res = lead_res;
         let mut received = lead_len;
         while received < claimed {
             let polled = match queue.poll_status(rx_buf) {
@@ -1845,6 +1848,9 @@ impl HostBootFsm {
                         self.transport_desynced = true;
                         return Err(HwError::BadProtocol);
                     }
+                    if crpc.rpc_result != 0 && final_res == 0 {
+                        final_res = crpc.rpc_result;
+                    }
                     received = received.saturating_add(cpayload.len());
                     if budget.expired(clock.mono_us()) {
                         self.transport_desynced = true;
@@ -1870,7 +1876,7 @@ impl HostBootFsm {
         ) {
             dst.copy_from_slice(src);
         }
-        Ok(saved_len)
+        Ok((final_res, saved_len))
     }
 
     fn wait_rpc_reply_inner<C: Clock, Q: GspQueue>(
@@ -1901,30 +1907,24 @@ impl HostBootFsm {
                     }
                     // OpenRM 570.144 sends the lead frame with per-frame rpc.length
                     // (<= 65488), followed by FN_CONTINUATION_RECORD frames until the
-                    // full bidirectional payload is returned. Skip continuation drain
-                    // only when the lead explicitly reports an error status (rpc_result
-                    // != 0 or control status != 0) with a truncated frame.
-                    let ctrl_err = expected_fn == 76
-                        && lead_len >= 16
-                        && read_le_u32(payload, 12).is_some_and(|st| st != 0);
-                    let claimed = if expected_oversized > lead_len && lead_res == 0 && !ctrl_err {
-                        expected_oversized
-                    } else {
-                        usize::try_from(rpc.payload_len().unwrap_or(0)).unwrap_or(lead_len)
-                    };
+                    // full bidirectional payload is returned — even when the CONTROL
+                    // status word or rpc_result reports an error (rpc.c:_issueRpcLarge).
+                    let hdr_claimed =
+                        usize::try_from(rpc.payload_len().unwrap_or(0)).unwrap_or(lead_len);
+                    let claimed = expected_oversized.max(hdr_claimed);
                     if claimed <= lead_len {
                         return Ok((lead_res, lead_len));
                     }
-                    let saved_len = self.drain_rx_continuations(
+                    return self.drain_rx_continuations(
                         clock,
                         queue,
                         &mut budget,
+                        lead_res,
                         lead_len,
                         claimed,
                         header_only_drain,
                         rx_buf,
-                    )?;
-                    return Ok((lead_res, saved_len));
+                    );
                 }
                 if budget.note_unrelated(clock.mono_us()) {
                     self.transport_desynced = true;
@@ -2933,6 +2933,43 @@ mod tests {
             Err(HwError::BufferTooSmall)
         );
         assert_eq!(queue.rx_idx, 2, "must still drain all continuations");
+        assert!(!fsm.is_transport_desynced());
+
+        // Oversized CONTROL reply with nonzero error status at offset 12 MUST still
+        // drain all trailing continuations (and propagate continuation rpc_result).
+        let mut err_lead_pl = lead_pl;
+        err_lead_pl
+            .get_mut(12..16)
+            .unwrap()
+            .copy_from_slice(&0x0000_0056u32.to_le_bytes());
+        let (_el, err_lead) = make_test_rpc_frame(0, 76, &err_lead_pl);
+        let mut err_cont = vec![0u8; 16 * QUEUE_ELEM_SIZE];
+        let err_cont_hdr = RpcHeader {
+            version: crate::rpc_codec::RPC_VERSION_3_0,
+            signature: crate::rpc_codec::RPC_SIGNATURE,
+            length: u32::try_from(32usize.saturating_add(cont_pl.len())).unwrap(),
+            function: FN_CONTINUATION_RECORD,
+            rpc_result: 0x0000_001fu32,
+            rpc_result_private: 0,
+            sequence: 1,
+            spare: 0,
+        };
+        let ecn = encode_record(1, &err_cont_hdr, &cont_pl, &mut err_cont).unwrap();
+        err_cont.truncate(ecn);
+        let mut err_q = ScriptedContQueue {
+            tx_fns: Vec::new(),
+            tx_lens: Vec::new(),
+            rx_frames: vec![err_lead, err_cont],
+            rx_idx: 0,
+        };
+        fsm.submit_rpc_with_buf(&mut mmio, &mut err_q, 76, &payload, &mut tx)
+            .unwrap();
+        let (eres, eplen) = fsm
+            .wait_rpc_reply_header_only(&mut clock, &mut err_q, 76, 10_000, &mut rx)
+            .unwrap();
+        assert_eq!(eres, 0x0000_001f);
+        assert_eq!(eplen, 64);
+        assert_eq!(err_q.rx_idx, 2, "error reply must drain continuation frame");
         assert!(!fsm.is_transport_desynced());
     }
 

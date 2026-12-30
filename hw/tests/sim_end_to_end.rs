@@ -435,7 +435,20 @@ fn rpc_codec_checksum_and_continuations_roundtrip() {
     raw[0x55] ^= 0x01;
     assert_eq!(decode_record(&raw[..n]), Err(HwError::BadProtocol));
 
-    // Continuation split for 140 KiB payload (> 65,080 B).
+    // Exact 570.144 single-record boundary: 65,456 fits in 1 frame, 65,457 splits into 2.
+    assert_eq!(MAX_RPC_PAYLOAD_SINGLE, 65_456);
+    let exact_one = vec![0x33_u8; 65_456];
+    let c1: Vec<_> = split_continuation(FN_GSP_RM_ALLOC, &exact_one).unwrap().collect();
+    assert_eq!(c1.len(), 1);
+    assert_eq!(c1[0].data.len(), 65_456);
+    let spill_two = vec![0x44_u8; 65_457];
+    let c2: Vec<_> = split_continuation(FN_GSP_RM_ALLOC, &spill_two).unwrap().collect();
+    assert_eq!(c2.len(), 2);
+    assert_eq!(c2[0].data.len(), 65_456);
+    assert_eq!(c2[1].function, FN_CONTINUATION_RECORD);
+    assert_eq!(c2[1].data.len(), 1);
+
+    // Continuation split for 140 KiB payload (> 65,456 B).
     let big = vec![0x5a_u8; 140_000];
     let chunks: Vec<_> = split_continuation(FN_GSP_RM_ALLOC, &big).unwrap().collect();
     assert_eq!(chunks.len(), 3);

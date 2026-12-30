@@ -206,6 +206,7 @@ struct vgpu_rs_mdev {
 	struct task_struct *gsp_thread;
 	wait_queue_head_t gsp_wq;
 	atomic_t gsp_kick;
+	u64 session_gen;
 	u64 reset_req_gen;
 	u64 reset_done_gen;
 	u64 reset_ok_gen;
@@ -623,7 +624,7 @@ struct vgpu_ioeventfd_entry {
 	struct virqfd *virqfd;
 	u32 bar0_off;
 	u32 data;
-	atomic64_t armed_reset_gen;
+	atomic64_t armed_session_gen;
 };
 
 struct vgpu_alloc_mem_entry {
@@ -794,6 +795,7 @@ void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma);
 void mdev_free_contig_list(struct vgpu_rs_mdev *m, struct list_head *list);
 void mdev_restore_contig_list(struct vgpu_rs_mdev *m, struct list_head *list);
 void mdev_mark_contig_dup_shared(struct vgpu_rs_mdev *m, u32 hc, u32 ho);
+void mdev_commit_rpc_bounces_locked(struct vgpu_rs_mdev *m, u64 tx_id);
 void mdev_finalize_rpc_bounces(struct vgpu_rs_mdev *m, u64 tx_id,
 			       bool rollback, bool ambiguous);
 void mdev_collect_free_bounces_locked(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
@@ -930,6 +932,8 @@ void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
 				 const u8 *src, size_t len);
 void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count);
 void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t count);
+void mdev_bar0_doorbell_deferred(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok,
+				 u64 expected_session_gen);
 void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				 void *buf, size_t count, bool write,
 				 atomic64_t *ops_cnt, atomic64_t *ns_cnt);
@@ -1006,12 +1010,18 @@ static inline u32 mdev_max_irqs(const struct vgpu_rs_mdev *m)
 
 static inline int32_t mdev_release_init_vm(struct vgpu_rs_mdev *m)
 {
+	int32_t rc;
+
 	if (!m || !m->rel_fsm)
 		return VGPU_ERR_INVAL;
 	if (mdev_is_zero_fb(m))
-		return vgpu_release_init_zero_fb(m->rel_fsm, m->vm_id, m->generation);
-	return vgpu_release_init(m->rel_fsm, m->vm_id, m->generation,
-				 m->slice.base, m->slice.size);
+		rc = vgpu_release_init_zero_fb(m->rel_fsm, m->vm_id, m->generation);
+	else
+		rc = vgpu_release_init(m->rel_fsm, m->vm_id, m->generation,
+				       m->slice.base, m->slice.size);
+	if (rc == VGPU_OK)
+		WRITE_ONCE(m->session_gen, m->session_gen + 1ULL);
+	return rc;
 }
 
 static inline bool mdev_slice_lease_valid(struct vgpu_rs_mdev *m)

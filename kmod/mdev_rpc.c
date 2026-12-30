@@ -1573,8 +1573,10 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			up_write(&m->inst_wr_sem);
 			/* Handoff complete: ch->active=true with ctrl_sys_ranges is now visible
-			 * under chan_lock, so mark committed and clear rpc_alloc_inflight under pin_lock. */
+			 * under chan_lock, so commit channel bounce ownership, mark committed,
+			 * and clear rpc_alloc_inflight atomically under chan_lock -> pin_lock. */
 			mutex_lock(&m->pin_lock);
+			mdev_commit_rpc_bounces_locked(m, m->rpc_alloc_tx_id);
 			m->rpc_alloc_committed = true;
 			m->rpc_alloc_inflight = false;
 			mutex_unlock(&m->pin_lock);
@@ -3051,12 +3053,13 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		}
 	} else if (fn == RPC_FN_GSP_RM_CONTROL) {
 		u32 ctrl_hc = 0u, ctrl_ho = 0u;
+		bool has_owner = mdev_parse_ctrl_bounce_owner(m, payload, payload_len,
+							      &ctrl_hc, &ctrl_ho);
+		bool ctrl_dup_shared = false;
 
-		if (mdev_parse_ctrl_bounce_owner(m, payload, payload_len, &ctrl_hc, &ctrl_ho)) {
-			bool ctrl_dup_shared = false;
+		mutex_lock(&m->chan_lock);
+		if (has_owner) {
 			u32 tk;
-
-			mutex_lock(&m->chan_lock);
 			for (tk = 0; tk < ARRAY_SIZE(m->tsgs); tk++) {
 				if (m->tsgs[tk].active && m->tsgs[tk].dup_shared &&
 				    m->tsgs[tk].hc == ctrl_hc && m->tsgs[tk].ho == ctrl_ho) {
@@ -3064,19 +3067,19 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 					break;
 				}
 			}
-			mutex_lock(&m->pin_lock);
-			m->rpc_alloc_tx_id++;
-			m->rpc_ctrl_bounce_tx_id = m->rpc_alloc_tx_id;
-			m->rpc_ctrl_bounce_hc = ctrl_hc;
-			m->rpc_ctrl_bounce_ho = ctrl_ho;
-			m->rpc_ctrl_bounce_dup_shared = ctrl_dup_shared;
-			m->rpc_ctrl_bounce_submitted = false;
-			m->rpc_ctrl_bounce_rejected = false;
-			m->rpc_ctrl_bounce_ambiguous = false;
-			m->rpc_ctrl_bounce_inflight = true;
-			mutex_unlock(&m->pin_lock);
-			mutex_unlock(&m->chan_lock);
 		}
+		mutex_lock(&m->pin_lock);
+		m->rpc_alloc_tx_id++;
+		m->rpc_ctrl_bounce_tx_id = m->rpc_alloc_tx_id;
+		m->rpc_ctrl_bounce_hc = has_owner ? ctrl_hc : 0u;
+		m->rpc_ctrl_bounce_ho = has_owner ? ctrl_ho : 0u;
+		m->rpc_ctrl_bounce_dup_shared = ctrl_dup_shared;
+		m->rpc_ctrl_bounce_submitted = false;
+		m->rpc_ctrl_bounce_rejected = false;
+		m->rpc_ctrl_bounce_ambiguous = false;
+		m->rpc_ctrl_bounce_inflight = true;
+		mutex_unlock(&m->pin_lock);
+		mutex_unlock(&m->chan_lock);
 	}
 	(void)vgpu_mdev_handle_rpc_v2(&cfg, &ops, mdev_rpc_update_bar_pde_checked_cb,
 				      m->rpc_inst_snap, ARRAY_SIZE(m->rpc_inst_snap),

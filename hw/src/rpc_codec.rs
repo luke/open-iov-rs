@@ -40,9 +40,10 @@ pub const RPC_SIGNATURE: u32 = 0x4350_5256;
 pub const RPC_VERSION_3_0: u32 = 0x0300_0000;
 
 /// Maximum RPC payload bytes transmitted in a single non-continued record
-/// (`65_080`). Replies exceeding this threshold are split into trailing
+/// (`16 * 4096 - 48 - 32 = 65_456`, per OpenRM 570.144 `message_queue_priv.h`).
+/// Payloads exceeding this threshold are split into trailing
 /// [`FN_CONTINUATION_RECORD`] frames.
-pub const MAX_RPC_PAYLOAD_SINGLE: usize = 65_080;
+pub const MAX_RPC_PAYLOAD_SINGLE: usize = 16 * QUEUE_ELEM_SIZE - RECORD_PAYLOAD_OFF;
 
 /// Header size of `rpc_gsp_rm_alloc_v03_00` before variable-length params.
 pub const ALLOC_HDR_SIZE: usize = 32;
@@ -697,7 +698,7 @@ pub struct ContinuationChunk<'a> {
 }
 
 /// Zero-allocation iterator splitting a reply payload exceeding
-/// [`MAX_RPC_PAYLOAD_SINGLE`] (`65_080` bytes) into a lead frame plus
+/// [`MAX_RPC_PAYLOAD_SINGLE`] (`65_456` bytes) into a lead frame plus
 /// [`FN_CONTINUATION_RECORD`] (`71`) continuation chunks.
 #[derive(Debug, Clone)]
 pub struct ContinuationSplitter<'a> {
