@@ -1105,13 +1105,75 @@ static int32_t mdev_ce_walk_va_cb(void *vctx, uint64_t va, uint64_t *out_pa, uin
 static uint32_t mdev_ce_test_bloom_cb(void *vctx, uint64_t gpa)
 {
 	struct vgpu_ce_scan_cb_ctx *c = vctx;
-	unsigned long bit = (unsigned long)((gpa >> 12) & 0xffffULL);
+	struct vgpu_rs_mdev *m = c->m;
+	u64 pg = gpa & ~0xfffULL;
+	unsigned long bit = (unsigned long)((pg >> 12) & 0xffffULL);
 	u32 flags = 0u;
 
-	if (test_bit(bit, c->m->pt_page_bloom))
-		flags |= VGPU_CE_BLOOM_PT;
-	if (test_bit(bit, c->m->bar_pt_bloom) || test_bit(bit, c->m->bar1_pt_bloom))
-		flags |= VGPU_CE_BLOOM_BAR;
+	/* Fast O(1) bloom pre-filter; on a bloom hit, confirm exact 4 KiB page
+	 * membership against live VAS PT nodes (pt_list), current-gen walked VAS
+	 * PT pages (va_walk_pt_pages), and exact BAR1/2/3 PT pages (bar_pt_pages)
+	 * so 256 MiB modulo bloom collisions on large VRAM buffers (e.g. GB202
+	 * pageable HtoD, Issue #33) never trigger spurious full VAS resyncs.
+	 * Canonical lock order: chan_lock (held) -> pt_lock -> va_tlb_lock. */
+	if (test_bit(bit, m->pt_page_bloom)) {
+		struct vgpu_pt_node *node;
+		u32 pbkt = (u32)((pg >> 12) & 255ULL);
+		bool pt_hit = false;
+
+		mutex_lock(&m->pt_lock);
+		hlist_for_each_entry(node, &m->pt_page_ht[pbkt], page_hnode) {
+			if (!node->guest_sys && (node->guest_pa & 1ULL) == 0ULL &&
+			    (node->guest_pa & ~0xfffULL) == pg) {
+				pt_hit = true;
+				break;
+			}
+		}
+		mutex_unlock(&m->pt_lock);
+
+		if (!pt_hit) {
+			unsigned long tflags;
+			u32 cur_gen, i;
+
+			spin_lock_irqsave(&m->va_tlb_lock, tflags);
+			cur_gen = (u32)atomic_read(&m->va_tlb_gen);
+			if (m->va_walk_pt_gen == cur_gen) {
+				if (m->va_walk_pt_overflow) {
+					pt_hit = true;
+				} else {
+					for (i = 0; i < m->va_walk_pt_cnt; i++) {
+						if (m->va_walk_pt_pages[i] == pg) {
+							pt_hit = true;
+							break;
+						}
+					}
+				}
+			}
+			spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
+		}
+		if (pt_hit)
+			flags |= VGPU_CE_BLOOM_PT;
+	}
+	if (test_bit(bit, m->bar_pt_bloom) || test_bit(bit, m->bar1_pt_bloom)) {
+		unsigned long tflags;
+		u32 i;
+		bool bar_hit = false;
+
+		spin_lock_irqsave(&m->va_tlb_lock, tflags);
+		if (m->bar_pt_overflow) {
+			bar_hit = true;
+		} else {
+			for (i = 0; i < m->bar_pt_cnt; i++) {
+				if (m->bar_pt_pages[i] == pg) {
+					bar_hit = true;
+					break;
+				}
+			}
+		}
+		spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
+		if (bar_hit)
+			flags |= VGPU_CE_BLOOM_BAR;
+	}
 	return flags;
 }
 

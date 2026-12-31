@@ -2792,3 +2792,61 @@ fn prove_host_video_vram_and_relocate_ffi() {
         }
     }
 }
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn prove_guest_bar0_set_ucode_fuses_ffi() {
+    let gsp_val: u32 = kani::any();
+    let sec2_val: u32 = kani::any();
+    let gsp = [gsp_val; 16];
+    let sec2 = [sec2_val; 16];
+    let mut bar0 = core::mem::MaybeUninit::<crate::mdev_ffi::VgpuGuestBar0>::zeroed();
+    let gp = bar0.as_mut_ptr();
+    unsafe {
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_set_ucode_fuses(ptr::null_mut(), gsp.as_ptr(), sec2.as_ptr()),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_set_ucode_fuses(gp, gsp.as_ptr(), sec2.as_ptr()),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_init_profile(
+                gp,
+                4u64 << 30,
+                crate::chip_ffi::VGPU_CHIP_PROFILE_AD102_RTX4090
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_set_ucode_fuses(gp, ptr::null(), sec2.as_ptr()),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_set_ucode_fuses(gp, gsp.as_ptr(), ptr::null()),
+            VGPU_ERR_INVAL
+        );
+        let rc = crate::mdev_ffi::vgpu_guest_bar0_set_ucode_fuses(gp, gsp.as_ptr(), sec2.as_ptr());
+        let bad = (gsp_val & 0xffff_0000) == 0xbadf_0000
+            || gsp_val == 0xffff_ffff
+            || (sec2_val & 0xffff_0000) == 0xbadf_0000
+            || sec2_val == 0xffff_ffff;
+        if bad {
+            assert_eq!(rc, VGPU_ERR_INVAL);
+        } else {
+            assert_eq!(rc, VGPU_OK);
+            let mut rd = 0u32;
+            assert_eq!(
+                crate::mdev_ffi::vgpu_guest_bar0_read32(gp, 0x0082_41c0, 0, &mut rd),
+                1
+            );
+            assert_eq!(rd, gsp_val);
+            assert_eq!(
+                crate::mdev_ffi::vgpu_guest_bar0_read32(gp, 0x0082_4140, 0, &mut rd),
+                1
+            );
+            assert_eq!(rd, sec2_val);
+        }
+    }
+}

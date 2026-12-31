@@ -37,7 +37,8 @@ use vgpu_ffi::{
     VgpuCeShadowReservationC, VgpuCeShadowRetireC, VgpuChipFwPathsV1, VgpuChipInfoV1,
     VgpuChipProbeV1, VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuQueueOps,
     VgpuWprLayout, vgpu_allowlist_decide, vgpu_bar1_mirror_pd0_v1, vgpu_bar1_mirror_pd0_v3_ept,
-    vgpu_bar1_scratch_size, vgpu_boot_booter_load, vgpu_boot_check_clean,
+    vgpu_bar1_scratch_set_hash_key_v1, vgpu_bar1_scratch_size, vgpu_boot_booter_load,
+    vgpu_boot_check_clean,
     vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs, vgpu_boot_state,
     vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout,
     vgpu_ce_batch_dirty_masks_v1, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1,
@@ -45,12 +46,15 @@ use vgpu_ffi::{
     vgpu_ce_scan_pb_v1, vgpu_fbheap_alloc_slice, vgpu_fbheap_avail_slices_v1,
     vgpu_fbheap_build, vgpu_fbheap_init, vgpu_fbheap_release_slice, vgpu_fbheap_scrub_begin,
     vgpu_fbheap_scrub_done, vgpu_fbheap_scrub_submit, vgpu_fbheap_storage_size,
-    vgpu_guest_bar0_init_chip_v1, vgpu_guest_bar0_read32, vgpu_guest_bar0_storage_size,
+    vgpu_guest_bar0_init_chip_v1, vgpu_guest_bar0_init_profile, vgpu_guest_bar0_mark_gb202_halted,
+    vgpu_guest_bar0_read32, vgpu_guest_bar0_reset, vgpu_guest_bar0_set_ucode_fuses,
+    vgpu_guest_bar0_storage_size,
     vgpu_mdev_handle_rpc_v2,
     vgpu_ce_shadow_build_comp_pb_slot_v1, vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1,
     vgpu_ce_shadow_publish_v1, vgpu_ce_shadow_rebuild_gpe_slot_v1, vgpu_ce_shadow_reserve_v1,
     vgpu_ce_shadow_retire_v1, vgpu_ce_shadow_seal_v1, vgpu_chip_detect_v1, vgpu_chip_fw_paths_v1,
-    vgpu_pci_candidate_v1, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
+    vgpu_pci_candidate_v1, vgpu_range_ok, vgpu_sanitize_kind, vgpu_siphash24_u64s_v1,
+    vgpu_slice_ok, vgpu_vas_scratch_set_hash_key_v1, vgpu_vas_scratch_size,
     vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice, vgpu_window_in_host_va_hole,
 };
 use vgpu_hw::ga102::{
@@ -1724,5 +1728,63 @@ fn ffi_guest_bar0_maps_rpc_release_submit_fence_and_bar1_smoke() {
         assert_eq!(vgpu_bar1_sync_needs(&raw const bs), 0);
         assert_eq!(vgpu_bar1_sync_mark_revoked(&raw mut bs, 1), VGPU_OK);
         assert_eq!(vgpu_bar1_sync_needs(&raw const bs), 1);
+    }
+}
+
+#[test]
+fn guest_bar0_set_ucode_fuses_validates_pri_errors_and_persists_reset() {
+    let mut storage = vec![0u64; vgpu_guest_bar0_storage_size().div_ceil(8)];
+    let g = storage.as_mut_ptr().cast::<VgpuGuestBar0>();
+    let mut gsp = [0u32; 16];
+    let sec2 = [1u32; 16];
+    gsp[9] = 1;
+    let mut out = 0u32;
+
+    unsafe {
+        assert_eq!(
+            vgpu_guest_bar0_init_profile(g, 4u64 << 30, VGPU_CHIP_PROFILE_AD102_RTX4090),
+            VGPU_OK
+        );
+        assert_eq!(vgpu_guest_bar0_set_ucode_fuses(ptr::null_mut(), gsp.as_ptr(), sec2.as_ptr()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_guest_bar0_set_ucode_fuses(g, ptr::null(), sec2.as_ptr()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_guest_bar0_set_ucode_fuses(g, gsp.as_ptr(), ptr::null()), VGPU_ERR_INVAL);
+
+        let mut bad_pri = gsp;
+        bad_pri[3] = 0xbadf_6003;
+        assert_eq!(vgpu_guest_bar0_set_ucode_fuses(g, bad_pri.as_ptr(), sec2.as_ptr()), VGPU_ERR_INVAL);
+        let mut bad_ones = sec2;
+        bad_ones[15] = 0xffff_ffff;
+        assert_eq!(vgpu_guest_bar0_set_ucode_fuses(g, gsp.as_ptr(), bad_ones.as_ptr()), VGPU_ERR_INVAL);
+
+        // Rejected calls must not have mutated existing defaults.
+        assert_eq!(vgpu_guest_bar0_read32(g, gsp_ucode_fuse_reg(1).unwrap(), 0, &raw mut out), 1);
+        assert_eq!(out, 2);
+
+        assert_eq!(vgpu_guest_bar0_set_ucode_fuses(g, gsp.as_ptr(), sec2.as_ptr()), VGPU_OK);
+        assert_eq!(vgpu_guest_bar0_reset(g), VGPU_OK);
+        assert_eq!(vgpu_guest_bar0_read32(g, gsp_ucode_fuse_reg(10).unwrap(), 0, &raw mut out), 1);
+        assert_eq!(out, 1);
+        assert_eq!(vgpu_guest_bar0_read32(g, gsp_ucode_fuse_reg(1).unwrap(), 0, &raw mut out), 1);
+        assert_eq!(out, 0);
+        assert_eq!(vgpu_guest_bar0_read32(g, sec2_ucode_fuse_reg(1).unwrap(), 0, &raw mut out), 1);
+        assert_eq!(out, 1);
+
+        // Cover remaining non-Kani TCB_SYMS in ffi_smoke: GB202 halted + SipHash/scratch key helpers.
+        assert_eq!(vgpu_guest_bar0_mark_gb202_halted(g), VGPU_OK);
+        let words = [0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00u64];
+        let h1 = vgpu_siphash24_u64s_v1(1, 2, 3, words.as_ptr(), words.len());
+        let h2 = vgpu_siphash24_u64s_v1(1, 2, 4, words.as_ptr(), words.len());
+        assert_ne!(h1, 0);
+        assert_ne!(h1, h2);
+        let mut b1_scr = vec![0u64; vgpu_bar1_scratch_size().div_ceil(8)];
+        assert_eq!(
+            vgpu_bar1_scratch_set_hash_key_v1(b1_scr.as_mut_ptr().cast::<VgpuBar1Scratch>(), 11, 22),
+            VGPU_OK
+        );
+        let mut vas_scr = vec![0u64; vgpu_vas_scratch_size().div_ceil(8)];
+        assert_eq!(
+            vgpu_vas_scratch_set_hash_key_v1(vas_scr.as_mut_ptr().cast(), 33, 44),
+            VGPU_OK
+        );
     }
 }

@@ -415,6 +415,8 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	list_for_each_entry_safe(pt, pt_tmp, &m->pt_list, lnode) {
 		hlist_del(&pt->hnode);
 		hlist_del(&pt->dma_hnode);
+		if (!hlist_unhashed(&pt->page_hnode))
+			hlist_del_init(&pt->page_hnode);
 		list_del(&pt->lnode);
 		mdev_pt_free_shadow_root(d, pt);
 		if (pt->cpu)
@@ -2315,6 +2317,8 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	list_for_each_entry_safe(pt, pt_tmp, &m->pt_list, lnode) {
 		hlist_del(&pt->hnode);
 		hlist_del(&pt->dma_hnode);
+		if (!hlist_unhashed(&pt->page_hnode))
+			hlist_del_init(&pt->page_hnode);
 		list_del(&pt->lnode);
 		pt->meta_pin = NULL;
 		if (allow_dma_release) {
@@ -4016,12 +4020,40 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	struct vgpu_rs_dev *d = g_mdev_parent_dev;
 	struct vgpu_mdev_type_desc *td = find_type_desc(mdev->type);
 	struct vgpu_rs_mdev *m;
+	u32 ad10x_gsp_fuses[16];
+	u32 ad10x_sec2_fuses[16];
+	bool has_ad10x_fuses = false;
 	int rc;
 
 	if (!d || !d->gsp_booted || (!dev_is_zero_fb(d) && !d->fbheap) ||
 	    READ_ONCE(d->pf_fatal_reset) ||
 	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
 		return -ENODEV;
+
+	/* Read and validate AD10x host ucode version fuses BEFORE allocating a
+	 * VRAM slice so unreadable fuses never strand an unscrubbed FreeDirty slice. */
+	if (d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090) {
+		u32 fi;
+
+		if (!d->chip.reg_gsp_ucode_fuse0 || !d->chip.reg_sec2_ucode_fuse0) {
+			pr_err("vgpu_rs: AD10x ucode fuse base register missing\n");
+			return -EIO;
+		}
+		for (fi = 0; fi < ARRAY_SIZE(ad10x_gsp_fuses); fi++) {
+			u32 gv = vgpu_rs_phys_read32(d, d->chip.reg_gsp_ucode_fuse0 + 4u * fi);
+			u32 sv = vgpu_rs_phys_read32(d, d->chip.reg_sec2_ucode_fuse0 + 4u * fi);
+
+			if ((gv & 0xffff0000u) == 0xbadf0000u || gv == 0xffffffffu ||
+			    (sv & 0xffff0000u) == 0xbadf0000u || sv == 0xffffffffu) {
+				pr_err("vgpu_rs: AD10x host ucode fuse[%u] unreadable (gsp=0x%08x sec2=0x%08x)\n",
+				       fi, gv, sv);
+				return -EIO;
+			}
+			ad10x_gsp_fuses[fi] = gv;
+			ad10x_sec2_fuses[fi] = sv;
+		}
+		has_ad10x_fuses = true;
+	}
 
 	m = vfio_alloc_device(vgpu_rs_mdev, vdev, &mdev->dev, &vgpu_rs_vfio_ops);
 	if (IS_ERR(m))
@@ -4072,6 +4104,9 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	bitmap_zero(m->bar1_pt_bloom, 65536);
 	m->bar_pt_cnt = 0u;
 	m->bar_pt_overflow = false;
+	m->va_walk_pt_gen = 0u;
+	m->va_walk_pt_cnt = 0u;
+	m->va_walk_pt_overflow = false;
 	bitmap_zero(m->inst_pdb_bloom, 4096);
 	m->chan_hi_water = 0;
 	m->bar1_has_pt_overlap = false;
@@ -4094,6 +4129,8 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 			INIT_HLIST_HEAD(&m->pt_ht[hi]);
 		for (hi = 0; hi < ARRAY_SIZE(m->pt_dma_ht); hi++)
 			INIT_HLIST_HEAD(&m->pt_dma_ht[hi]);
+		for (hi = 0; hi < ARRAY_SIZE(m->pt_page_ht); hi++)
+			INIT_HLIST_HEAD(&m->pt_page_ht[hi]);
 		for (hi = 0; hi < ARRAY_SIZE(m->alloc_mem_ht); hi++)
 			INIT_HLIST_HEAD(&m->alloc_mem_ht[hi]);
 		for (hi = 0; hi < ARRAY_SIZE(m->alloc_mem_hp_ht); hi++)
@@ -4200,6 +4237,16 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	rc = vgpu_guest_bar0_init_chip_v1(m->bar0_model, m->slice.size, &d->chip);
 	if (rc != VGPU_OK)
 		goto err_slice;
+	if (has_ad10x_fuses) {
+		rc = vgpu_guest_bar0_set_ucode_fuses(m->bar0_model,
+						     ad10x_gsp_fuses, ad10x_sec2_fuses);
+		if (rc != VGPU_OK) {
+			pr_err("vgpu_rs[vm%u]: failed to mirror AD10x host ucode version fuses (rc=%d)\n",
+			       m->vm_id, rc);
+			rc = -EIO;
+			goto err_slice;
+		}
+	}
 
 	mdev_init_pci_cfg(m);
 	dev_set_drvdata(&mdev->dev, m);
