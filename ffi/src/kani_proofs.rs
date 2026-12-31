@@ -18,7 +18,8 @@ use core::ptr;
 use super::ce_ffi::{
     VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeScanOpsC, VgpuCeShadowReservationC,
     VgpuCeShadowRetireC, VgpuCeShadowStatsC, vgpu_ce_batch_carry_skip_v1,
-    vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_set_profile_v1,
+    vgpu_ce_batch_dirty_masks_v1, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1,
+    vgpu_ce_batch_set_profile_v1,
     vgpu_ce_batch_size_v1, vgpu_ce_batch_try_skip_dw_v1, vgpu_ce_precopy_monotonic_valid_v1,
     vgpu_ce_scan_pb_v1, vgpu_ce_shadow_abort_unpublished_v1,
     vgpu_ce_shadow_build_comp_pb_slot_v1, vgpu_ce_shadow_build_restore_pb_v1,
@@ -1115,6 +1116,8 @@ fn prove_ce_batch_finish_ffi_contract() {
         let st_mut = &mut *st_ptr.cast::<vgpu_hw::mdev_ce::CeBatchState>();
         st_mut.dirty_pages[0] = 0x1000;
         st_mut.dirty_pages[1] = 0x2000;
+        st_mut.dirty_masks[0] = 0x0000_0000_0000_0003;
+        st_mut.dirty_masks[1] = 0x8000_0000_0000_0000;
         st_mut.dirty_cnt = 2;
         st_mut.miss_vas[0] = 0x0020_0000;
         st_mut.miss_vas[1] = 0x0040_0000;
@@ -1156,6 +1159,17 @@ fn prove_ce_batch_finish_ffi_contract() {
             assert_eq!(miss_out[1], 0x0040_0000);
         }
         assert_eq!(s.batch_dirty_full, u32::from(dcap < 2 || mcap < 2));
+
+        let mut masks_out = [0u64; 2];
+        assert_eq!(vgpu_ce_batch_dirty_masks_v1(ptr::null(), masks_out.as_mut_ptr(), 2), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_batch_dirty_masks_v1(st_ptr, ptr::null_mut(), 2), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_batch_dirty_masks_v1(st_ptr, masks_out.as_mut_ptr(), dcap), VGPU_OK);
+        if dcap >= 1 {
+            assert_eq!(masks_out[0], 0x0000_0000_0000_0003);
+        }
+        if dcap >= 2 {
+            assert_eq!(masks_out[1], 0x8000_0000_0000_0000);
+        }
     }
 }
 
@@ -2098,6 +2112,21 @@ unsafe extern "C" fn kani_ce_stage_fill(
 ) -> u32 {
     0
 }
+unsafe extern "C" fn kani_ce_scan_phys_range(
+    _ctx: *mut c_void,
+    _g_pa: u64,
+    _dst_span: u64,
+    _out_pages: *mut u64,
+    _cap: u32,
+    out_cnt: *mut u32,
+) -> u32 {
+    if !out_cnt.is_null() {
+        unsafe {
+            *out_cnt = 0;
+        }
+    }
+    0
+}
 
 #[kani::proof]
 fn prove_ce_batch_profile_and_carry_skip() {
@@ -2159,6 +2188,7 @@ fn prove_ce_scan_pb_v1_abi_and_skip() {
         stage_precopy_sys: Some(kani_ce_stage_sys),
         stage_precopy_va: Some(kani_ce_stage_va),
         stage_precopy_fill: Some(kani_ce_stage_fill),
+        scan_phys_range: Some(kani_ce_scan_phys_range),
     };
     let mut dirty: u32 = 99;
 

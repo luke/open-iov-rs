@@ -357,6 +357,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
+	WRITE_ONCE(m->bar1_has_sys_pt, false);
 	smp_store_release(&m->bar1_has_pt_overlap, false);
 	list_for_each_entry(pt, &m->pt_list, lnode) {
 		if (pt->cpu)
@@ -448,6 +449,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
+	mdev_reset_bar_pt_pages(m);
 	{
 		unsigned long dflags;
 		spin_lock_irqsave(&m->dirty_pt_lock, dflags);
@@ -1774,6 +1776,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
+	WRITE_ONCE(m->bar1_has_sys_pt, false);
 	smp_store_release(&m->bar1_has_pt_overlap, false);
 	list_for_each_entry(pt, &m->pt_list, lnode) {
 		if (pt->cpu)
@@ -1979,6 +1982,8 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 	bool has_meta_overlap = (mdev_meta_pin_rb_first_overlap_locked(m, rel_lo, rel_hi) != NULL);
 
 	if (has_meta_overlap || span_cnt > 0 || ovf_fallback)
+	{
+		bool any_multi = false;
 	list_for_each_entry(pt, &m->pt_list, lnode) {
 		u8 glvl = pt->level & 0x7fu;
 		u64 *ents = (u64 *)pt->cpu;
@@ -1996,7 +2001,8 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 			pt->dirty = true;
 			pt->child_dirty = true;
 			pt->hash_valid = false;
-			mdev_propagate_child_dirty(pt);
+			if (mdev_propagate_child_dirty(pt))
+				any_multi = true;
 			if ((glvl >= 1u && glvl <= 3u) || glvl == 6u)
 				cleared_upper_dir = true;
 			cleared_ptes++;
@@ -2032,7 +2038,8 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 			if (touched) {
 				pt->dirty = true;
 				pt->hash_valid = false;
-				mdev_propagate_child_dirty(pt);
+				if (mdev_propagate_child_dirty(pt))
+					any_multi = true;
 			}
 		} else if (glvl == 0u) {
 			u32 idx;
@@ -2058,9 +2065,13 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 			if (touched) {
 				pt->dirty = true;
 				pt->hash_valid = false;
-				mdev_propagate_child_dirty(pt);
+				if (mdev_propagate_child_dirty(pt))
+					any_multi = true;
 			}
 		}
+	}
+	if (any_multi)
+		mdev_broadcast_dir_dirty_locked(m);
 	}
 	}
 	kvfree(dyn);
@@ -2368,6 +2379,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
+	mdev_reset_bar_pt_pages(m);
 	{
 		unsigned long dflags;
 		spin_lock_irqsave(&m->dirty_pt_lock, dflags);
@@ -3615,6 +3627,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				    mdev_page_range_overlaps(ppa, 0x1000ULL, rel_lo, rel_hi)) {
 					ch->guest_pdb_valid = false;
 					ch->mirror_installed = false;
+					ch->inst_verify_gen++;
 					ch->pdb_unset = true;
 					memset(ch->guest_pdb, 0, sizeof(ch->guest_pdb));
 				}
@@ -4057,6 +4070,8 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
+	m->bar_pt_cnt = 0u;
+	m->bar_pt_overflow = false;
 	bitmap_zero(m->inst_pdb_bloom, 4096);
 	m->chan_hi_water = 0;
 	m->bar1_has_pt_overlap = false;

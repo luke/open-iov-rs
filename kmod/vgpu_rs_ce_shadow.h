@@ -123,9 +123,16 @@ struct vgpu_ce_shadow_chan {
 
 	/* Deferred-submit owned dirty-page snapshot (never aliases m->ce_batch_dirty_pages
 	 * across chan_lock drop, Astra PR #4 Round-1). */
-	u64 staged_dirty_pages[32];
+	u64 staged_dirty_pages[64];
+	u64 staged_dirty_masks[64];
 	u32 staged_dirty_cnt;
 	bool staged_dirty_full;
+	struct {
+		u64 lo;
+		u64 len;
+	} staged_large_ranges[8];
+	u32 staged_large_cnt;
+	bool staged_large_overflow;
 
 	/* Firmware ownership metadata for unresolved vs confirmed-destroyed tracking. */
 	u64 owner_vm_gen;

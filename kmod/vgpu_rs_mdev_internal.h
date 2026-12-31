@@ -241,7 +241,9 @@ struct vgpu_rs_mdev {
 	u64 bar1_new_2m_pa[VGPU_MDEV_BAR1_MAX_PD0_SLOTS]; /* scratch under pt_lock (off stack) */
 	u32 bar1_2m_cnt;
 	bool bar1_has_mapped_vram;
+	bool bar1_has_sys_pt;     /* pt_lock writer / READ_ONCE reader: true iff any BAR1 PT lives in SYSMEM */
 	bool bar1_has_pt_overlap; /* pt_lock writer / acquire-release reader: skips pt_list scan on doorbell when false */
+	bool bar1_has_bar_pt_overlap; /* pt_lock writer / acquire-release reader: true iff any BAR PT page is EPT-mapped in BAR1 */
 	bool bar1_revoked;
 	bool bar1_pd3e_from_base; /* bar_root_lock: true iff bar1_pd3e was latched from slice.size - 2 MiB */
 	spinlock_t bar_root_lock;  /* atomic BAR1/BAR2 root + revocation + epoch (Astra R9 #3) */
@@ -373,6 +375,7 @@ struct vgpu_rs_mdev {
 		u32 guest_token;
 		u32 work_token;
 		bool token_bound;
+		bool token_engine_bound;
 		bool token_query_failed;
 		u64 gp_offset;
 		u64 gp_pb_ext_base; /* Hopper/Blackwell 57-bit PB upper VA bits [56:40] */
@@ -448,11 +451,19 @@ struct vgpu_rs_mdev {
 		bool ce_dirty_bar;
 		bool ce_dirty_full;
 		u32 ce_dirty_cnt;
-		u64 ce_dirty_pages[32];
+		u64 ce_dirty_pages[64];
+		u64 ce_dirty_masks[64];
+		struct {
+			u64 lo;
+			u64 len;
+		} ce_large_ranges[8]; /* large (>64 KiB) phys VRAM writes rescanned at completion */
+		u32 ce_large_cnt;
 		bool guest_pdb_valid;
 		bool mirror_installed;
 		bool pdb_unset;
 		bool inst_protected;
+		u32 inst_verify_gen;   /* pdb_lock: bumped on RAMIN-mutating RPC/overlap/alloc */
+		u32 inst_verified_gen; /* pdb_lock: matches inst_verify_gen once +0x200 & SC_PDB verified */
 		bool is_golden_emul;
 		bool is_shadowed;
 		bool shadow_sem_restore_pending; /* emit 5-dw sticky host_sem prefix on next shadow batch (Astra PR4 R5 #1) */
@@ -542,17 +553,29 @@ struct vgpu_rs_mdev {
 	/* Per-page dirty tracker for VRAM page tables (avoids re-reading clean PTs over PRAMIN) */
 	spinlock_t dirty_pt_lock;
 	u64 dirty_pt_pages[512];
+	u64 dirty_pt_masks[512];
 	u64 drain_pt_pages[512]; /* scratch buffer under pt_lock (keeps kernel stack tiny) */
+	u64 drain_pt_masks[512];
 	u32 dirty_pt_cnt;
 	bool pt_full_resync;
-	u64 ce_batch_dirty_pages[32]; /* scratch under chan_lock (keeps kernel stack <1024B) */
-	u64 ce_batch_miss_vas[16];
+	u64 ce_batch_dirty_pages[64]; /* scratch under chan_lock (keeps kernel stack <1024B) */
+	u64 ce_batch_dirty_masks[64];
+	u64 ce_batch_miss_vas[64];
+	struct {
+		u64 lo;
+		u64 len;
+	} ce_batch_large_ranges[8];
+	u32 ce_batch_large_cnt;
+	bool ce_batch_large_overflow;
 
 	/* Unified direct-mapped software VA->PA TLB for BAR1, BAR3, and CE GPFIFO/PB walks */
 	spinlock_t va_tlb_lock;
 	atomic_t va_tlb_gen;
 	atomic_t bar_tlb_gen;
 	DECLARE_BITMAP(bar_pt_bloom, 65536);
+	u64 bar_pt_pages[128]; /* exact BAR1/2/3 VRAM PT pages (protected by va_tlb_lock) */
+	u32 bar_pt_cnt;
+	bool bar_pt_overflow;
 	struct {
 		u64 pd3e;
 		u64 va_pg;
@@ -715,6 +738,7 @@ struct vgpu_pt_node {
 	void *cpu;
 	dma_addr_t dma;
 	void *gcopy;      /* cached host RAM copy of guest VRAM PT (zero PRAMIN reads when clean) */
+	u64 dirty_cl_mask; /* 64-byte cacheline dirty bitmap within gcopy (~0ULL = full table) */
 	bool gcopy_valid;
 	bool dirty;
 	bool child_dirty;
@@ -810,7 +834,12 @@ bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m);
 struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 						 u64 guest_pa, bool guest_sys, u8 level);
 void mdev_mark_pt_page_dirty(struct vgpu_rs_mdev *m, u64 pg);
+void mdev_mark_pt_page_dirty_mask(struct vgpu_rs_mdev *m, u64 pg, u64 cl_mask);
+void mdev_mark_pt_page_overlay_locked(struct vgpu_rs_mdev *m, u64 pg, u64 cl_mask);
+void mdev_broadcast_dir_dirty_locked(struct vgpu_rs_mdev *m);
 void mdev_mark_pt_full_resync(struct vgpu_rs_mdev *m);
+void mdev_note_bar_pt_page(struct vgpu_rs_mdev *m, u64 pa);
+void mdev_reset_bar_pt_pages(struct vgpu_rs_mdev *m);
 bool mdev_propagate_child_dirty(struct vgpu_pt_node *node);
 const u64 *mdev_pt_find_cpu_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level);
 struct vgpu_pt_node *mdev_pt_find_node_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level);
@@ -827,7 +856,9 @@ int mdev_flush_phys_mmu(struct vgpu_rs_dev *d);
 int mdev_mirror_pd3_root(struct vgpu_rs_mdev *m, u64 gpa, bool pdb_sys,
 				u64 *out_dma, u32 *vid_cnt, u32 *sys_cnt);
 int mdev_sync_all_vas(struct vgpu_rs_mdev *m);
-int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok);
+int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
+			       bool *out_is_shadow, bool *out_shadow_known);
+int mdev_sync_vas_for_invalidate(struct vgpu_rs_mdev *m, u64 inv_pa, bool inv_sys);
 int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			       u64 va, u64 *out_pa, bool *out_sys);
 void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch, u64 va);
@@ -1001,6 +1032,51 @@ static inline bool dev_is_zero_fb(const struct vgpu_rs_dev *d)
 static inline bool mdev_is_zero_fb(const struct vgpu_rs_mdev *m)
 {
 	return m && dev_is_zero_fb(m->parent);
+}
+
+static inline u64 mdev_pt_range_cl_mask(u64 pg, u64 lo, size_t len)
+{
+	u64 pg_end = pg + 0x1000ULL;
+	u64 hi, ov_lo, ov_hi;
+	u32 c0, c1;
+
+	if (len == 0)
+		return 0ULL;
+	hi = lo + (u64)len;
+	if (hi < lo || hi <= pg || lo >= pg_end)
+		return 0ULL;
+	ov_lo = max(lo, pg) - pg;
+	ov_hi = min(hi, pg_end) - pg;
+	c0 = (u32)(ov_lo >> 6);
+	c1 = (u32)((ov_hi - 1ULL) >> 6);
+	if (c0 == 0u && c1 >= 63u)
+		return ~0ULL;
+	return ((~0ULL >> (63u - (c1 - c0))) << c0);
+}
+
+static inline bool mdev_chan_needs_inst_verify(struct vgpu_rs_mdev *m,
+					       const struct vgpu_guest_chan *ch)
+{
+	unsigned long pflags;
+	bool need;
+
+	spin_lock_irqsave(&m->pdb_lock, pflags);
+	need = !ch->pdb_unset && (ch->inst_verify_gen != ch->inst_verified_gen);
+	spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	return need;
+}
+
+static inline bool mdev_chan_pdb_ready_for_submit(struct vgpu_rs_mdev *m,
+						  const struct vgpu_guest_chan *ch)
+{
+	unsigned long pflags;
+	bool ok;
+
+	spin_lock_irqsave(&m->pdb_lock, pflags);
+	ok = ch->mirror_installed && ch->guest_pdb_valid && !ch->pdb_unset &&
+	     (ch->inst_verify_gen == ch->inst_verified_gen);
+	spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	return ok;
 }
 
 static inline u32 mdev_max_irqs(const struct vgpu_rs_mdev *m)

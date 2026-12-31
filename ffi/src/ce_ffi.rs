@@ -181,6 +181,15 @@ pub type VgpuCeStageFillFn = unsafe extern "C" fn(
     len: usize,
 ) -> u32;
 
+pub type VgpuCeScanPhysRangeFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    g_pa: u64,
+    dst_span: u64,
+    out_pages: *mut u64,
+    cap: u32,
+    out_cnt: *mut u32,
+) -> u32;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VgpuCeScanOpsC {
@@ -193,6 +202,7 @@ pub struct VgpuCeScanOpsC {
     pub stage_precopy_sys: Option<VgpuCeStageSysFn>,
     pub stage_precopy_va: Option<VgpuCeStageVaFn>,
     pub stage_precopy_fill: Option<VgpuCeStageFillFn>,
+    pub scan_phys_range: Option<VgpuCeScanPhysRangeFn>,
 }
 
 #[repr(C)]
@@ -246,6 +256,7 @@ struct CCeOps {
     stage_precopy_sys: VgpuCeStageSysFn,
     stage_precopy_va: VgpuCeStageVaFn,
     stage_precopy_fill: VgpuCeStageFillFn,
+    scan_phys_range: Option<VgpuCeScanPhysRangeFn>,
 }
 
 impl CeScanOps for CCeOps {
@@ -293,6 +304,20 @@ impl CeScanOps for CCeOps {
     fn stage_precopy_fill(&mut self, kind: u8, ca: u32, cb: u32, h_pa: u64, len: usize) -> bool {
         // SAFETY: Caller guarantees `stage_precopy_fill` and `ctx` remain valid during the scan.
         unsafe { (self.stage_precopy_fill)(self.ctx, kind, ca, cb, h_pa, len) != 0 }
+    }
+    fn scan_phys_range(
+        &mut self,
+        g_pa: u64,
+        dst_span: u64,
+        out_pages: &mut [u64],
+    ) -> Option<(u32, usize)> {
+        let cb = self.scan_phys_range?;
+        let cap = u32::try_from(out_pages.len()).unwrap_or(u32::MAX);
+        let mut cnt: u32 = 0;
+        // SAFETY: `out_pages` is a valid writable slice of `cap` `u64`s and `cnt` is valid.
+        let flags = unsafe { cb(self.ctx, g_pa, dst_span, out_pages.as_mut_ptr(), cap, &raw mut cnt) };
+        let written = usize::try_from(cnt).unwrap_or(out_pages.len()).min(out_pages.len());
+        Some((flags, written))
     }
 }
 
@@ -566,6 +591,7 @@ pub unsafe extern "C" fn vgpu_ce_scan_pb_v1(
         stage_precopy_sys,
         stage_precopy_va,
         stage_precopy_fill,
+        scan_phys_range: c_ops.scan_phys_range,
     };
     let res = ce_scan_pb_v1(st, &mut rust_ops, pb_slice);
     // SAFETY: `out_dirty` validated non-null and aligned.
@@ -663,6 +689,45 @@ pub unsafe extern "C" fn vgpu_ce_batch_finish_v1(
     // SAFETY: `out_summary` validated non-null and aligned.
     unsafe {
         ptr::write(out_summary, summary);
+    }
+    VGPU_OK
+}
+
+/// Extract per-page 64-byte cacheline dirty masks corresponding 1:1 with the
+/// dirty page addresses returned by [`vgpu_ce_batch_finish_v1`].
+///
+/// # Safety
+/// `storage` must point to an initialized `CeBatchState`. If `mask_cap > 0`,
+/// `out_dirty_masks` must be non-null, aligned, and writable for `mask_cap` `u64`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_batch_dirty_masks_v1(
+    storage: *const c_void,
+    out_dirty_masks: *mut u64,
+    mask_cap: u32,
+) -> i32 {
+    let st_ptr = storage.cast::<CeBatchState>();
+    // SAFETY: Pre-validates null/alignment/enum discriminant before creating `&`.
+    if unsafe { !ce_batch_validate_ptr(st_ptr) } {
+        return VGPU_ERR_INVAL;
+    }
+    if mask_cap > 0 && (out_dirty_masks.is_null() || !out_dirty_masks.is_aligned()) {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `storage` points to an initialized `CeBatchState`.
+    let st = unsafe { &*st_ptr };
+    let avail = st.dirty_cnt.min(CE_BATCH_MAX_DIRTY_PAGES);
+    let cap = usize::try_from(mask_cap).unwrap_or(CE_BATCH_MAX_DIRTY_PAGES);
+    let copy_len = avail.min(cap);
+    if copy_len > 0 {
+        // SAFETY: Validated non-null, aligned, and caller-sized for `mask_cap` `u64`s.
+        let dst = unsafe { slice::from_raw_parts_mut(out_dirty_masks, copy_len) };
+        let mut idx = 0usize;
+        while idx < copy_len {
+            if let (Some(d), Some(&s)) = (dst.get_mut(idx), st.dirty_masks.get(idx)) {
+                *d = s;
+            }
+            idx = idx.saturating_add(1);
+        }
     }
     VGPU_OK
 }

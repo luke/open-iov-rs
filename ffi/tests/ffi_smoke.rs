@@ -40,7 +40,8 @@ use vgpu_ffi::{
     vgpu_bar1_scratch_size, vgpu_boot_booter_load, vgpu_boot_check_clean,
     vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs, vgpu_boot_state,
     vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout,
-    vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_size_v1,
+    vgpu_ce_batch_dirty_masks_v1, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1,
+    vgpu_ce_batch_size_v1,
     vgpu_ce_scan_pb_v1, vgpu_fbheap_alloc_slice, vgpu_fbheap_avail_slices_v1,
     vgpu_fbheap_build, vgpu_fbheap_init, vgpu_fbheap_release_slice, vgpu_fbheap_scrub_begin,
     vgpu_fbheap_scrub_done, vgpu_fbheap_scrub_submit, vgpu_fbheap_storage_size,
@@ -495,9 +496,11 @@ fn ce_shadow_addr_domain_flags_persist_across_ffi_batches() {
         stage_precopy_sys: Some(stage_sys_cb),
         stage_precopy_va: Some(stage_va_cb),
         stage_precopy_fill: Some(stage_fill_cb),
+        scan_phys_range: None,
     };
 
     let mut storage = [0u64; 1024];
+    assert!(vgpu_ce_batch_size_v1() <= core::mem::size_of_val(&storage));
     let mut init_regs = VgpuCeChanRegsC {
         carry_non_ce_skip: 0,
         subch_mask: 1 << 4,
@@ -582,17 +585,30 @@ fn ce_shadow_addr_domain_flags_persist_across_ffi_batches() {
             ),
             VGPU_OK
         );
+        let mut dirty_pages = [0u64; 4];
+        let mut dirty_masks = [0u64; 4];
         assert_eq!(
             vgpu_ce_batch_finish_v1(
                 storage.as_mut_ptr().cast(),
                 &raw mut sum1,
-                ptr::null_mut(),
-                0,
+                dirty_pages.as_mut_ptr(),
+                dirty_pages.len() as u32,
                 ptr::null_mut(),
                 0,
             ),
             VGPU_OK
         );
+        assert_eq!(
+            vgpu_ce_batch_dirty_masks_v1(
+                storage.as_mut_ptr().cast(),
+                dirty_masks.as_mut_ptr(),
+                dirty_masks.len() as u32,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(sum1.dirty_cnt, 1);
+        assert_eq!(dirty_pages[0], 0x0010_0000);
+        assert_eq!(dirty_masks[0], 1u64);
     }
     // Batch 1 relocated OFFSET_OUT -> domain flags MUST be persisted in sum1.regs!
     assert_ne!(sum1.regs.addr_domain_flags & 0x0cu8, 0);
@@ -1529,6 +1545,12 @@ fn ffi_guest_bar0_maps_rpc_release_submit_fence_and_bar1_smoke() {
         let mut act = VgpuGuestTrapAction { kind: 0, arg_u32: 0, arg_u64: 0 };
         assert_eq!(vgpu_guest_bar0_write32(gp, 0x0000_1700, 0x0012_3456, &raw mut act), VGPU_OK);
         assert_eq!(vgpu_guest_bar0_window(gp), 0x0012_3456);
+        assert_eq!(vgpu_guest_bar0_write32(gp, 0x00b8_30a0, 0x1234_5672, &raw mut act), VGPU_OK);
+        assert_eq!(vgpu_guest_bar0_write32(gp, 0x00b8_30a4, 0x000a_bcde, &raw mut act), VGPU_OK);
+        assert_eq!(vgpu_guest_bar0_write32(gp, 0x00b8_30b0, 0x8000_0001, &raw mut act), VGPU_OK);
+        assert_eq!(act.kind, 2); // VGPU_TRAP_MMU_INVALIDATE
+        assert_eq!(act.arg_u64, 0x000a_bcde_1234_5672);
+        assert_eq!(act.arg_u32, 0x8000_0001);
         assert_eq!(vgpu_guest_bar0_mark_queue_ready(gp), VGPU_OK);
         assert_eq!(vgpu_guest_bar0_raise_gsp_irq(gp), VGPU_OK);
         assert_eq!(vgpu_guest_bar0_raise_nonstall(gp, 1, 0), VGPU_OK);

@@ -256,20 +256,125 @@ bool mdev_has_any_shadow_locked(struct vgpu_rs_mdev *m)
 	return false;
 }
 
-static void mdev_chan_note_ce_dirty_page(struct vgpu_guest_chan *ch, u64 pg)
+static void mdev_chan_note_ce_dirty_page_mask(struct vgpu_guest_chan *ch, u64 pg, u64 cl_mask)
 {
 	u32 i;
 
 	if (ch->ce_dirty_full)
 		return;
 	for (i = 0; i < ch->ce_dirty_cnt; i++) {
-		if (ch->ce_dirty_pages[i] == pg)
+		if (ch->ce_dirty_pages[i] == pg) {
+			ch->ce_dirty_masks[i] |= cl_mask;
+			return;
+		}
+	}
+	if (ch->ce_dirty_cnt < ARRAY_SIZE(ch->ce_dirty_pages)) {
+		ch->ce_dirty_pages[ch->ce_dirty_cnt] = pg;
+		ch->ce_dirty_masks[ch->ce_dirty_cnt] = cl_mask;
+		ch->ce_dirty_cnt++;
+	} else {
+		ch->ce_dirty_full = true;
+	}
+}
+
+static void mdev_chan_note_ce_large_range(struct vgpu_rs_mdev *m,
+					  struct vgpu_guest_chan *ch,
+					  u64 lo, u64 len)
+{
+	u32 i;
+
+	if (!len)
+		return;
+	if (ch->ce_dirty_full) {
+		ch->ce_dirty_unapplied_pt = true;
+		ch->ce_dirty_bar = true;
+		mdev_bar1_mark_dirty(m);
+		return;
+	}
+	for (i = 0; i < ch->ce_large_cnt; i++) {
+		if (ch->ce_large_ranges[i].lo == lo &&
+		    ch->ce_large_ranges[i].len == len)
 			return;
 	}
-	if (ch->ce_dirty_cnt < ARRAY_SIZE(ch->ce_dirty_pages))
-		ch->ce_dirty_pages[ch->ce_dirty_cnt++] = pg;
-	else
+	if (ch->ce_large_cnt < ARRAY_SIZE(ch->ce_large_ranges)) {
+		ch->ce_large_ranges[ch->ce_large_cnt].lo = lo;
+		ch->ce_large_ranges[ch->ce_large_cnt].len = len;
+		ch->ce_large_cnt++;
+	} else {
 		ch->ce_dirty_full = true;
+		ch->ce_dirty_unapplied_pt = true;
+		ch->ce_dirty_bar = true;
+		ch->ce_large_cnt = 0u;
+		mdev_mark_pt_full_resync(m);
+		mdev_bar1_mark_dirty(m);
+	}
+}
+
+/* Exact O(pt_nodes) overlap check for large (> 64 KiB) physical VRAM CE writes
+ * against live mirrored VID PT nodes (skipping synthetic split-leaf nodes whose
+ * guest_pa has bit 0 set) and exact BAR1/2/3 PT pages. Canonical lock order:
+ * chan_lock -> pt_lock -> va_tlb_lock. */
+static u32 mdev_ce_scan_phys_range_inner(struct vgpu_rs_mdev *m, u64 g_pa, u64 dst_span,
+					 u64 *out_pages, u32 cap, u32 *out_cnt)
+{
+	struct vgpu_pt_node *node;
+	u64 dst_end;
+	u32 flags = 0u, cnt = 0u, i;
+	unsigned long tflags;
+
+	if (out_cnt)
+		*out_cnt = 0u;
+	if (!dst_span || g_pa + dst_span < g_pa)
+		return VGPU_CE_RANGE_FULL | VGPU_CE_RANGE_BAR;
+	dst_end = g_pa + dst_span;
+
+	mutex_lock(&m->pt_lock);
+	list_for_each_entry(node, &m->pt_list, lnode) {
+		u64 n_lo, n_hi, pg;
+		bool dup = false;
+
+		if (node->guest_sys || (node->guest_pa & 1ULL) != 0ULL)
+			continue;
+		n_lo = node->guest_pa;
+		n_hi = n_lo + (((node->level & 0x7fu) == 5u) ? 256ULL : 4096ULL);
+		if (n_hi <= g_pa || n_lo >= dst_end)
+			continue;
+		flags |= VGPU_CE_RANGE_PT;
+		pg = n_lo & ~0xfffULL;
+		for (i = 0; i < cnt; i++) {
+			if (out_pages[i] == pg) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup) {
+			if (cnt < cap) {
+				out_pages[cnt++] = pg;
+			} else {
+				flags |= VGPU_CE_RANGE_FULL;
+				break;
+			}
+		}
+	}
+	mutex_unlock(&m->pt_lock);
+
+	spin_lock_irqsave(&m->va_tlb_lock, tflags);
+	if (m->bar_pt_overflow) {
+		flags |= VGPU_CE_RANGE_BAR;
+	} else {
+		for (i = 0; i < m->bar_pt_cnt; i++) {
+			u64 b_lo = m->bar_pt_pages[i];
+			if (b_lo + 4096ULL > g_pa && b_lo < dst_end) {
+				flags |= VGPU_CE_RANGE_BAR;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
+
+	if (out_cnt)
+		*out_cnt = cnt;
+	return flags;
 }
 
 /* Wait for any in-flight CE VRAM PT write (from kernel RM is_phys_ce or UVM
@@ -310,6 +415,7 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 {
 	u32 j;
 	bool unapplied;
+	bool large_hit = false;
 	bool need_rec;
 	u64 owned_ov;
 
@@ -324,14 +430,39 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 			mdev_mark_pt_full_resync(m);
 		} else {
 			for (j = 0; j < ch->ce_dirty_cnt; j++)
-				mdev_mark_pt_page_dirty(m, ch->ce_dirty_pages[j]);
+				mdev_mark_pt_page_dirty_mask(m, ch->ce_dirty_pages[j],
+							     ch->ce_dirty_masks[j]);
+		}
+	}
+	/* Rescan retained large (>64 KiB) physical VRAM destination ranges at
+	 * trusted completion so any PT/BAR page that became reachable while the
+	 * async CE copy was in flight is invalidated and reconciled (Astra H8). */
+	if (ch->ce_large_cnt > 0u) {
+		atomic_inc(&m->va_tlb_gen);
+		for (j = 0; j < ch->ce_large_cnt; j++) {
+			u64 rpages[16];
+			u32 rcnt = 0u, k;
+			u32 rflags = mdev_ce_scan_phys_range_inner(
+					m, ch->ce_large_ranges[j].lo,
+					ch->ce_large_ranges[j].len,
+					rpages, ARRAY_SIZE(rpages), &rcnt);
+			if (rflags & VGPU_CE_RANGE_FULL) {
+				mdev_mark_pt_full_resync(m);
+				large_hit = true;
+			} else if (rcnt > 0u) {
+				for (k = 0; k < rcnt; k++)
+					mdev_mark_pt_page_dirty(m, rpages[k]);
+				large_hit = true;
+			}
+			if (rflags & VGPU_CE_RANGE_BAR)
+				ch->ce_dirty_bar = true;
 		}
 	}
 	if (ch->ce_dirty_bar) {
 		atomic_inc(&m->bar_tlb_gen);
 		mdev_bar1_mark_dirty(m);
 	}
-	need_rec = (owned_ov != 0ULL) || unapplied;
+	need_rec = (owned_ov != 0ULL) || unapplied || large_hit;
 	if (need_rec)
 		mdev_retire_overlay_locked(m, owned_ov, true);
 
@@ -345,6 +476,7 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 	ch->ce_dirty_bar = false;
 	ch->ce_dirty_full = false;
 	ch->ce_dirty_cnt = 0u;
+	ch->ce_large_cnt = 0u;
 	return need_rec;
 }
 
@@ -487,11 +619,21 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 		}
 
 		bool keep_dirty = false;
+		if (!done && !ch->shadow && ch->ce_large_cnt > 0u) {
+			/* Non-shadow timeout transfers to pending_fence, which does not
+			 * carry range arrays: promote to unconditional full PT + BAR1
+			 * reconciliation so newly reachable tables cannot stay stale. */
+			ch->ce_dirty_full = true;
+			ch->ce_dirty_unapplied_pt = true;
+			ch->ce_dirty_bar = true;
+			ch->ce_large_cnt = 0u;
+		}
 		if (ch->ce_dirty_full) {
 			mdev_mark_pt_full_resync(m);
 		} else {
 			for (j = 0; j < ch->ce_dirty_cnt; j++)
-				mdev_mark_pt_page_dirty(m, ch->ce_dirty_pages[j]);
+				mdev_mark_pt_page_dirty_mask(m, ch->ce_dirty_pages[j],
+							     ch->ce_dirty_masks[j]);
 		}
 		/* Retain completion evidence on timeout independently of whether the PT
 		 * dirty list is non-empty (e.g. non-PT physical CE DMA, Astra R3 #9). */
@@ -550,6 +692,7 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 				ch->ce_dirty_bar = false;
 				ch->ce_dirty_full = false;
 				ch->ce_dirty_cnt = 0u;
+				ch->ce_large_cnt = 0u;
 			}
 		}
 		if (!done || keep_dirty)
@@ -604,8 +747,10 @@ bool mdev_retire_completed_fences_locked(struct vgpu_rs_mdev *m)
 						pf.sem_valid, sem_ok ? 1u : 0u,
 						sv, pf.sem_val);
 		if (pf.dirty_full != 0u) {
-			if (prog == VGPU_FENCE_COMPLETED)
+			if (prog == VGPU_FENCE_COMPLETED) {
 				mdev_mark_pt_full_resync(m);
+				mdev_bar1_mark_dirty(m);
+			}
 		} else {
 			for (j = 0; j < pf.dirty_cnt && j < VGPU_FENCE_MAX_DIRTY_PAGES; j++)
 				mdev_mark_pt_page_dirty(m, pf.dirty_pages[j]);
@@ -699,14 +844,16 @@ void mdev_detach_ce_pre_overlays(struct vgpu_rs_mdev *m, u64 owner_seq)
 	list_for_each_entry_safe(spre, spre_tmp, &m->ce_pre_overlays, lnode) {
 		if (spre->owner_seq == owner_seq) {
 			u64 g_lo = (spre->h_pa >= m->slice.base) ? (spre->h_pa - m->slice.base) : 0ULL;
+			size_t slen = spre->len;
 			u64 pg = g_lo & ~0xfffULL;
-			u64 last_pg = (g_lo + (spre->len ? spre->len - 1ULL : 0ULL)) & ~0xfffULL;
+			u64 last_pg = (g_lo + (slen ? slen - 1ULL : 0ULL)) & ~0xfffULL;
 			list_del(&spre->lnode);
 			kfree(spre->old_data);
 			kfree(spre->data);
 			kfree(spre);
 			while (pg <= last_pg) {
-				mdev_mark_pt_page_dirty(m, pg);
+				u64 mask = mdev_pt_range_cl_mask(pg, g_lo, slen);
+				mdev_mark_pt_page_dirty_mask(m, pg, mask ? mask : ~0ULL);
 				if (pg > last_pg - 0x1000ULL)
 					break;
 				pg += 0x1000ULL;
@@ -968,6 +1115,47 @@ static uint32_t mdev_ce_test_bloom_cb(void *vctx, uint64_t gpa)
 	return flags;
 }
 
+/* Exact O(pt_nodes) overlap check for large (> 64 KiB) physical VRAM CE writes
+ * (e.g. OpenRM 38-194 MiB memScrub). Records the destination range on the batch
+ * so trusted completion rescans against any newly mirrored PTs (Astra H8). */
+static uint32_t mdev_ce_scan_phys_range_cb(void *vctx, uint64_t g_pa, uint64_t dst_span,
+					   uint64_t *out_pages, uint32_t cap, uint32_t *out_cnt)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+	struct vgpu_rs_mdev *m = c->m;
+	u32 i;
+	bool dup = false;
+
+	if (out_cnt)
+		*out_cnt = 0u;
+	if (!dst_span || g_pa + dst_span < g_pa)
+		return VGPU_CE_RANGE_FULL | VGPU_CE_RANGE_BAR;
+
+	atomic_inc(&m->va_tlb_gen);
+	if (!m->ce_batch_large_overflow) {
+		for (i = 0; i < m->ce_batch_large_cnt; i++) {
+			if (m->ce_batch_large_ranges[i].lo == g_pa &&
+			    m->ce_batch_large_ranges[i].len == dst_span) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup) {
+			if (m->ce_batch_large_cnt < ARRAY_SIZE(m->ce_batch_large_ranges)) {
+				m->ce_batch_large_ranges[m->ce_batch_large_cnt].lo = g_pa;
+				m->ce_batch_large_ranges[m->ce_batch_large_cnt].len = dst_span;
+				m->ce_batch_large_cnt++;
+			} else {
+				m->ce_batch_large_overflow = true;
+			}
+		}
+	}
+	if (m->ce_batch_large_overflow)
+		return VGPU_CE_RANGE_FULL | VGPU_CE_RANGE_BAR;
+
+	return mdev_ce_scan_phys_range_inner(m, g_pa, dst_span, out_pages, cap, out_cnt);
+}
+
 static uint32_t mdev_ce_vram_zero_cb(void *vctx, uint64_t h_pa, size_t len)
 {
 	struct vgpu_ce_scan_cb_ctx *c = vctx;
@@ -998,6 +1186,24 @@ static bool mdev_ce_precopy_buf_valid(struct vgpu_rs_mdev *m, u64 h_pa,
 	*out_old_buf = NULL;
 	if ((h_pa & 7ULL) != 0ULL || len < 8u || (len & 7u) != 0u || len > 16384u)
 		return false;
+	/* Fast RAM pre-filter matching vgpu_ce_precopy_monotonic_valid_v1:
+	 * permit 0x0 words (e.g. one empty half of a 16-byte PD0 pair), reject
+	 * nonzero words with low 3 bits zero (0x8 sparse unmaps), and require
+	 * at least one newly valid entry before issuing an uncached VRAM readback. */
+	{
+		size_t off;
+		bool any_valid = false;
+		for (off = 0; off < len; off += 8u) {
+			u64 w = get_unaligned_le64(data + off);
+			if (w != 0ULL) {
+				if ((w & 7ULL) == 0ULL)
+					return false;
+				any_valid = true;
+			}
+		}
+		if (!any_valid)
+			return false;
+	}
 	old_buf = kmalloc(len, GFP_KERNEL);
 	if (!old_buf)
 		return false;
@@ -1289,6 +1495,27 @@ void mdev_ce_restore_regs(struct vgpu_guest_chan *ch,
 	ch->ce_src_origin = regs->src_origin;
 }
 
+/* Finalize Rust CE batch scanner and extract per-page cacheline dirty masks
+ * into m->ce_batch_dirty_{pages,masks} (caller holds chan_lock). */
+static void mdev_ce_finish_batch_locked(struct vgpu_rs_mdev *m,
+					struct vgpu_ce_batch_summary *sum)
+{
+	lockdep_assert_held(&m->chan_lock);
+	memset(sum, 0, sizeof(*sum));
+	(void)vgpu_ce_batch_finish_v1(m->ce_batch_state, sum,
+				      m->ce_batch_dirty_pages, ARRAY_SIZE(m->ce_batch_dirty_pages),
+				      m->ce_batch_miss_vas, ARRAY_SIZE(m->ce_batch_miss_vas));
+	if (!sum->batch_dirty_full && sum->dirty_cnt > 0u) {
+		if (vgpu_ce_batch_dirty_masks_v1(m->ce_batch_state,
+						 m->ce_batch_dirty_masks,
+						 ARRAY_SIZE(m->ce_batch_dirty_masks)) != VGPU_OK) {
+			u32 mi;
+			for (mi = 0; mi < sum->dirty_cnt && mi < ARRAY_SIZE(m->ce_batch_dirty_masks); mi++)
+				m->ce_batch_dirty_masks[mi] = ~0ULL;
+		}
+	}
+}
+
 bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				     bool *out_touched_pt, bool *out_did_phys,
 				     bool *out_pre_copied, bool *out_unapplied_pt,
@@ -1340,8 +1567,12 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: gp_put=%u >= entries=%u\n", m->vm_id, gp_put, entries);
 		return false;
 	}
+	if (gp_put == ch->last_gp_put)
+		return true;
 
 	mdev_ce_load_init_regs(ch, &init_regs, true);
+	m->ce_batch_large_cnt = 0u;
+	m->ce_batch_large_overflow = false;
 
 	inst_cnt = mdev_snapshot_inst_bases(m, m->ce_inst_snap, ARRAY_SIZE(m->ce_inst_snap));
 	if (vgpu_ce_batch_init_v1(m->ce_batch_state, &init_regs,
@@ -1366,6 +1597,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	scan_ops.stage_precopy_sys = mdev_ce_stage_sys_cb;
 	scan_ops.stage_precopy_va = mdev_ce_stage_va_cb;
 	scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
+	scan_ops.scan_phys_range = mdev_ce_scan_phys_range_cb;
 
 	cur = ch->last_gp_put;
 	{
@@ -1524,10 +1756,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		steps++;
 	}
 
-	memset(&sum, 0, sizeof(sum));
-	(void)vgpu_ce_batch_finish_v1(m->ce_batch_state, &sum,
-				      m->ce_batch_dirty_pages, ARRAY_SIZE(m->ce_batch_dirty_pages),
-				      m->ce_batch_miss_vas, ARRAY_SIZE(m->ce_batch_miss_vas));
+	mdev_ce_finish_batch_locked(m, &sum);
 	if (!ok_all && sum.fail_reason != 0u) {
 		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx\n",
 				    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
@@ -1628,15 +1857,25 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	ch->carry_non_ce_skip = sum.regs.carry_non_ce_skip;
 	}
 
-	if (sum.batch_dirty_full) {
+	if (sum.batch_dirty_full || m->ce_batch_large_overflow) {
 		mdev_mark_pt_full_resync(m);
 		ch->ce_dirty_full = true;
+		if (m->ce_batch_large_overflow || m->ce_batch_large_cnt > 0u) {
+			ch->ce_dirty_unapplied_pt = true;
+			ch->ce_dirty_bar = true;
+			mdev_bar1_mark_dirty(m);
+		}
 	} else {
 		u32 di;
 		for (di = 0; di < sum.dirty_cnt; di++) {
-			mdev_mark_pt_page_dirty(m, m->ce_batch_dirty_pages[di]);
-			mdev_chan_note_ce_dirty_page(ch, m->ce_batch_dirty_pages[di]);
+			u64 mask = m->ce_batch_dirty_masks[di] ? m->ce_batch_dirty_masks[di] : ~0ULL;
+			mdev_mark_pt_page_dirty_mask(m, m->ce_batch_dirty_pages[di], mask);
+			mdev_chan_note_ce_dirty_page_mask(ch, m->ce_batch_dirty_pages[di], mask);
 		}
+		for (di = 0; di < m->ce_batch_large_cnt; di++)
+			mdev_chan_note_ce_large_range(m, ch,
+						      m->ce_batch_large_ranges[di].lo,
+						      m->ce_batch_large_ranges[di].len);
 		for (di = 0; di < sum.miss_va_cnt; di++)
 			mdev_mark_va_path_dirty(m, ch, m->ce_batch_miss_vas[di]);
 	}
@@ -1785,10 +2024,10 @@ static void mdev_shadow_apply_regs_locked(struct vgpu_rs_mdev *m,
 					  const struct vgpu_ce_batch_summary *sum,
 					  u32 guest_gp_put,
 					  u64 next_pb_ext_base,
-					  const u64 *owned_dirty_pages,
-					  u32 owned_dirty_cnt,
-					  bool owned_dirty_full)
+					  bool use_staged_dirty)
 {
+	struct vgpu_ce_shadow_chan *sc = ch->shadow;
+
 	ch->ce_subch_mask = sum->regs.subch_mask;
 	ch->ce_addr_domain_flags = sum->regs.addr_domain_flags;
 	ch->ce_src_pm = sum->regs.src_pm;
@@ -1830,21 +2069,39 @@ static void mdev_shadow_apply_regs_locked(struct vgpu_rs_mdev *m,
 	ch->gp_pb_ext_base = next_pb_ext_base;
 	ch->carry_non_ce_skip = 0u;
 
-	if (owned_dirty_full || sum->batch_dirty_full) {
+	if ((use_staged_dirty && (sc->staged_dirty_full || sc->staged_large_overflow)) ||
+	    (!use_staged_dirty && m->ce_batch_large_overflow) ||
+	    sum->batch_dirty_full) {
 		mdev_mark_pt_full_resync(m);
 		ch->ce_dirty_full = true;
-	} else if (owned_dirty_pages) {
-		u32 di;
-		for (di = 0; di < owned_dirty_cnt; di++) {
-			mdev_mark_pt_page_dirty(m, owned_dirty_pages[di]);
-			mdev_chan_note_ce_dirty_page(ch, owned_dirty_pages[di]);
+		if ((use_staged_dirty && (sc->staged_large_overflow || sc->staged_large_cnt > 0u)) ||
+		    (!use_staged_dirty && (m->ce_batch_large_overflow || m->ce_batch_large_cnt > 0u))) {
+			ch->ce_dirty_unapplied_pt = true;
+			ch->ce_dirty_bar = true;
+			mdev_bar1_mark_dirty(m);
 		}
+	} else if (use_staged_dirty) {
+		u32 di;
+		for (di = 0; di < sc->staged_dirty_cnt; di++) {
+			u64 mask = sc->staged_dirty_masks[di] ? sc->staged_dirty_masks[di] : ~0ULL;
+			mdev_mark_pt_page_dirty_mask(m, sc->staged_dirty_pages[di], mask);
+			mdev_chan_note_ce_dirty_page_mask(ch, sc->staged_dirty_pages[di], mask);
+		}
+		for (di = 0; di < sc->staged_large_cnt; di++)
+			mdev_chan_note_ce_large_range(m, ch,
+						      sc->staged_large_ranges[di].lo,
+						      sc->staged_large_ranges[di].len);
 	} else {
 		u32 di;
 		for (di = 0; di < sum->dirty_cnt; di++) {
-			mdev_mark_pt_page_dirty(m, m->ce_batch_dirty_pages[di]);
-			mdev_chan_note_ce_dirty_page(ch, m->ce_batch_dirty_pages[di]);
+			u64 mask = m->ce_batch_dirty_masks[di] ? m->ce_batch_dirty_masks[di] : ~0ULL;
+			mdev_mark_pt_page_dirty_mask(m, m->ce_batch_dirty_pages[di], mask);
+			mdev_chan_note_ce_dirty_page_mask(ch, m->ce_batch_dirty_pages[di], mask);
 		}
+		for (di = 0; di < m->ce_batch_large_cnt; di++)
+			mdev_chan_note_ce_large_range(m, ch,
+						      m->ce_batch_large_ranges[di].lo,
+						      m->ce_batch_large_ranges[di].len);
 		for (di = 0; di < sum->miss_va_cnt; di++)
 			mdev_mark_va_path_dirty(m, ch, m->ce_batch_miss_vas[di]);
 	}
@@ -1881,6 +2138,7 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE) ||
 	    m->mmu_flush_pending ||
 	    m->ce_reconcile_pending != 0u ||
+	    !mdev_chan_pdb_ready_for_submit(m, ch) ||
 	    (want_dirty && ch->ce_dirty_state != 0u && !merge_unsat_dirty) ||
 	    ch->submit.lifecycle != VGPU_CHAN_LC_ACTIVE ||
 	    ch->submit.incarnation != tk->incarnation ||
@@ -1895,14 +2153,8 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 		return false;
 
 	/* Irrevocable publication: commit channel state, order PB/GPE -> hw_userd -> doorbell. */
-	if (use_staged_dirty)
-		mdev_shadow_apply_regs_locked(m, ch, sum, guest_gp_put,
-					      next_pb_ext_base,
-					      sc->staged_dirty_pages, sc->staged_dirty_cnt,
-					      sc->staged_dirty_full);
-	else
-		mdev_shadow_apply_regs_locked(m, ch, sum, guest_gp_put,
-					      next_pb_ext_base, NULL, 0u, false);
+	mdev_shadow_apply_regs_locked(m, ch, sum, guest_gp_put,
+				      next_pb_ext_base, use_staged_dirty);
 	ch->ce_ever_rung = true;
 	/* Next shadow batch MUST emit the 5-dword prefix restoring sticky guest
 	 * host_sem_* registers before its first guest method (Astra PR4 R5 #1). */
@@ -2308,6 +2560,8 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		 * via the shared loader so addr_domain_flags always persists across
 		 * shadow doorbell boundaries (Astra PR #4 Round-4 #2). */
 		mdev_ce_load_init_regs(ch, &init_regs, false);
+		m->ce_batch_large_cnt = 0u;
+		m->ce_batch_large_overflow = false;
 
 		inst_cnt = mdev_snapshot_inst_bases(m, m->ce_inst_snap, ARRAY_SIZE(m->ce_inst_snap));
 		if (vgpu_ce_batch_init_v1(m->ce_batch_state, &init_regs, 3u,
@@ -2333,6 +2587,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		scan_ops.stage_precopy_sys = mdev_ce_stage_sys_cb;
 		scan_ops.stage_precopy_va = mdev_ce_stage_va_cb;
 		scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
+		scan_ops.scan_phys_range = mdev_ce_scan_phys_range_cb;
 
 		/* ONE-COPY: emit optional 5-dword sticky host_sem restore prefix first
 		 * (charged to this reservation), then read each guest PB ONCE, validate &
@@ -2385,9 +2640,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			pb_cursor += g->dw;
 		}
 
-		(void)vgpu_ce_batch_finish_v1(m->ce_batch_state, &sum,
-					      m->ce_batch_dirty_pages, ARRAY_SIZE(m->ce_batch_dirty_pages),
-					      m->ce_batch_miss_vas, ARRAY_SIZE(m->ce_batch_miss_vas));
+		mdev_ce_finish_batch_locked(m, &sum);
 		atomic64_inc(&m->prof_ce_ops);
 		atomic64_add(ktime_get_ns() - ce_t0, &m->prof_ce_ns);
 
@@ -2552,6 +2805,9 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			}
 		}
 
+		bool all_pt_in_staged_pres = (!list_empty(&staged_pres) &&
+					      sum.batch_unapplied_pt == 0u &&
+					      !sum.batch_dirty_full);
 		if (!list_empty(&staged_pres)) {
 			sum.batch_pre_copied = 1u;
 			sum.batch_unapplied_pt = 1u;
@@ -2582,6 +2838,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		    m->mmu_flush_pending ||
 		    m->ce_reconcile_pending != 0u ||
 		    ch->submit.mirror_epoch < m->mirror_epoch ||
+		    mdev_chan_needs_inst_verify(m, ch) ||
 		    vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_UNMAP_DURING_PREP)) {
 			u32 di;
 			need_pre_sync = true;
@@ -2600,15 +2857,44 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				for (di = 0; di < sum.miss_va_cnt; di++)
 					mdev_mark_va_path_dirty(m, ch, m->ce_batch_miss_vas[di]);
 			}
-			if (sum.batch_dirty_full ||
+			if (sum.batch_dirty_full || m->ce_batch_large_overflow ||
 			    sum.dirty_cnt > ARRAY_SIZE(sc->staged_dirty_pages)) {
 				sc->staged_dirty_full = true;
 				sc->staged_dirty_cnt = 0u;
+				sc->staged_large_cnt = 0u;
+				sc->staged_large_overflow = m->ce_batch_large_overflow ||
+							    (m->ce_batch_large_cnt > 0u);
 			} else {
 				sc->staged_dirty_full = false;
 				sc->staged_dirty_cnt = sum.dirty_cnt;
-				for (di = 0; di < sum.dirty_cnt; di++)
-					sc->staged_dirty_pages[di] = m->ce_batch_dirty_pages[di];
+				sc->staged_large_cnt = min_t(u32, m->ce_batch_large_cnt,
+							     ARRAY_SIZE(sc->staged_large_ranges));
+				sc->staged_large_overflow = (m->ce_batch_large_cnt >
+							     ARRAY_SIZE(sc->staged_large_ranges));
+				for (di = 0; di < sc->staged_large_cnt; di++) {
+					sc->staged_large_ranges[di].lo = m->ce_batch_large_ranges[di].lo;
+					sc->staged_large_ranges[di].len = m->ce_batch_large_ranges[di].len;
+				}
+				for (di = 0; di < sum.dirty_cnt; di++) {
+					u64 pg = m->ce_batch_dirty_pages[di];
+					u64 mask = m->ce_batch_dirty_masks[di] ? m->ce_batch_dirty_masks[di] : ~0ULL;
+
+					sc->staged_dirty_pages[di] = pg;
+					if (all_pt_in_staged_pres) {
+						struct vgpu_ce_staged_pre *sp;
+						u64 cm = 0ULL;
+
+						list_for_each_entry(sp, &staged_pres, lnode) {
+							if (sp->h_pa >= m->slice.base) {
+								u64 g_lo = sp->h_pa - m->slice.base;
+								cm |= mdev_pt_range_cl_mask(pg, g_lo, sp->len);
+							}
+						}
+						if (cm != 0ULL)
+							mask = cm;
+					}
+					sc->staged_dirty_masks[di] = mask;
+				}
 			}
 			mutex_unlock(&m->chan_lock);
 		} else {
@@ -2639,7 +2925,10 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					sp->chan_incarnation = wait_incarnation;
 					list_move_tail(&sp->lnode, &m->ce_pre_overlays);
 					while (pg <= last_pg) {
-						mdev_mark_pt_page_dirty(m, pg);
+						/* Mark only matching PT/PT_BIG nodes dirty for overlay
+						 * application without modifying dirty_cl_mask (Astra H4). */
+						mdev_mark_pt_page_overlay_locked(
+							m, pg, mdev_pt_range_cl_mask(pg, g_lo, sp->len));
 						if (pg > last_pg - 0x1000ULL)
 							break;
 						pg += 0x1000ULL;
@@ -2654,10 +2943,28 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			pre_rc = mdev_sync_all_vas(m);
 
 			mutex_lock(&m->chan_lock);
-			if (pre_rc == 0 && m->mmu_flush_pending) {
-				mutex_unlock(&m->chan_lock);
-				pre_rc = mdev_sync_all_vas(m);
-				mutex_lock(&m->chan_lock);
+			{
+				u32 ps_try;
+				for (ps_try = 0; ps_try < 3u && pre_rc == 0; ps_try++) {
+					bool need_resync = m->mmu_flush_pending;
+					if (!need_resync && wait_ci < ARRAY_SIZE(m->chans)) {
+						struct vgpu_guest_chan *pch = &m->chans[wait_ci];
+						bool owns = (pch->active && pch->shadow &&
+							     pch->submit.incarnation == wait_incarnation &&
+							     pch->pending_submit_seq == this_seq);
+						bool canceled = pch->pending_submit_canceled ||
+								(m->dma_unmap_gen != pre_dma_gen);
+						if (owns && !canceled &&
+						    (pch->submit.mirror_epoch < m->mirror_epoch ||
+						     mdev_chan_needs_inst_verify(m, pch)))
+							need_resync = true;
+					}
+					if (!need_resync)
+						break;
+					mutex_unlock(&m->chan_lock);
+					pre_rc = mdev_sync_all_vas(m);
+					mutex_lock(&m->chan_lock);
+				}
 			}
 			if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_UNMAP_DURING_PREP)) {
 				m->dma_unmap_gen++;

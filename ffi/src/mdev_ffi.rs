@@ -421,7 +421,12 @@ pub unsafe extern "C" fn vgpu_guest_bar0_write32(
         Ok(s) => s,
         Err(rc) => return rc,
     };
-    let act = VgpuGuestTrapAction::from_hw(s.model.mmio_write32(off, val));
+    let mut act = VgpuGuestTrapAction::from_hw(s.model.mmio_write32(off, val));
+    if act.kind == VGPU_TRAP_MMU_INVALIDATE {
+        act.arg_u64 = (u64::from(s.model.last_invalidate_upper_pdb()) << 32)
+            | u64::from(s.model.last_invalidate_pdb());
+        act.arg_u32 = val;
+    }
     #[allow(unsafe_code)]
     // SAFETY: `out_action` checked non-null and aligned.
     unsafe {

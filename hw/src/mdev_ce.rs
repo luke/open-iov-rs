@@ -40,8 +40,9 @@ use vgpu_core::gmmu_ga102::{
 };
 use vgpu_core::types::VramSlice;
 
-/// Maximum dirty PT pages recorded per GPFIFO batch (matches `m->ce_batch_dirty_pages`).
-pub const CE_BATCH_MAX_DIRTY_PAGES: usize = 256;
+/// Maximum unique dirty PT pages recorded per GPFIFO batch (paired with
+/// `dirty_masks` to stay within the 8 KiB `CeBatchState` budget).
+pub const CE_BATCH_MAX_DIRTY_PAGES: usize = 128;
 
 /// Maximum miss 2 MiB VA slots recorded per GPFIFO batch (matches `m->ce_batch_miss_vas`).
 pub const CE_BATCH_MAX_MISS_VAS: usize = 64;
@@ -52,6 +53,11 @@ pub const CE_MAX_CHAN_INSTS: usize = 256;
 /// Bloom filter hit flags returned by [`CeScanOps::test_bloom`].
 pub const CE_BLOOM_PT: u32 = 1 << 0;
 pub const CE_BLOOM_BAR: u32 = 1 << 1;
+
+/// Exact range scan flags returned by [`CeScanOps::scan_phys_range`].
+pub const CE_RANGE_PT: u32 = 1 << 0;
+pub const CE_RANGE_BAR: u32 = 1 << 1;
+pub const CE_RANGE_FULL: u32 = 1 << 2;
 
 /// Failure reason codes for diagnostics when `ce_scan_pb_v1` rejects a PB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +350,7 @@ pub struct CeBatchState {
 
     pub dirty_cnt: usize,
     pub dirty_pages: [u64; CE_BATCH_MAX_DIRTY_PAGES],
+    pub dirty_masks: [u64; CE_BATCH_MAX_DIRTY_PAGES],
     pub miss_va_cnt: usize,
     pub miss_vas: [u64; CE_BATCH_MAX_MISS_VAS],
 
@@ -396,6 +403,7 @@ impl CeBatchState {
             batch_dirty_full: false,
             dirty_cnt: 0,
             dirty_pages: [0; CE_BATCH_MAX_DIRTY_PAGES],
+            dirty_masks: [0; CE_BATCH_MAX_DIRTY_PAGES],
             miss_va_cnt: 0,
             miss_vas: [0; CE_BATCH_MAX_MISS_VAS],
             fail_reason: CeFailReason::None,
@@ -404,16 +412,42 @@ impl CeBatchState {
         }
     }
 
-    fn record_dirty_page(&mut self, pg: u64) {
-        if let Some(slot) = self.dirty_pages.get_mut(self.dirty_cnt) {
-            *slot = pg;
+    fn record_dirty_page_mask(&mut self, pg: u64, cl_mask: u64) {
+        let mask = if cl_mask == 0 { u64::MAX } else { cl_mask };
+        let mut i = 0usize;
+        while i < self.dirty_cnt {
+            if self.dirty_pages.get(i).copied() == Some(pg) {
+                if let Some(m) = self.dirty_masks.get_mut(i) {
+                    *m |= mask;
+                }
+                return;
+            }
+            i = i.saturating_add(1);
+        }
+        if let (Some(pslot), Some(mslot)) = (
+            self.dirty_pages.get_mut(self.dirty_cnt),
+            self.dirty_masks.get_mut(self.dirty_cnt),
+        ) {
+            *pslot = pg;
+            *mslot = mask;
             self.dirty_cnt = self.dirty_cnt.saturating_add(1);
         } else {
             self.batch_dirty_full = true;
         }
     }
 
+    fn record_dirty_page(&mut self, pg: u64) {
+        self.record_dirty_page_mask(pg, u64::MAX);
+    }
+
     fn record_miss_va(&mut self, sv: u64) -> bool {
+        let mut i = 0usize;
+        while i < self.miss_va_cnt {
+            if self.miss_vas.get(i).copied() == Some(sv) {
+                return true;
+            }
+            i = i.saturating_add(1);
+        }
         if let Some(slot) = self.miss_vas.get_mut(self.miss_va_cnt) {
             *slot = sv;
             self.miss_va_cnt = self.miss_va_cnt.saturating_add(1);
@@ -475,6 +509,20 @@ pub trait CeScanOps {
         h_pa: u64,
         len: usize,
     ) -> bool;
+
+    /// Optional exact overlap query for large physical VRAM destinations (`> 64 KiB`),
+    /// checking `[g_pa, g_pa + dst_span)` against live mirrored VRAM PT nodes and
+    /// tracked BAR PT pages in O(pt_nodes) without false positives or a 16 MiB cap.
+    /// Returns `Some((CE_RANGE_* flags, pages_written))` when implemented, or `None`
+    /// to fall back to the page-by-page bloom loop.
+    fn scan_phys_range(
+        &mut self,
+        _g_pa: u64,
+        _dst_span: u64,
+        _out_pages: &mut [u64],
+    ) -> Option<(u32, usize)> {
+        None
+    }
 }
 
 /// Pin a contiguous guest sysmem range `[g_pa, g_pa + span)`, requiring every
@@ -710,6 +758,35 @@ fn handle_run_virt_launch<O: CeScanOps>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Compute the 64-byte cacheline bitmask within 4 KiB page `pg` touched by
+/// linear range `[g_pa, g_pa + dst_span)`. Falls back conservatively to
+/// `u64::MAX` on any unexpected overflow or empty intersection.
+#[inline]
+fn ce_page_cl_mask(pg: u64, g_pa: u64, dst_span: u64) -> u64 {
+    let Some(pg_end) = pg.checked_add(0x1000u64) else {
+        return u64::MAX;
+    };
+    let Some(dst_end) = g_pa.checked_add(dst_span) else {
+        return u64::MAX;
+    };
+    let lo = if g_pa > pg { g_pa } else { pg };
+    let hi = if dst_end < pg_end { dst_end } else { pg_end };
+    if lo >= hi {
+        return u64::MAX;
+    }
+    let cl_lo = ((lo.saturating_sub(pg)) >> 6) & 63u64;
+    let cl_hi = ((hi.saturating_sub(1u64).saturating_sub(pg)) >> 6) & 63u64;
+    if cl_hi < cl_lo {
+        return u64::MAX;
+    }
+    let cnt = cl_hi.saturating_sub(cl_lo).saturating_add(1u64);
+    if cnt >= 64u64 {
+        u64::MAX
+    } else {
+        ((1u64 << cnt).saturating_sub(1u64)) << cl_lo
+    }
+}
+
 fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     st: &mut CeBatchState,
     ops: &mut O,
@@ -721,6 +798,7 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     dst_span: u64,
 ) -> bool {
     let small_phys_dst = dst_span <= 0x4_0000u64;
+    let small_pt_dst = dst_span <= 0x1_0000u64;
     let mut this_pre_copied = false;
     let mut can_pre_copy = !st.batch_unsat_acq;
 
@@ -810,6 +888,48 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
         st.precopy_log.record_deferred(h_pa, dst_span);
     }
 
+    if !small_pt_dst {
+        let mut range_pages = [0u64; 32];
+        if let Some((rflags, rcnt)) = ops.scan_phys_range(g_pa, dst_span, &mut range_pages) {
+            if (rflags & CE_RANGE_FULL) != 0 {
+                st.batch_dirty_full = true;
+                st.batch_sem_valid = false;
+                st.batch_touched_pt = true;
+                if !this_pre_copied {
+                    st.batch_unapplied_pt = true;
+                }
+            } else if (rflags & CE_RANGE_PT) != 0 {
+                let lim = rcnt.min(range_pages.len());
+                let mut ri = 0usize;
+                while ri < lim {
+                    if let Some(&pg) = range_pages.get(ri) {
+                        let cl_mask = if dst_is_pitch {
+                            ce_page_cl_mask(pg, g_pa, dst_span)
+                        } else {
+                            u64::MAX
+                        };
+                        st.record_dirty_page_mask(pg, cl_mask);
+                    }
+                    ri = ri.saturating_add(1);
+                }
+                st.batch_sem_valid = false;
+                st.batch_touched_pt = true;
+                if !this_pre_copied {
+                    st.batch_unapplied_pt = true;
+                }
+            }
+            if (rflags & CE_RANGE_BAR) != 0 {
+                st.batch_dirty_bar = true;
+                st.batch_sem_valid = false;
+                st.batch_touched_pt = true;
+                if !this_pre_copied {
+                    st.batch_unapplied_pt = true;
+                }
+            }
+            return true;
+        }
+    }
+
     if let Some(end) = g_pa.checked_add(dst_span) {
         let last_pg = end.saturating_sub(1) & !0xfffu64;
         let mut pg = g_pa & !0xfffu64;
@@ -830,8 +950,13 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
             }
             scanned = scanned.saturating_add(1u32);
             let b = ops.test_bloom(pg);
-            if small_phys_dst || (b & CE_BLOOM_PT) != 0 {
-                st.record_dirty_page(pg);
+            if small_pt_dst || (b & CE_BLOOM_PT) != 0 {
+                let cl_mask = if dst_is_pitch {
+                    ce_page_cl_mask(pg, g_pa, dst_span)
+                } else {
+                    u64::MAX
+                };
+                st.record_dirty_page_mask(pg, cl_mask);
                 st.batch_sem_valid = false;
                 st.batch_touched_pt = true;
                 if !this_pre_copied {
@@ -1720,6 +1845,7 @@ mod tests {
         last_sys_src_gpa: u64,
         sys_bytes: [u8; 16],
         vram_zero: bool,
+        bloom_override: Option<u32>,
     }
 
     impl CeScanOps for MockOps {
@@ -1733,7 +1859,7 @@ mod tests {
             CeWalkResult::Absent
         }
         fn test_bloom(&mut self, _gpa: u64) -> u32 {
-            CE_BLOOM_PT
+            self.bloom_override.unwrap_or(CE_BLOOM_PT)
         }
         fn is_host_vram_zero(&mut self, _h_pa: u64, _len: usize) -> bool {
             self.vram_zero
@@ -3013,6 +3139,201 @@ mod tests {
                 st_big_vid.batch_unapplied_pt,
                 "bloom loop cap must preserve batch_unapplied_pt when not pre-copied"
             );
+        }
+
+        // 22. Conservative non-bloom PT dirtying is capped at 64 KiB (`small_pt_dst`),
+        //     preventing 128-256 KiB non-PT context clears from overflowing 32-entry
+        //     dirty page rings into full PT resyncs while still tracking bloom hits
+        //     and <= 64 KiB physical writes.
+        {
+            struct RangeMockOps {
+                flags: u32,
+                pages: [u64; 2],
+                cnt: usize,
+            }
+            impl CeScanOps for RangeMockOps {
+                fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+                    0x2_0000_0000u64.checked_add(gpa)
+                }
+                fn wait_acquire_sem(&mut self, _sva: u64, _want: u32) -> bool {
+                    true
+                }
+                fn walk_chan_va(&mut self, _va: u64) -> CeWalkResult {
+                    CeWalkResult::Absent
+                }
+                fn test_bloom(&mut self, _gpa: u64) -> u32 {
+                    CE_BLOOM_PT | CE_BLOOM_BAR
+                }
+                fn is_host_vram_zero(&mut self, _h_pa: u64, _len: usize) -> bool {
+                    true
+                }
+                fn stage_precopy_sys(&mut self, _g: u64, _h: u64, _l: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_va(&mut self, _v: u64, _h: u64, _l: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_fill(&mut self, _k: u8, _a: u32, _b: u32, _h: u64, _l: usize) -> bool {
+                    false
+                }
+                fn scan_phys_range(
+                    &mut self,
+                    _g_pa: u64,
+                    _dst_span: u64,
+                    out_pages: &mut [u64],
+                ) -> Option<(u32, usize)> {
+                    let n = self.cnt.min(out_pages.len()).min(self.pages.len());
+                    if let (Some(dst), Some(src)) = (out_pages.get_mut(..n), self.pages.get(..n)) {
+                        dst.copy_from_slice(src);
+                    }
+                    Some((self.flags, n))
+                }
+            }
+
+            let pb_256k_orig = [
+                inc_hdr(4, 0x0260, 2), 0, 0,
+                inc_hdr(4, 0x0400, 8),
+                0, 0x0010_0000,
+                0, 0x0040_0000,
+                0x0004_0000, 0x0004_0000,
+                0x0004_0000, 1, // 256 KiB (64 pages)
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 13) | (1u32 << 12) | (1u32 << 9) | (1u32 << 8) | (1u32 << 7) | 2u32,
+            ];
+
+            // 22a. 256 KiB physical VID->VID copy with 0 bloom hits records 0 dirty pages.
+            {
+                let mut ops = MockOps {
+                    bloom_override: Some(0),
+                    ..MockOps::default()
+                };
+                let mut st =
+                    CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                let mut pb = pb_256k_orig;
+                let res = ce_scan_pb_v1(&mut st, &mut ops, &mut pb);
+                assert!(res.ok);
+                assert!(!st.batch_dirty_full);
+                assert_eq!(st.dirty_cnt, 0);
+                assert!(!st.batch_touched_pt);
+            }
+
+            // 22b. 256 KiB physical VID->VID copy with CE_BLOOM_PT hit still records pages.
+            {
+                let mut ops = MockOps {
+                    bloom_override: Some(CE_BLOOM_PT),
+                    ..MockOps::default()
+                };
+                let mut st =
+                    CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                let mut pb = pb_256k_orig;
+                let res = ce_scan_pb_v1(&mut st, &mut ops, &mut pb);
+                assert!(res.ok);
+                assert_eq!(st.dirty_cnt, 64);
+                assert!(st.batch_touched_pt);
+                assert!(st.batch_unapplied_pt);
+            }
+
+            // 22c. 64 KiB physical VID->VID copy (<= small_pt_dst) still conservatively
+            //      marks all 16 pages even with 0 bloom hits.
+            {
+                let mut ops = MockOps {
+                    bloom_override: Some(0),
+                    ..MockOps::default()
+                };
+                let mut st =
+                    CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                let mut pb = [
+                    inc_hdr(4, 0x0260, 2), 0, 0,
+                    inc_hdr(4, 0x0400, 8),
+                    0, 0x0010_0000,
+                    0, 0x0040_0000,
+                    0x0001_0000, 0x0001_0000,
+                    0x0001_0000, 1, // 64 KiB (16 pages)
+                    inc_hdr(4, 0x0300, 1),
+                    (1u32 << 13) | (1u32 << 12) | (1u32 << 9) | (1u32 << 8) | (1u32 << 7) | 2u32,
+                ];
+                let res = ce_scan_pb_v1(&mut st, &mut ops, &mut pb);
+                assert!(res.ok);
+                assert!(!st.batch_dirty_full);
+                assert_eq!(st.dirty_cnt, 16);
+                assert!(st.batch_touched_pt);
+            }
+
+            // 22d. Multiple 8-byte pitch writes to the SAME 4 KiB PT page deduplicate
+            //      into 1 dirty page slot and union their exact 64-byte cacheline masks.
+            {
+                let mut ops = MockOps {
+                    bloom_override: Some(CE_BLOOM_PT),
+                    ..MockOps::default()
+                };
+                let mut st =
+                    CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                let mut pb = [
+                    inc_hdr(4, 0x0260, 2), 0, 0,
+                    inc_hdr(4, 0x0400, 8),
+                    0, 0x0010_0000,
+                    0, 0x0040_0040, // cl 1
+                    8, 8,
+                    8, 1,
+                    inc_hdr(4, 0x0300, 1),
+                    (1u32 << 13) | (1u32 << 12) | (1u32 << 9) | (1u32 << 8) | (1u32 << 7) | 2u32,
+                    inc_hdr(4, 0x0400, 8),
+                    0, 0x0010_0000,
+                    0, 0x0040_0180, // cl 6
+                    8, 8,
+                    8, 1,
+                    inc_hdr(4, 0x0300, 1),
+                    (1u32 << 13) | (1u32 << 12) | (1u32 << 9) | (1u32 << 8) | (1u32 << 7) | 2u32,
+                ];
+                let res = ce_scan_pb_v1(&mut st, &mut ops, &mut pb);
+                assert!(res.ok);
+                assert!(!st.batch_dirty_full);
+                assert_eq!(st.dirty_cnt, 1);
+                assert_eq!(st.dirty_pages[0], 0x0040_0000);
+                assert_eq!(st.dirty_masks[0], (1u64 << 1) | (1u64 << 6));
+            }
+
+            // 22e. Exact scan_phys_range callback eliminates false-positive full resyncs on
+            //      large (>16 MiB) data scrubs while accurately reporting PT/BAR/FULL overlaps.
+            {
+                let make_194m_pb = || {
+                    [
+                        inc_hdr(4, 0x0260, 2), 0, 0,
+                        inc_hdr(4, 0x0400, 8),
+                        0, 0x0010_0000,
+                        0, 0x0a80_0000,
+                        0x0c20_0000, 0x0c20_0000,
+                        0x0c20_0000, 1, // 194 MiB
+                        inc_hdr(4, 0x0300, 1),
+                        (1u32 << 13) | (1u32 << 12) | (1u32 << 9) | (1u32 << 8) | (1u32 << 7) | 2u32,
+                    ]
+                };
+                let mut ops_empty = RangeMockOps { flags: 0, pages: [0; 2], cnt: 0 };
+                let mut st_empty =
+                    CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                let mut pb_empty = make_194m_pb();
+                assert!(ce_scan_pb_v1(&mut st_empty, &mut ops_empty, &mut pb_empty).ok);
+                assert!(!st_empty.batch_dirty_full);
+                assert!(!st_empty.batch_dirty_bar);
+                assert!(!st_empty.batch_touched_pt);
+                assert_eq!(st_empty.dirty_cnt, 0);
+
+                let mut ops_pt = RangeMockOps {
+                    flags: CE_RANGE_PT,
+                    pages: [0x0a80_1000, 0x0a80_2000],
+                    cnt: 2,
+                };
+                let mut st_pt =
+                    CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                let mut pb_pt = make_194m_pb();
+                assert!(ce_scan_pb_v1(&mut st_pt, &mut ops_pt, &mut pb_pt).ok);
+                assert!(!st_pt.batch_dirty_full);
+                assert!(st_pt.batch_touched_pt);
+                assert!(st_pt.batch_unapplied_pt);
+                assert_eq!(st_pt.dirty_cnt, 2);
+                assert_eq!(st_pt.dirty_pages[0], 0x0a80_1000);
+                assert_eq!(st_pt.dirty_pages[1], 0x0a80_2000);
+            }
         }
     }
 }

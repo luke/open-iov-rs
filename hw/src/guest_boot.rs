@@ -523,6 +523,12 @@ impl GuestBar0Model {
         self.mmu_invalidate_pdb
     }
 
+    /// Last `MMU_INVALIDATE_UPPER_PDB` register value written by the guest.
+    #[must_use]
+    pub fn last_invalidate_upper_pdb(&self) -> u32 {
+        self.mmu_invalidate_upper_pdb
+    }
+
     /// Advance `BooterDone` -> `QueueReady` once the host has parsed the guest
     /// RPC queues and posted `GSP_INIT_DONE`.
     pub fn mark_queue_ready(&mut self) {
@@ -1398,6 +1404,19 @@ mod tests {
         assert_ne!(
             mmio.model.mmio_read32(REG_GSP_RISCV_CPUCTL, 0) & RISCV_CPUCTL_HALTED_BIT,
             0
+        );
+    }
+
+    #[test]
+    fn mmu_invalidate_tracks_pdb_and_upper_pdb() {
+        let mut m = GuestBar0Model::new(4u64 << 30);
+        assert_eq!(m.mmio_write32(REG_MMU_INVALIDATE_PDB, 0x1234_5672), GuestTrapAction::None);
+        assert_eq!(m.mmio_write32(REG_MMU_INVALIDATE_UPPER_PDB, 0x000a_bcde), GuestTrapAction::None);
+        assert_eq!(m.last_invalidate_pdb(), 0x1234_5672);
+        assert_eq!(m.last_invalidate_upper_pdb(), 0x000a_bcde);
+        assert_eq!(
+            m.mmio_write32(REG_MMU_INVALIDATE, 0x8000_0001),
+            GuestTrapAction::MmuInvalidate
         );
     }
 }

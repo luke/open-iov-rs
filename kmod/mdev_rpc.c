@@ -612,7 +612,7 @@ static void mdev_patch_work_tok_notif_locked(struct vgpu_rs_mdev *m,
 		mdev_patch_work_tok_notif_slot_locked(m, ch, ch->work_tok_notif_idx);
 }
 
-static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
+static bool mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 					    struct vgpu_guest_chan *ch,
 					    u32 host_hc, bool force_requery)
 {
@@ -627,7 +627,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 
 	if (!ch || !ch->active || (ch->token_bound && !force_requery) ||
 	    (!force_requery && ch->token_query_failed))
-		return;
+		return false;
 
 	memset(req, 0, sizeof(req));
 	put_unaligned_le32(host_hc, req + 0);
@@ -667,7 +667,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 		if (mdev_is_v3(m) && (host_tok & 0xff80f000u) != 0x40000000u) {
 			if (host_tok >= 4096u ||
 			    !mdev_gb202_eng_to_runlist(ch->eng_type, ch->has_gr_obj, &raw_rl))
-				return;
+				return false;
 			host_tok = 0x40000000u | (raw_rl << 16) | (host_tok & 0xfffu);
 			need_rl_policy = true;
 		}
@@ -683,7 +683,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			mutex_unlock(&m->map_lock);
 			if (lrc == VGPU_OK && live_host == host_tok) {
 				mdev_patch_work_tok_notif_locked(m, ch);
-				return;
+				return true;
 			}
 		}
 		if (need_rl_policy &&
@@ -694,7 +694,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			    ch->has_gr_obj ? 1u : 0u,
 			    ch->is_nvdec_chan ? 1u : 0u,
 			    ch->is_nvenc_chan ? 1u : 0u) == 0u)
-			return;
+			return false;
 
 		old_gtok = ch->guest_token;
 		old_htok = ch->work_token;
@@ -715,6 +715,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 				ch->guest_token = 0u;
 				ch->work_token = 0u;
 				ch->token_bound = false;
+				ch->token_engine_bound = false;
 			}
 		}
 		mutex_unlock(&m->map_lock);
@@ -724,9 +725,11 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			ch->token_bound = true;
 			ch->token_query_failed = false;
 			mdev_patch_work_tok_notif_locked(m, ch);
+			return true;
 		} else {
 			pr_warn("vgpu_rs[vm%u]: TokenMap insert FAILED ho=0x%x guest=0x%x host=0x%x rc=%d\n",
 				m->vm_id, ch->ho, guest_tok, host_tok, irc);
+			return false;
 		}
 	} else if (!mdev_is_v3(m) &&
 		   m->parent->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
@@ -752,6 +755,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			ch->token_query_failed = false;
 			mdev_patch_work_tok_notif_locked(m, ch);
 		}
+		return false;
 	} else if (rc == VGPU_OK && rpc_res == 0u && rsp_len >= 16u &&
 		   get_unaligned_le32(rsp + 12) == 0x40u) {
 		/* NV_ERR_INVALID_OBJECT_HANDLE (0x40): channel handle is not queryable
@@ -759,19 +763,20 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 		 * schedule or engine-object allocation triggers an explicit force retry. */
 		ch->token_query_failed = true;
 	}
+	return false;
 }
 
 static void mdev_query_and_bind_token(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				      u32 host_hc)
 {
-	mdev_query_and_bind_token_force(m, ch, host_hc, false);
+	(void)mdev_query_and_bind_token_force(m, ch, host_hc, false);
 }
 
 void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m, bool force_retry)
 {
 	bool is_v3 = mdev_is_v3(m);
 	u32 k;
-	for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
+	for (k = 0; k < m->chan_hi_water; k++) {
 		u32 rl = is_v3 ? ((m->chans[k].work_token >> 16) & 0x7fu)
 			       : (m->chans[k].work_token >> 16);
 		if (!m->chans[k].active)
@@ -779,10 +784,13 @@ void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m, bool force_retry)
 		if (force_retry)
 			m->chans[k].token_query_failed = false;
 		if ((!m->chans[k].token_bound && (force_retry || !m->chans[k].token_query_failed)) ||
-		    (m->chans[k].token_bound && rl == 0u)) {
+		    (force_retry && m->chans[k].token_bound && rl == 0u && !m->chans[k].token_engine_bound)) {
 			u32 hhc = mdev_remap_handle_in(m, m->chans[k].hc);
-			mdev_query_and_bind_token_force(m, &m->chans[k], hhc,
-							force_retry || m->chans[k].token_bound);
+			bool was_bound = m->chans[k].token_bound;
+			bool ok = mdev_query_and_bind_token_force(m, &m->chans[k], hhc,
+								  force_retry || was_bound);
+			if (force_retry && was_bound && ok)
+				m->chans[k].token_engine_bound = true;
 		}
 	}
 }
@@ -943,6 +951,41 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		mutex_unlock(&m->pin_lock);
 	}
 	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
+	{
+		bool may_mutate_ramin = false;
+
+		if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_FREE ||
+		    fn_num == RPC_FN_DUP_OBJECT ||
+		    fn_num == RPC_FN_SET_PAGE_DIR ||
+		    fn_num == RPC_FN_UNSET_PAGE_DIR) {
+			may_mutate_ramin = true;
+		} else if (fn_num == RPC_FN_GSP_RM_CONTROL && tx_len >= 12u) {
+			u32 cmd = get_unaligned_le32(tx + 8u);
+			u32 cls = cmd >> 16;
+			u32 cat = (cmd >> 8) & 0xffu;
+
+			if (cls == 0xa06cu || cls == 0xa06fu || cls == 0xc56fu ||
+			    cls == 0xc76fu || cls == 0xc86fu || cls == 0xc96fu ||
+			    cls == 0x90f1u || cls == 0x208fu || cls == 0x0080u ||
+			    (cls == 0x2080u && (cat == 0x11u || cat == 0x12u)))
+				may_mutate_ramin = true;
+		}
+		if (may_mutate_ramin) {
+			unsigned long pflags;
+			u32 ck;
+
+			/* Forwarded channel/TSG/VAS/FIFO/GR RPCs may rewrite VRAM RAMIN
+			 * +0x200 or SC_PDB(0..63); shadow/hw_inst channels are always
+			 * verified directly in host RAM on every sync. */
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			for (ck = 0; ck < m->chan_hi_water; ck++) {
+				if (m->chans[ck].active)
+					m->chans[ck].inst_verify_gen++;
+			}
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			atomic_set(&m->pt_vram_dirty, 1);
+		}
+	}
 	if (rc != VGPU_OK) {
 		/* Pre-enqueue rejections (quarantined transport, device gone, invalid args)
 		 * never touch the GSP command ring; mark unsubmitted so bounce rollback runs. */
@@ -1563,6 +1606,8 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				ch->is_nvenc_chan = true;
 			}
 			ch->ce_guard_rejected = false;
+			ch->inst_verify_gen = 1u;
+			ch->inst_verified_gen = 0u;
 			ch->active = true;
 			if (k + 1u > m->chan_hi_water)
 				m->chan_hi_water = k + 1u;
@@ -1580,7 +1625,7 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 					struct vgpu_guest_chan *s = &m->chans[si];
 					if (s != ch && s->active &&
 					    s->hc == ch->hc && s->hp == ch->hp)
-						s->mirror_installed = false;
+						s->inst_verify_gen++;
 				}
 			}
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -1695,7 +1740,15 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 		    akind == VGPU_ALLOC_KIND_ENGINE_GR ||
 		    akind == VGPU_ALLOC_KIND_ENGINE_NVDEC ||
 		    akind == VGPU_ALLOC_KIND_ENGINE_NVENC) {
-			mdev_query_and_bind_token_force(m, &m->chans[ck], host_hc, true);
+			unsigned long pflags;
+
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			m->chans[ck].inst_verify_gen++;
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			atomic_set(&m->pt_vram_dirty, 1);
+			m->chans[ck].token_engine_bound = false;
+			if (mdev_query_and_bind_token_force(m, &m->chans[ck], host_hc, true))
+				m->chans[ck].token_engine_bound = true;
 		}
 		break;
 	}
@@ -1919,6 +1972,7 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 		nodes[k] = nd;
 	}
 	if (ok) {
+		bool any_multi = false;
 		for (k = 0; k < cnt; k++) {
 			struct vgpu_pt_node *nd = nodes[k];
 
@@ -1929,10 +1983,13 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 			nd->hash_valid = false;
 			nd->reserved_slot = -1;
 			nd->reserved_slot_host_owned = false;
-			mdev_propagate_child_dirty(nd);
+			if (mdev_propagate_child_dirty(nd))
+				any_multi = true;
 			levels[k].pa = (u64)nd->dma;
 			levels[k].ap = 4u; /* GMMU_APERTURE_SYS_COH */
 		}
+		if (any_multi)
+			mdev_broadcast_dir_dirty_locked(m);
 		m->vas_fast_epoch++;
 		WRITE_ONCE(m->pt_mirror_gen, m->pt_mirror_gen + 1ULL);
 		for (k = 0; k + 1u < cnt; k++) {
@@ -2280,6 +2337,7 @@ static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
 							   guest_tok, &live_host);
 				mutex_unlock(&m->map_lock);
 				if (lrc == VGPU_OK && live_host == host_tok) {
+					ch->token_engine_bound = true;
 					mdev_patch_work_tok_notif_locked(m, ch);
 					bound = true;
 					break;
@@ -2315,6 +2373,7 @@ static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
 					ch->guest_token = 0u;
 					ch->work_token = 0u;
 					ch->token_bound = false;
+					ch->token_engine_bound = false;
 				}
 			}
 			mutex_unlock(&m->map_lock);
@@ -2322,6 +2381,7 @@ static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
 				ch->guest_token = guest_tok;
 				ch->work_token = host_tok;
 				ch->token_bound = true;
+				ch->token_engine_bound = true;
 				ch->token_query_failed = false;
 				mdev_patch_work_tok_notif_locked(m, ch);
 				bound = true;
@@ -2734,6 +2794,7 @@ static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc,
 		put_unaligned_le32(new_hi, ch->guest_pdb + 4);
 		ch->guest_pdb_valid = true;
 		ch->mirror_installed = false;
+		ch->inst_verify_gen++;
 		ch->pdb_unset = false;
 		ch->mirror_pd3_dma = 0;
 		ch->pdb_epoch++;
@@ -2769,6 +2830,7 @@ static void mdev_rpc_unset_pd_commit_cb(void *vctx, uint32_t hc, uint32_t hvas)
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		ch->guest_pdb_valid = false;
 		ch->mirror_installed = false;
+		ch->inst_verify_gen++;
 		ch->pdb_unset = true;
 		memset(ch->guest_pdb, 0, sizeof(ch->guest_pdb));
 		ch->mirror_pd3_dma = 0;

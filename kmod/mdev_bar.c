@@ -650,6 +650,11 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 				bool ce_did_phys = false;
 				bool ce_pre_copied = false;
 				bool ce_unapplied_pt = false;
+				if (ch->shadow) {
+					pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED shadowed channel tok=0x%x in legacy doorbell path\n",
+							    m->vm_id, host_tok);
+					break;
+				}
 				if (!ch->mirror_installed ||
 				    ch->submit.lifecycle != VGPU_CHAN_LC_ACTIVE ||
 				    ch->pending_submit_seq != 0ULL) {
@@ -718,7 +723,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 					if (ce_pre_copied ||
 					    m->mmu_flush_pending ||
 					    m->ce_reconcile_pending != 0u ||
-					    ch->submit.mirror_epoch < m->mirror_epoch) {
+					    ch->submit.mirror_epoch < m->mirror_epoch ||
+					    mdev_chan_needs_inst_verify(m, ch)) {
 						/* Reserve unique pending transaction owner + pin unmap generation
 						 * before dropping chan_lock (Astra R2/R3 #10 & R9 #8). */
 						pre_ticket.incarnation = ch->submit.incarnation;
@@ -746,6 +752,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 						 * BEFORE advancing Rust commit_doorbell (Astra R3 #10 & R8 #8). */
 						if (!vm_blocked &&
 						    m->ce_reconcile_pending == 0u &&
+						    mdev_chan_pdb_ready_for_submit(m, ch) &&
 						    ch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
 						    ch->submit.incarnation == tk.incarnation &&
 						    tk.seq > ch->submit.last_committed_seq &&
@@ -856,7 +863,8 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 				sp->chan_incarnation = pre_ticket.incarnation;
 				list_move_tail(&sp->lnode, &m->ce_pre_overlays);
 				while (pg <= last_pg) {
-					mdev_mark_pt_page_dirty(m, pg);
+					mdev_mark_pt_page_overlay_locked(m, pg,
+									 mdev_pt_range_cl_mask(pg, g_lo, sp->len));
 					if (pg > last_pg - 0x1000ULL)
 						break;
 					pg += 0x1000ULL;
@@ -871,10 +879,28 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		pre_rc = mdev_sync_all_vas(m);
 
 		mutex_lock(&m->chan_lock);
-		if (pre_rc == 0 && m->mmu_flush_pending) {
-			mutex_unlock(&m->chan_lock);
-			pre_rc = mdev_sync_all_vas(m);
-			mutex_lock(&m->chan_lock);
+		{
+			u32 ps_try;
+			for (ps_try = 0; ps_try < 3u && pre_rc == 0; ps_try++) {
+				bool need_resync = m->mmu_flush_pending;
+				if (!need_resync && ring_db && pre_sync_ci < ARRAY_SIZE(m->chans)) {
+					struct vgpu_guest_chan *pch = &m->chans[pre_sync_ci];
+					bool owns = (pch->active &&
+						     pch->submit.incarnation == pre_ticket.incarnation &&
+						     pch->pending_submit_seq == pre_ticket.seq);
+					bool canceled = pch->pending_submit_canceled ||
+							(m->dma_unmap_gen != pre_dma_gen);
+					if (owns && !canceled &&
+					    (pch->submit.mirror_epoch < m->mirror_epoch ||
+					     mdev_chan_needs_inst_verify(m, pch)))
+						need_resync = true;
+				}
+				if (!need_resync)
+					break;
+				mutex_unlock(&m->chan_lock);
+				pre_rc = mdev_sync_all_vas(m);
+				mutex_lock(&m->chan_lock);
+			}
 		}
 		if (ring_db && pre_sync_ci < ARRAY_SIZE(m->chans)) {
 			struct vgpu_guest_chan *pch = &m->chans[pre_sync_ci];
@@ -893,6 +919,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			if (owns_pending && !canceled && !vm_blocked && pre_rc == 0 &&
 			    !m->mmu_flush_pending &&
 			    m->ce_reconcile_pending == 0u &&
+			    mdev_chan_pdb_ready_for_submit(m, pch) &&
 			    pch->token_bound &&
 			    pch->work_token == host_tok &&
 			    pch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
@@ -1044,11 +1071,19 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 				bool unapp = ch->ce_dirty_unapplied_pt || wait_ce_unapplied_pt;
 				u64 owned_ov = ch->ce_dirty_overlay_seq;
 				if (!fully_done) {
+					if (ch->ce_large_cnt > 0u) {
+						ch->ce_dirty_full = true;
+						ch->ce_dirty_unapplied_pt = true;
+						ch->ce_dirty_bar = true;
+						unapp = true;
+						ch->ce_large_cnt = 0u;
+					}
 					if (ch->ce_dirty_full) {
 						mdev_mark_pt_full_resync(m);
 					} else {
 						for (j = 0; j < ch->ce_dirty_cnt; j++)
-							mdev_mark_pt_page_dirty(m, ch->ce_dirty_pages[j]);
+							mdev_mark_pt_page_dirty_mask(m, ch->ce_dirty_pages[j],
+										     ch->ce_dirty_masks[j]);
 					}
 					if (wait_sem_required && !wait_sem_valid) {
 						/* Unresolved semaphore VA: retain channel dirty armed rather
@@ -1089,6 +1124,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 						ch->ce_dirty_bar = false;
 						ch->ce_dirty_full = false;
 						ch->ce_dirty_cnt = 0u;
+						ch->ce_large_cnt = 0u;
 					}
 				}
 			}
@@ -1140,24 +1176,30 @@ static void mdev_handle_doorbell_gen(struct vgpu_rs_mdev *m, u32 off, u32 guest_
 	mutex_unlock(&m->map_lock);
 
 	{
-		int vas_rc = (tlk_rc == VGPU_OK)
-			? mdev_sync_vas_for_doorbell(m, host_tok)
-			: mdev_sync_all_vas(m);
+		bool is_shadow = false;
+		bool know_shadow = false;
+		int vas_rc;
+
+		if (tlk_rc == VGPU_OK) {
+			vas_rc = mdev_sync_vas_for_doorbell(m, host_tok, &is_shadow, &know_shadow);
+		} else {
+			vas_rc = mdev_sync_all_vas(m);
+		}
 		if (vas_rc != 0) {
 			pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (VAS sync/MMU flush failed rc=%d)\n",
 					   m->vm_id, guest_tok, vas_rc);
 			goto doorbell_out;
 		}
-	}
 
-	if (tlk_rc != VGPU_OK)
-		tlk_rc = mdev_bind_doorbell_token(m, guest_tok, &host_tok);
+		if (tlk_rc != VGPU_OK) {
+			tlk_rc = mdev_bind_doorbell_token(m, guest_tok, &host_tok);
+			know_shadow = false;
+		}
 
-	if (tlk_rc == VGPU_OK && mdev_is_shadow_token(m, host_tok)) {
-		mdev_handle_shadow_ce_doorbell(m, host_tok, false, 0u, 0ULL, 0ULL);
-	} else if (tlk_rc == VGPU_OK) {
+		if (tlk_rc == VGPU_OK && (know_shadow ? is_shadow : mdev_is_shadow_token(m, host_tok))) {
+			mdev_handle_shadow_ce_doorbell(m, host_tok, false, 0u, 0ULL, 0ULL);
+		} else if (tlk_rc == VGPU_OK) {
 		u32 sib_toks[8];
-		bool sib_need_sync[8];
 		u32 sib_cnt = 0u;
 
 		mdev_handle_legacy_doorbell(m, host_tok);
@@ -1167,23 +1209,14 @@ static void mdev_handle_doorbell_gen(struct vgpu_rs_mdev *m, u32 off, u32 guest_
 		 * whose guest GP_PUT advanced through the same Verus-gated legacy path. */
 		if (mdev_is_v3(m)) {
 			u32 ci, hp_match = 0u, hc_match = 0u;
-			u8 rung_pdb[8] = { 0 };
-			bool rung_pdb_valid = false;
 
 			mutex_lock(&m->chan_lock);
 			for (ci = 0; ci < m->chan_hi_water; ci++) {
 				struct vgpu_guest_chan *c = &m->chans[ci];
 				if (c->active && c->token_bound && c->work_token == host_tok &&
 				    c->hp != c->h_dev) {
-					unsigned long pflags;
-
 					hp_match = c->hp;
 					hc_match = c->hc;
-					spin_lock_irqsave(&m->pdb_lock, pflags);
-					rung_pdb_valid = c->guest_pdb_valid;
-					if (rung_pdb_valid)
-						memcpy(rung_pdb, c->guest_pdb, sizeof(rung_pdb));
-					spin_unlock_irqrestore(&m->pdb_lock, pflags);
 					break;
 				}
 			}
@@ -1204,28 +1237,17 @@ static void mdev_handle_doorbell_gen(struct vgpu_rs_mdev *m, u32 off, u32 guest_
 					if (mdev_guest_mem_rw(m, uaddr + 0x8cu,
 							      s->userd_is_sys, &cur_put, 4, false) == 0 &&
 					    cur_put != s->last_gp_put) {
-						unsigned long pflags;
-						bool same_pdb;
-
-						spin_lock_irqsave(&m->pdb_lock, pflags);
-						same_pdb = rung_pdb_valid && s->guest_pdb_valid &&
-							(memcmp(s->guest_pdb, rung_pdb, sizeof(rung_pdb)) == 0);
-						spin_unlock_irqrestore(&m->pdb_lock, pflags);
-						sib_toks[sib_cnt] = s->work_token;
-						sib_need_sync[sib_cnt] = !same_pdb;
-						sib_cnt++;
+						sib_toks[sib_cnt++] = s->work_token;
 					}
 				}
 			}
 			mutex_unlock(&m->chan_lock);
 			for (ci = 0; ci < sib_cnt; ci++) {
-				if (sib_need_sync[ci]) {
-					int sib_vas_rc = mdev_sync_vas_for_doorbell(m, sib_toks[ci]);
-					if (sib_vas_rc != 0) {
-						pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED SIBLING DOORBELL tok=0x%x (VAS sync/MMU flush failed rc=%d)\n",
-								   m->vm_id, sib_toks[ci], sib_vas_rc);
-						continue;
-					}
+				int sib_vas_rc = mdev_sync_vas_for_doorbell(m, sib_toks[ci], NULL, NULL);
+				if (sib_vas_rc != 0) {
+					pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED SIBLING DOORBELL tok=0x%x (VAS sync/MMU flush failed rc=%d)\n",
+							   m->vm_id, sib_toks[ci], sib_vas_rc);
+					continue;
 				}
 				mdev_handle_legacy_doorbell(m, sib_toks[ci]);
 			}
@@ -1236,6 +1258,7 @@ static void mdev_handle_doorbell_gen(struct vgpu_rs_mdev *m, u32 off, u32 guest_
 				    m->vm_id, off, guest_tok);
 		if (unmap_dump++ == 0u)
 			mdev_dump_active_chans(m);
+	}
 	}
 	{
 		u64 db_now_ns = ktime_get_ns();
@@ -1358,9 +1381,28 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			/* Join the same admission/drain barrier as doorbells so teardown
 			 * cannot race BAR1/VAS hardware sync (Astra R5 #4, R11 #10). */
 			if (mdev_doorbell_enter(m)) {
-				(void)mdev_sync_bar1_hw(m);
-				mdev_mark_bar1_mapped_pts_dirty(m);
-				(void)mdev_sync_all_vas(m);
+				u32 pdb_lo = (u32)act.arg_u64;
+				u32 pdb_hi = (u32)(act.arg_u64 >> 32);
+				u32 trig = act.arg_u32;
+				bool all_pdb = ((trig & 0x2u) != 0u);
+				bool inv_sys = ((pdb_lo & 0x2u) != 0u);
+				u64 inv_pa = (((u64)(pdb_hi & 0xfffffu)) << 40) |
+					     (((u64)(pdb_lo & ~0xfu)) << 8);
+
+				atomic_inc(&m->bar_tlb_gen);
+				if (mdev_bar1_needs_sync(m) || READ_ONCE(m->bar1_has_sys_pt) ||
+				    smp_load_acquire(&m->bar1_has_pt_overlap) ||
+				    smp_load_acquire(&m->bar1_has_bar_pt_overlap))
+					(void)mdev_sync_bar1_hw(m);
+				if (all_pdb || inv_pa == 0ULL) {
+					atomic_inc(&m->va_tlb_gen);
+					mdev_mark_bar1_mapped_pts_dirty(m);
+					(void)mdev_sync_all_vas(m);
+				} else {
+					(void)mdev_sync_vas_for_invalidate(m, inv_pa, inv_sys);
+				}
+				if (mdev_bar1_needs_sync(m))
+					(void)mdev_sync_bar1_hw(m);
 				mdev_doorbell_exit(m);
 			}
 			break;

@@ -5,6 +5,10 @@
 
 #include "vgpu_rs_mdev_internal.h"
 
+static void mdev_mark_bar1_mapped_pts_dirty_locked(struct vgpu_rs_mdev *m,
+						   bool update_overlap_cache);
+static bool mdev_pa_in_bar1_mapped_locked(const struct vgpu_rs_mdev *m, u64 pa);
+
 /* -------------------------------------------------------------------------
  * Verus-verified GA102 GMMU v2 5-level VAS mirror (guest PDB -> host DMA PDB)
  * ------------------------------------------------------------------------- */
@@ -124,8 +128,6 @@ static void mdev_meta_pin_release(struct vgpu_rs_mdev *m, u64 gpa)
 	mutex_unlock(&m->pin_lock);
 }
 
-static bool mdev_pa_in_bar1_mapped_locked(const struct vgpu_rs_mdev *m, u64 pa);
-
 struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 						 u64 guest_pa, bool guest_sys, u8 level)
 {
@@ -176,6 +178,7 @@ struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 	node->cpu = cpu;
 	node->dma = dma;
 	node->gcopy = !guest_sys ? kmalloc(level == 5 ? 256u : 4096u, GFP_KERNEL) : NULL;
+	node->dirty_cl_mask = ~0ULL;
 	node->gcopy_valid = false;
 	node->dirty = true;
 	node->child_dirty = true;
@@ -198,30 +201,41 @@ struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 	return node;
 }
 
-void mdev_mark_pt_page_dirty(struct vgpu_rs_mdev *m, u64 pg)
+void mdev_mark_pt_page_dirty_mask(struct vgpu_rs_mdev *m, u64 pg, u64 cl_mask)
 {
 	unsigned long flags;
 	u32 i;
 
+	if (cl_mask == 0ULL)
+		cl_mask = ~0ULL;
 	spin_lock_irqsave(&m->dirty_pt_lock, flags);
 	if (!m->pt_full_resync) {
 		bool found = false;
 		for (i = 0; i < m->dirty_pt_cnt; i++) {
 			if (m->dirty_pt_pages[i] == pg) {
+				m->dirty_pt_masks[i] |= cl_mask;
 				found = true;
 				break;
 			}
 		}
 		if (!found) {
-			if (m->dirty_pt_cnt < ARRAY_SIZE(m->dirty_pt_pages))
-				m->dirty_pt_pages[m->dirty_pt_cnt++] = pg;
-			else
+			if (m->dirty_pt_cnt < ARRAY_SIZE(m->dirty_pt_pages)) {
+				m->dirty_pt_pages[m->dirty_pt_cnt] = pg;
+				m->dirty_pt_masks[m->dirty_pt_cnt] = cl_mask;
+				m->dirty_pt_cnt++;
+			} else {
 				m->pt_full_resync = true;
+			}
 		}
 	}
 	spin_unlock_irqrestore(&m->dirty_pt_lock, flags);
 	atomic_inc(&m->va_tlb_gen);
 	atomic_set(&m->pt_vram_dirty, 1);
+}
+
+void mdev_mark_pt_page_dirty(struct vgpu_rs_mdev *m, u64 pg)
+{
+	mdev_mark_pt_page_dirty_mask(m, pg, ~0ULL);
 }
 
 void mdev_mark_pt_full_resync(struct vgpu_rs_mdev *m)
@@ -235,6 +249,38 @@ void mdev_mark_pt_full_resync(struct vgpu_rs_mdev *m)
 	atomic_inc(&m->va_tlb_gen);
 	atomic_inc(&m->bar_tlb_gen);
 	atomic_set(&m->pt_vram_dirty, 1);
+}
+
+void mdev_note_bar_pt_page(struct vgpu_rs_mdev *m, u64 pa)
+{
+	unsigned long flags;
+	u64 pg = pa & ~0xfffULL;
+	u32 i;
+
+	spin_lock_irqsave(&m->va_tlb_lock, flags);
+	if (!m->bar_pt_overflow) {
+		for (i = 0; i < m->bar_pt_cnt; i++) {
+			if (m->bar_pt_pages[i] == pg) {
+				spin_unlock_irqrestore(&m->va_tlb_lock, flags);
+				return;
+			}
+		}
+		if (m->bar_pt_cnt < ARRAY_SIZE(m->bar_pt_pages))
+			m->bar_pt_pages[m->bar_pt_cnt++] = pg;
+		else
+			m->bar_pt_overflow = true;
+	}
+	spin_unlock_irqrestore(&m->va_tlb_lock, flags);
+}
+
+void mdev_reset_bar_pt_pages(struct vgpu_rs_mdev *m)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->va_tlb_lock, flags);
+	m->bar_pt_cnt = 0u;
+	m->bar_pt_overflow = false;
+	spin_unlock_irqrestore(&m->va_tlb_lock, flags);
 }
 
 bool mdev_propagate_child_dirty(struct vgpu_pt_node *node)
@@ -253,6 +299,56 @@ bool mdev_propagate_child_dirty(struct vgpu_pt_node *node)
 	return saw_multi;
 }
 
+/* Broadcast child_dirty across ALL directory levels (including V2 root level 3
+ * and V3 root level 6) whenever a multi-parent PT node is dirtied (Astra H3). */
+void mdev_broadcast_dir_dirty_locked(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_pt_node *node;
+	bool is_v3 = mdev_is_v3(m);
+
+	lockdep_assert_held(&m->pt_lock);
+	list_for_each_entry(node, &m->pt_list, lnode) {
+		u8 lvl = node->level & 0x7fu;
+		if (lvl <= 3u || (is_v3 && lvl == 6u))
+			node->child_dirty = true;
+	}
+}
+
+/* Mark cached VID PT/PT_BIG nodes covered by an attached host-RAM CE pre-copy
+ * overlay dirty so pre-sync revisits them and applies the overlay onto cached
+ * gcopy without forcing a redundant PRAMIN VRAM read or breaking OR-merged
+ * cacheline masks for packed 256 B PT_BIG tables (Astra H4). */
+void mdev_mark_pt_page_overlay_locked(struct vgpu_rs_mdev *m, u64 pg, u64 cl_mask)
+{
+	struct vgpu_pt_node *node;
+	bool any_multi = false;
+
+	lockdep_assert_held(&m->pt_lock);
+	if (cl_mask == 0ULL)
+		return;
+	list_for_each_entry(node, &m->pt_list, lnode) {
+		if (node->guest_sys || (node->guest_pa & 1ULL) != 0ULL)
+			continue;
+		if ((node->guest_pa & ~0xfffULL) != pg)
+			continue;
+		if ((node->level & 0x7fu) == 5u) {
+			u32 shift = (u32)((node->guest_pa & 0xfffULL) >> 6);
+			u64 sub_mask = (cl_mask == ~0ULL)
+				? ~0ULL
+				: ((cl_mask >> shift) & 0xfULL);
+			if (sub_mask == 0ULL)
+				continue;
+		}
+		node->dirty = true;
+		if (mdev_propagate_child_dirty(node))
+			any_multi = true;
+	}
+	if (any_multi)
+		mdev_broadcast_dir_dirty_locked(m);
+	atomic_inc(&m->va_tlb_gen);
+	atomic_set(&m->pt_vram_dirty, 1);
+}
+
 /* Mark all cached PT/PD nodes dirty while preserving FNV-1a hashes so full
  * resyncs re-read every guest PT page and skip unchanged host rewrites/pins. */
 static void mdev_mark_all_pt_nodes_dirty_locked(struct vgpu_rs_mdev *m)
@@ -263,6 +359,7 @@ static void mdev_mark_all_pt_nodes_dirty_locked(struct vgpu_rs_mdev *m)
 	m->vas_fast_epoch++;
 	list_for_each_entry(node, &m->pt_list, lnode) {
 		node->dirty = true;
+		node->dirty_cl_mask = ~0ULL;
 		node->child_dirty = true;
 		node->vas_clean = false;
 	}
@@ -277,6 +374,7 @@ static void mdev_invalidate_all_pt_nodes_locked(struct vgpu_rs_mdev *m)
 	m->vas_fast_epoch++;
 	list_for_each_entry(node, &m->pt_list, lnode) {
 		node->dirty = true;
+		node->dirty_cl_mask = ~0ULL;
 		node->child_dirty = true;
 		node->hash_valid = false;
 		node->vas_clean = false;
@@ -297,6 +395,7 @@ static void mdev_drain_dirty_pt_pages(struct vgpu_rs_mdev *m)
 	if (!full && m->dirty_pt_cnt > 0) {
 		cnt = m->dirty_pt_cnt;
 		memcpy(m->drain_pt_pages, m->dirty_pt_pages, cnt * sizeof(u64));
+		memcpy(m->drain_pt_masks, m->dirty_pt_masks, cnt * sizeof(u64));
 	}
 	m->dirty_pt_cnt = 0;
 	spin_unlock_irqrestore(&m->dirty_pt_lock, flags);
@@ -310,46 +409,62 @@ static void mdev_drain_dirty_pt_pages(struct vgpu_rs_mdev *m)
 		bool any_multi = false;
 		for (i = 0; i < cnt; i++) {
 			u64 pg = m->drain_pt_pages[i];
+			u64 pg_mask = m->drain_pt_masks[i];
 			/* A 4 KiB VRAM page may hold a 4 KiB PT/PD or up to sixteen 256 B PT_BIG tables. */
 			list_for_each_entry(node, &m->pt_list, lnode) {
 				if (!node->guest_sys && (node->guest_pa & ~0xfffULL) == pg) {
+					u64 sub_mask;
+					if ((node->level & 0x7fu) == 5u) {
+						u32 shift = (u32)((node->guest_pa & 0xfffULL) >> 6);
+						sub_mask = (pg_mask == ~0ULL)
+							? ~0ULL
+							: ((pg_mask >> shift) & 0xfULL);
+						if (sub_mask == 0ULL)
+							continue;
+					} else {
+						sub_mask = pg_mask;
+					}
 					node->dirty = true;
+					node->dirty_cl_mask |= sub_mask;
 					if (mdev_propagate_child_dirty(node))
 						any_multi = true;
 				}
 			}
 		}
-		if (any_multi) {
-			u8 max_dir_lvl = mdev_is_v3(m) ? 3u : 2u;
-			list_for_each_entry(node, &m->pt_list, lnode) {
-				u8 lvl = node->level & 0x7fu;
-				if (lvl <= max_dir_lvl || (mdev_is_v3(m) && lvl == 6u))
-					node->child_dirty = true;
-			}
-		}
+		if (any_multi)
+			mdev_broadcast_dir_dirty_locked(m);
 	}
 }
 
 /* Deleted: mdev_read_pt_cached replaced by zero-kmalloc mdev_vas_read_guest_cb. */
 
-static bool mdev_pt_reverse_dma(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level,
-				u64 *out_guest_pa, bool *out_guest_sys)
+static bool mdev_pt_reverse_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level,
+				       u64 *out_guest_pa, bool *out_guest_sys)
 {
 	u8 glvl = level & 0x7fu;
 	u32 bkt = mdev_pt_dma_hash(dma_pa, glvl);
 	struct vgpu_pt_node *node;
 
-	mutex_lock(&m->pt_lock);
+	lockdep_assert_held(&m->pt_lock);
 	hlist_for_each_entry(node, &m->pt_dma_ht[bkt], dma_hnode) {
 		if ((u64)node->dma == dma_pa && (node->level & 0x7fu) == glvl) {
 			*out_guest_pa = node->guest_pa;
 			*out_guest_sys = node->guest_sys;
-			mutex_unlock(&m->pt_lock);
 			return true;
 		}
 	}
-	mutex_unlock(&m->pt_lock);
 	return false;
+}
+
+static bool mdev_pt_reverse_dma(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level,
+				u64 *out_guest_pa, bool *out_guest_sys)
+{
+	bool found;
+
+	mutex_lock(&m->pt_lock);
+	found = mdev_pt_reverse_dma_locked(m, dma_pa, level, out_guest_pa, out_guest_sys);
+	mutex_unlock(&m->pt_lock);
+	return found;
 }
 
 struct vgpu_pt_node *mdev_pt_find_node_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level)
@@ -570,15 +685,25 @@ int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 		m->vas_fast_epoch++;
 		wmb();
 	}
-	/* Also invalidate Phase C BAR1 HW PT cache so any pre-existing EPT BAR1 mapping
-	 * overlapping this channel's inst_base is immediately revoked (Astra C1). */
-	memset(m->bar1_pt_hash, 0, sizeof(m->bar1_pt_hash));
-	mdev_bar1_mark_dirty(m);
-	mutex_unlock(&m->pt_lock);
-	if (mdev_bar1_is_synced(m)) {
-		int brc = mdev_sync_bar1_hw(m);
-		if (brc != 0)
-			rc = brc;
+	/* Also invalidate Phase C BAR1 HW PT cache if BAR1 is dirty, uses SYSMEM PTs,
+	 * or currently maps inst_base so any pre-existing EPT BAR1 mapping overlapping
+	 * this channel's inst_base is immediately revoked (Astra C1). */
+	{
+		bool bar1_sync_needed = mdev_bar1_needs_sync(m) ||
+					READ_ONCE(m->bar1_has_sys_pt) ||
+					(m->bar1_has_mapped_vram &&
+					 mdev_pa_in_bar1_mapped_locked(m, inst_base & ~0xfffULL));
+
+		if (bar1_sync_needed) {
+			memset(m->bar1_pt_hash, 0, sizeof(m->bar1_pt_hash));
+			mdev_bar1_mark_dirty(m);
+		}
+		mutex_unlock(&m->pt_lock);
+		if (bar1_sync_needed && mdev_bar1_is_synced(m)) {
+			int brc = mdev_sync_bar1_hw(m);
+			if (brc != 0)
+				rc = brc;
+		}
 	}
 	if (changed) {
 		int frc = mdev_flush_phys_mmu(m->parent);
@@ -656,19 +781,15 @@ void mdev_invalidate_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 				any_multi = true;
 		}
 	}
-	if (any_multi) {
-		u8 max_dir_lvl = is_v3 ? 3u : 2u;
-		list_for_each_entry(node, &m->pt_list, lnode) {
-			u8 lvl = node->level & 0x7fu;
-			if (lvl <= max_dir_lvl || (is_v3 && lvl == 6u))
-				node->child_dirty = true;
-		}
-	}
+	if (any_multi)
+		mdev_broadcast_dir_dirty_locked(m);
 	if (any) {
 		m->vas_fast_epoch++;
 		atomic_set(&m->pt_vram_dirty, 1);
 	}
 	mutex_unlock(&m->pt_lock);
+	/* Released discrete VRAM instance pages may now be remapped in BAR1 (Astra M4). */
+	mdev_bar1_mark_dirty(m);
 }
 
 /* Snapshot active VID channel inst_base addresses under pdb_lock for Astra C1 checks. */
@@ -734,16 +855,37 @@ static int32_t mdev_vas_acquire_cb(void *ctx, uint64_t guest_pa, uint32_t is_sys
 /* Apply host-exclusive monotonic (live==0 -> valid) CE PT overlays ONLY in host
  * RAM before Verus VAS translation — NEVER writes guest VRAM, and covers ALL
  * 5 GMMU levels including PD3 root snapshots (Astra R4 #8 & R5 #8). */
-static bool mdev_apply_ce_pre_overlays_locked(struct vgpu_rs_mdev *m, u64 guest_pa,
-					      u64 *dst_u64, size_t count_u64)
+static bool mdev_ce_pre_overlay_overlaps_locked(struct vgpu_rs_mdev *m, u64 lo, size_t len)
+{
+	struct vgpu_ce_staged_pre *spre;
+	u64 hi = lo + (u64)len;
+
+	if (list_empty(&m->ce_pre_overlays) || len == 0 || hi < lo)
+		return false;
+	list_for_each_entry(spre, &m->ce_pre_overlays, lnode) {
+		u64 g_lo, g_hi;
+		if (spre->h_pa < m->slice.base)
+			continue;
+		g_lo = spre->h_pa - m->slice.base;
+		if (g_lo >= m->slice.size || spre->len > m->slice.size - g_lo)
+			continue;
+		g_hi = g_lo + (u64)spre->len;
+		if (g_lo < hi && g_hi > lo)
+			return true;
+	}
+	return false;
+}
+
+static u64 mdev_apply_ce_pre_overlays_locked(struct vgpu_rs_mdev *m, u64 guest_pa,
+					     u64 *dst_u64, size_t count_u64)
 {
 	struct vgpu_ce_staged_pre *spre;
 	u64 node_lo = guest_pa;
 	u64 node_hi = node_lo + (u64)(count_u64 * sizeof(u64));
-	bool any_overlaid = false;
+	u64 overlaid_cl_mask = 0ULL;
 
 	if (list_empty(&m->ce_pre_overlays))
-		return false;
+		return 0ULL;
 	list_for_each_entry(spre, &m->ce_pre_overlays, lnode) {
 		u64 g_lo, g_hi, ov_lo, ov_hi, cur;
 		if (spre->h_pa < m->slice.base)
@@ -764,11 +906,11 @@ static bool mdev_apply_ce_pre_overlays_locked(struct vgpu_rs_mdev *m, u64 guest_
 			if (slot < count_u64 && dst_u64[slot] == 0ULL &&
 			    old_w == 0ULL && (new_w & 7ULL) != 0ULL) {
 				dst_u64[slot] = new_w;
-				any_overlaid = true;
+				overlaid_cl_mask |= (1ULL << ((cur - node_lo) >> 6));
 			}
 		}
 	}
-	return any_overlaid;
+	return overlaid_cl_mask;
 }
 
 /* Verus-verified keyed SipHash-2-4 table fingerprint — single source of truth
@@ -949,11 +1091,47 @@ static int32_t mdev_vas_read_guest_cb(void *ctx, uint64_t hdl, uint64_t *dst_u64
 	} else if (node->gcopy) {
 		if (m->vas_rec_root)
 			m->vas_rec_ok = false;
-		if (!node->gcopy_valid || node->dirty) {
+		if (!node->gcopy_valid) {
 			if (mdev_guest_mem_rw(m, node->guest_pa, false, node->gcopy, sz, false))
 				return -EIO;
 			node->gcopy_valid = true;
 			node->dirty = false;
+			node->dirty_cl_mask = 0ULL;
+		} else if (node->dirty) {
+			u64 mask = node->dirty_cl_mask;
+			if (mask == ~0ULL || sz <= 256u) {
+				if (mask != 0ULL &&
+				    mdev_guest_mem_rw(m, node->guest_pa, false, node->gcopy, sz, false))
+					return -EIO;
+			} else if (mask != 0ULL) {
+				u32 cl = 0u;
+				while (mask != 0ULL && cl < 64u) {
+					u32 start, end;
+					u64 off, rlen;
+					if (!(mask & (1ULL << cl))) {
+						cl++;
+						continue;
+					}
+					start = cl;
+					while (cl < 64u && (mask & (1ULL << cl))) {
+						mask &= ~(1ULL << cl);
+						cl++;
+					}
+					end = cl;
+					off = (u64)start * 64ULL;
+					rlen = (u64)(end - start) * 64ULL;
+					if (off >= sz)
+						break;
+					if (off + rlen > sz)
+						rlen = sz - off;
+					if (mdev_guest_mem_rw(m, node->guest_pa + off, false,
+							      (u8 *)node->gcopy + off,
+							      (size_t)rlen, false))
+						return -EIO;
+				}
+			}
+			node->dirty = false;
+			node->dirty_cl_mask = 0ULL;
 		}
 		memcpy(dst_u64, node->gcopy, sz);
 		rc = 0;
@@ -962,11 +1140,13 @@ static int32_t mdev_vas_read_guest_cb(void *ctx, uint64_t hdl, uint64_t *dst_u64
 			m->vas_rec_ok = false;
 		rc = mdev_guest_mem_rw(m, node->guest_pa, false, dst_u64, sz, false);
 	}
-	if (rc == 0 && !node->guest_sys &&
-	    mdev_apply_ce_pre_overlays_locked(m, node->guest_pa, dst_u64, count_u64)) {
-		node->dirty = true;
-		node->gcopy_valid = false;
-		node->hash_valid = false;
+	if (rc == 0 && !node->guest_sys) {
+		u64 ov_mask = mdev_apply_ce_pre_overlays_locked(m, node->guest_pa, dst_u64, count_u64);
+		if (ov_mask != 0ULL) {
+			node->dirty = true;
+			node->dirty_cl_mask |= ov_mask;
+			node->hash_valid = false;
+		}
 	}
 	return rc;
 }
@@ -1295,16 +1475,42 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 		return 0;
 	}
 
+	{
+		u8 rlvl = mdev_is_v3(m) ? 6u : 3u;
+		struct vgpu_pt_node *root = mdev_pt_find_locked(m, pdb_pa, false, rlvl);
+
+		if (root && !root->dirty && !root->child_dirty && !root->has_sys_desc &&
+		    !mdev_ce_pre_overlay_overlaps_locked(m, pdb_pa, root_bytes)) {
+			out_mres->ok = 1u;
+			out_mres->pd3_dma = (u64)root->dma;
+			if (out_fast_hit)
+				*out_fast_hit = true;
+			return 0;
+		}
+	}
+	set_bit((unsigned long)((pdb_pa >> 12) & 0xffffULL), m->pt_page_bloom);
+	smp_mb();
 	if (mdev_guest_mem_rw(m, pdb_pa, false, g_pd3, root_bytes, false))
 		return -EIO;
 	/* Cover PD3/PD4 root entries with the host-RAM monotonic overlay (Astra R5 #8). */
-	if (mdev_apply_ce_pre_overlays_locked(m, pdb_pa, g_pd3, root_u64s))
-		atomic_set(&m->pt_vram_dirty, 1);
-	mrc = mdev_run_vas_mirror_locked(m, pdb_pa, false, g_pd3, out_mres);
-	if (mrc != VGPU_OK || !out_mres->ok) {
-		mdev_invalidate_all_pt_nodes_locked(m);
-		mdev_mark_pt_full_resync(m);
-		return -ENOMEM;
+	{
+		bool root_overlaid = (mdev_apply_ce_pre_overlays_locked(m, pdb_pa, g_pd3, root_u64s) != 0ULL);
+		if (root_overlaid)
+			atomic_set(&m->pt_vram_dirty, 1);
+		mrc = mdev_run_vas_mirror_locked(m, pdb_pa, false, g_pd3, out_mres);
+		if (mrc != VGPU_OK || !out_mres->ok) {
+			mdev_invalidate_all_pt_nodes_locked(m);
+			mdev_mark_pt_full_resync(m);
+			return -ENOMEM;
+		}
+		{
+			u8 rlvl = mdev_is_v3(m) ? 6u : 3u;
+			struct vgpu_pt_node *root = mdev_pt_find_locked(m, pdb_pa, false, rlvl);
+			if (root) {
+				root->dirty = root_overlaid;
+				root->dirty_cl_mask = root_overlaid ? ~0ULL : 0ULL;
+			}
+		}
 	}
 	return 0;
 }
@@ -1589,6 +1795,11 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		new_pdb[1] = (u32)(install_pd3_dma >> 32);
 		if (ch->shadow && ch->shadow->hw_inst_cpu) {
 			u32 cur_pdb[2];
+			u32 snap_vgen;
+
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			snap_vgen = ch->inst_verify_gen;
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
 
 			memcpy(cur_pdb, (const u8 *)ch->shadow->hw_inst_cpu + VGPU_RAMIN_PDB_OFF,
 			       VGPU_RAMIN_PDB_SIZE);
@@ -1607,14 +1818,25 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				mdev_ramin_mem_sync_pdbs(ch->shadow->hw_inst_cpu, PAGE_SIZE, new_pdb);
 				ch->mirror_pd3_dma = mres.pd3_dma;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
-				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0)
+				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0) {
 					ch->mirror_installed = true;
-				else
+					if (ch->inst_verify_gen == snap_vgen)
+						ch->inst_verified_gen = snap_vgen;
+					else
+						atomic_set(&m->pt_vram_dirty, 1);
+				} else {
 					atomic_set(&m->pt_vram_dirty, 1);
+				}
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				m->pt_any_changed = true;
 				if (out_inst_updated)
 					*out_inst_updated = true;
+			} else {
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0 &&
+				    ch->inst_verify_gen == snap_vgen)
+					ch->inst_verified_gen = snap_vgen;
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			}
 			mutex_unlock(&m->pt_lock);
 			if (need_install)
@@ -1626,6 +1848,11 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		}
 		if (ch->hw_inst_cpu && ch->hw_inst_sz >= VGPU_RAMIN_PDB_OFF + VGPU_RAMIN_PDB_SIZE) {
 			u32 cur_pdb[2];
+			u32 snap_vgen;
+
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			snap_vgen = ch->inst_verify_gen;
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
 
 			memcpy(cur_pdb, (const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF,
 			       VGPU_RAMIN_PDB_SIZE);
@@ -1640,14 +1867,25 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				mdev_ramin_mem_sync_pdbs(ch->hw_inst_cpu, ch->hw_inst_sz, new_pdb);
 				ch->mirror_pd3_dma = mres.pd3_dma;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
-				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0)
+				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0) {
 					ch->mirror_installed = true;
-				else
+					if (ch->inst_verify_gen == snap_vgen)
+						ch->inst_verified_gen = snap_vgen;
+					else
+						atomic_set(&m->pt_vram_dirty, 1);
+				} else {
 					atomic_set(&m->pt_vram_dirty, 1);
+				}
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				m->pt_any_changed = true;
 				if (out_inst_updated)
 					*out_inst_updated = true;
+			} else {
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0 &&
+				    ch->inst_verify_gen == snap_vgen)
+					ch->inst_verified_gen = snap_vgen;
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			}
 			mutex_unlock(&m->pt_lock);
 			if (need_install) {
@@ -1664,7 +1902,15 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		    mdev_fbheap_in_slice(d, &m->slice,
 					 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
 					 VGPU_RAMIN_PDB_SIZE)) {
-			if (!need_install) {
+			bool verify_vram_inst;
+			u32 snap_vgen;
+
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			snap_vgen = ch->inst_verify_gen;
+			verify_vram_inst = need_install || !ch->inst_protected ||
+					   (snap_vgen != ch->inst_verified_gen);
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			if (!need_install && verify_vram_inst) {
 				u32 cur_pdb[2] = { 0, 0 };
 				u32 cur_sc[16 * 4];
 				u32 blk, sci;
@@ -1709,14 +1955,25 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				}
 				ch->mirror_pd3_dma = mres.pd3_dma;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
-				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0)
+				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0) {
 					ch->mirror_installed = true;
-				else
+					if (ch->inst_verify_gen == snap_vgen)
+						ch->inst_verified_gen = snap_vgen;
+					else
+						atomic_set(&m->pt_vram_dirty, 1);
+				} else {
 					atomic_set(&m->pt_vram_dirty, 1);
+				}
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				m->pt_any_changed = true;
 				if (out_inst_updated)
 					*out_inst_updated = true;
+			} else if (verify_vram_inst) {
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0 &&
+				    ch->inst_verify_gen == snap_vgen)
+					ch->inst_verified_gen = snap_vgen;
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			}
 			mutex_unlock(&m->pt_lock);
 			if (need_install)
@@ -1813,6 +2070,157 @@ static void mdev_tu102_preempt_tsg_locked(struct vgpu_rs_mdev *m, u32 hc, u32 hp
 	}
 }
 
+struct mdev_chan_pdb_snap {
+	u8 pdb[8];
+	u32 lo;
+	u32 hi;
+	u64 pa;
+	bool valid;
+	bool installed;
+	bool unset;
+	bool is_sys;
+	bool verify_needed;
+};
+
+/* Atomically snapshot channel PDB & verification obligation under pdb_lock
+ * (Astra M3 / L2: shared across all three VAS sync paths). Pass pt_lock_held=true
+ * when the caller already holds m->pt_lock to avoid recursive mutex_lock. */
+static void mdev_chan_snapshot_pdb_locked(struct vgpu_rs_mdev *m,
+					  const struct vgpu_guest_chan *ch,
+					  struct mdev_chan_pdb_snap *s,
+					  bool reverse_dma,
+					  bool pt_lock_held)
+{
+	unsigned long pflags;
+
+	memset(s, 0, sizeof(*s));
+	spin_lock_irqsave(&m->pdb_lock, pflags);
+	s->valid = ch->guest_pdb_valid;
+	s->installed = ch->mirror_installed;
+	s->unset = ch->pdb_unset;
+	s->verify_needed = (ch->inst_verify_gen != ch->inst_verified_gen);
+	if (s->valid)
+		memcpy(s->pdb, ch->guest_pdb, sizeof(s->pdb));
+	spin_unlock_irqrestore(&m->pdb_lock, pflags);
+
+	if (!s->valid)
+		return;
+	s->lo = get_unaligned_le32(s->pdb + 0);
+	s->hi = get_unaligned_le32(s->pdb + 4);
+	s->is_sys = ((s->lo & 3u) >= 2u);
+	s->pa = ((u64)s->hi << 32) | (u64)(s->lo & ~0xfffu);
+	if (reverse_dma && s->is_sys && s->pa) {
+		u64 orig_pa = 0;
+		bool orig_sys = false;
+		u8 rlvl = mdev_is_v3(m) ? 6u : 3u;
+		bool found = pt_lock_held
+			? mdev_pt_reverse_dma_locked(m, s->pa, rlvl, &orig_pa, &orig_sys)
+			: mdev_pt_reverse_dma(m, s->pa, rlvl, &orig_pa, &orig_sys);
+		if (found) {
+			s->pa = orig_pa;
+			s->is_sys = orig_sys;
+		}
+	}
+}
+
+/* Verify that a channel's installed host PDB & RAMIN match the expected clean
+ * mirror without touching VRAM PRAMIN (caller holds chan_lock; when root != NULL
+ * caller also holds pt_lock). */
+static bool mdev_chan_inst_clean_locked(const struct vgpu_rs_mdev *m,
+					const struct vgpu_guest_chan *ch,
+					const struct mdev_chan_pdb_snap *s,
+					u64 expected_mirror_dma,
+					u64 expected_priv_dma,
+					u64 expected_mirror_gen)
+{
+	if (!s->valid || !s->installed || s->verify_needed)
+		return false;
+	if (!ch->inst_is_sys && !ch->inst_protected)
+		return false;
+	if (ch->mirror_pd3_dma != expected_mirror_dma)
+		return false;
+	if (ch->shadow) {
+		u32 want[2];
+		if (!ch->shadow->priv_vas_installed || !ch->shadow->hw_inst_cpu ||
+		    ch->shadow->last_pt_mirror_gen != expected_mirror_gen ||
+		    ch->shadow->installed_root_dma != expected_priv_dma)
+			return false;
+		want[0] = (u32)(expected_priv_dma & ~0xfffULL) | (s->lo & 0xff8u) | 0x6u;
+		want[1] = (u32)(expected_priv_dma >> 32);
+		return get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + VGPU_RAMIN_PDB_OFF) == want[0] &&
+		       get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + VGPU_RAMIN_PDB_OFF + 4u) == want[1] &&
+		       !mdev_ramin_mem_sc_pdbs_dirty(ch->shadow->hw_inst_cpu, PAGE_SIZE, want);
+	}
+	if (ch->hw_inst_cpu && ch->hw_inst_sz >= PAGE_SIZE) {
+		u32 want[2];
+		want[0] = (u32)(ch->mirror_pd3_dma & ~0xfffULL) | (s->lo & 0xff8u) | 0x6u;
+		want[1] = (u32)(ch->mirror_pd3_dma >> 32);
+		return get_unaligned_le32((const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF) == want[0] &&
+		       get_unaligned_le32((const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF + 4u) == want[1] &&
+		       !mdev_ramin_mem_sc_pdbs_dirty(ch->hw_inst_cpu, ch->hw_inst_sz, want);
+	}
+	return true;
+}
+
+static bool mdev_any_ce_dirty_owner_locked(const struct vgpu_rs_mdev *m)
+{
+	u32 i;
+
+	lockdep_assert_held(&m->chan_lock);
+	for (i = 0; i < m->chan_hi_water; i++) {
+		if (m->chans[i].active && m->chans[i].ce_dirty_state != 0u)
+			return true;
+	}
+	return false;
+}
+
+static void mdev_tu102_record_preempt_locked(struct vgpu_rs_mdev *m, u32 *preempt_cnt,
+					     u32 hc, u32 hp)
+{
+	u32 pk;
+
+	if (!hp || !m->parent || m->parent->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI)
+		return;
+	for (pk = 0; pk < *preempt_cnt; pk++) {
+		if (m->tu102_preempt_hc[pk] == hc && m->tu102_preempt_hp[pk] == hp)
+			return;
+	}
+	if (*preempt_cnt < ARRAY_SIZE(m->tu102_preempt_hp)) {
+		m->tu102_preempt_hc[*preempt_cnt] = hc;
+		m->tu102_preempt_hp[*preempt_cnt] = hp;
+		(*preempt_cnt)++;
+	}
+}
+
+static int mdev_finish_vas_flush_locked(struct vgpu_rs_mdev *m, int ret, u32 preempt_cnt,
+					bool *out_flushed)
+{
+	if (out_flushed)
+		*out_flushed = false;
+	if (m->mmu_flush_pending) {
+		u64 mf_t0 = ktime_get_ns();
+		int rc = mdev_flush_phys_mmu(m->parent);
+		atomic64_inc(&m->prof_mmu_ops);
+		atomic64_add(ktime_get_ns() - mf_t0, &m->prof_mmu_ns);
+		if (rc) {
+			atomic_set(&m->pt_vram_dirty, 1);
+			ret = rc;
+		} else {
+			m->mmu_flush_pending = false;
+			m->mirror_epoch++;
+			if (out_flushed)
+				*out_flushed = true;
+		}
+	}
+	if (ret == 0 && preempt_cnt > 0u) {
+		u32 pk;
+		for (pk = 0; pk < preempt_cnt; pk++)
+			mdev_tu102_preempt_tsg_locked(m, m->tu102_preempt_hc[pk],
+						      m->tu102_preempt_hp[pk]);
+	}
+	return ret;
+}
+
 int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 {
 	u32 done_cnt = 0;
@@ -1833,20 +2241,31 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 	if (m->mmu_flush_pending)
 		need_walk = true;
 	/* Fast path: when all page tables live in VID_MEM (!has_sys_pt), every active
-	 * non-phys-CE channel with a valid PDB is already mirrored, and no VRAM PT write,
-	 * CE DMA, or RM RPC occurred since the last sync, skip redundant PRAMIN reads
-	 * and MMU flushes (<100 ns). */
+	 * non-phys-CE channel with a valid PDB is already mirrored and verified, and
+	 * no VRAM PT write, CE DMA, or RM RPC occurred since the last sync, skip
+	 * redundant PRAMIN reads and MMU flushes (<100 ns). */
 	if (!need_walk && atomic_read(&m->pt_vram_dirty) == 0 && !m->has_sys_pt) {
 		for (i = 0; i < m->chan_hi_water; i++) {
 			const struct vgpu_guest_chan *ch = &m->chans[i];
-			if (ch->active && (ch->ce_dirty_state != 0u ||
+			unsigned long pflags;
+			bool vneeded, gvalid, minstall;
+
+			if (!ch->active)
+				continue;
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			vneeded = !ch->pdb_unset &&
+				  (ch->inst_verify_gen != ch->inst_verified_gen);
+			gvalid = ch->guest_pdb_valid;
+			minstall = ch->mirror_installed;
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			if (ch->ce_dirty_state != 0u || vneeded ||
 			    (ch->submit.lifecycle == VGPU_CHAN_LC_PREPARING &&
-			     ch->inst_protected && ch->mirror_installed) ||
+			     ch->inst_protected && minstall) ||
 			    (ch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
 			     m->ce_reconcile_pending == 0u &&
 			     ch->submit.mirror_epoch < m->mirror_epoch) ||
-			    (ch->inst_base && !ch->mirror_installed &&
-			     (ch->guest_pdb_valid || ch->is_phys_ce || ch->hw_inst_cpu != NULL)))) {
+			    (ch->inst_base && !minstall &&
+			     (gvalid || ch->is_phys_ce || ch->hw_inst_cpu != NULL))) {
 				need_walk = true;
 				break;
 			}
@@ -1872,6 +2291,7 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 
 	for (i = 0; i < m->chan_hi_water; i++) {
 		struct vgpu_guest_chan *ch = &m->chans[i];
+		struct mdev_chan_pdb_snap snap;
 		int seen_idx = -1;
 		u64 pre_pa = 0ULL, pre_dma = 0ULL, pre_mirror_gen = 0ULL, done_mirror_gen = 0ULL;
 		bool pre_sys = false;
@@ -1879,84 +2299,30 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 
 		if (!ch->active)
 			continue;
-		if (ch->guest_pdb_valid && ch->mirror_installed) {
-			unsigned long pflags;
-			u8 snap_pdb[8];
-			bool snap_ok;
-			u32 lo, hi;
-			u64 pa;
-			bool is_sys;
-
-			spin_lock_irqsave(&m->pdb_lock, pflags);
-			snap_ok = ch->guest_pdb_valid && ch->mirror_installed;
-			if (snap_ok)
-				memcpy(snap_pdb, ch->guest_pdb, sizeof(snap_pdb));
-			spin_unlock_irqrestore(&m->pdb_lock, pflags);
-			if (snap_ok) {
-				lo = get_unaligned_le32(snap_pdb + 0);
-				hi = get_unaligned_le32(snap_pdb + 4);
-				pa = ((u64)hi << 32) | (u64)(lo & ~0xfffu);
-				is_sys = ((lo & 3u) >= 2u);
-				for (j = 0; j < done_cnt; j++) {
-					if (m->vas_sync_done.pa[j] == pa &&
-					    m->vas_sync_done.is_sys[j] == is_sys) {
-						seen_idx = (int)j;
-						break;
-					}
+		mdev_chan_snapshot_pdb_locked(m, ch, &snap, false, false);
+		if (snap.valid && snap.installed) {
+			for (j = 0; j < done_cnt; j++) {
+				if (m->vas_sync_done.pa[j] == snap.pa &&
+				    m->vas_sync_done.is_sys[j] == snap.is_sys) {
+					seen_idx = (int)j;
+					break;
 				}
-				if (seen_idx >= 0) {
-					if (!ch->shadow) {
-						bool vram_ok = (ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx]);
-						u32 want[2];
-
-						want[0] = (u32)(ch->mirror_pd3_dma & ~0xfffULL) |
-							  (lo & 0xff8u) | 0x6u;
-						want[1] = (u32)(ch->mirror_pd3_dma >> 32);
-						if (vram_ok && !ch->inst_is_sys && ch->inst_base) {
-							u32 cur[2] = { 0, 0 };
-
-							if (vgpu_rs_phys_vram_rw(m->parent,
-										 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
-										 cur, sizeof(cur), false) != 0 ||
-							    cur[0] != want[0] || cur[1] != want[1])
-								vram_ok = false;
-						} else if (vram_ok && ch->hw_inst_cpu && ch->hw_inst_sz >= PAGE_SIZE) {
-							u32 cur0 = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF);
-							u32 cur1 = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF + 4u);
-
-							if (cur0 != want[0] || cur1 != want[1] ||
-							    mdev_ramin_mem_sc_pdbs_dirty(ch->hw_inst_cpu, ch->hw_inst_sz, want))
-								vram_ok = false;
-						}
-						if (vram_ok)
-							continue;
-					} else if (m->vas_sync_done.shadow_synced[seen_idx] &&
-						   ch->shadow->priv_vas_installed &&
-						   ch->shadow->hw_inst_cpu &&
-						   m->vas_sync_done.mirror_gen[seen_idx] == READ_ONCE(m->pt_mirror_gen) &&
-						   ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx] &&
-						   ch->shadow->installed_root_dma == m->vas_sync_done.priv_dma[seen_idx]) {
-						/* Sibling shadowed CE channels sharing the same VAS only need
-						 * one full mirror + shared shadow root sync per mdev_sync_all_vas()
-						 * pass; verify pt_mirror_gen, root DMA, hw_inst+0x200, and SC_PDB(0..63). */
-						u32 want[2];
-						u32 cur0, cur1;
-
-						want[0] = (u32)(ch->shadow->installed_root_dma & ~0xfffULL) |
-							  (lo & 0xff8u) | 0x6u;
-						want[1] = (u32)(ch->shadow->installed_root_dma >> 32);
-						cur0 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x200u);
-						cur1 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x204u);
-						if (cur0 == want[0] && cur1 == want[1] &&
-						    !mdev_ramin_mem_sc_pdbs_dirty(ch->shadow->hw_inst_cpu, PAGE_SIZE, want))
-							continue;
-					}
-					if (m->vas_sync_done.dma[seen_idx] != 0ULL) {
-						pre_pa = pa;
-						pre_sys = is_sys;
-						pre_dma = m->vas_sync_done.dma[seen_idx];
-						pre_mirror_gen = m->vas_sync_done.mirror_gen[seen_idx];
-					}
+			}
+			if (seen_idx >= 0) {
+				bool can_skip = (!ch->shadow) ||
+						(m->vas_sync_done.shadow_synced[seen_idx] &&
+						 m->vas_sync_done.mirror_gen[seen_idx] == READ_ONCE(m->pt_mirror_gen));
+				if (can_skip &&
+				    mdev_chan_inst_clean_locked(m, ch, &snap,
+								m->vas_sync_done.dma[seen_idx],
+								m->vas_sync_done.priv_dma[seen_idx],
+								m->vas_sync_done.mirror_gen[seen_idx]))
+					continue;
+				if (m->vas_sync_done.dma[seen_idx] != 0ULL) {
+					pre_pa = snap.pa;
+					pre_sys = snap.is_sys;
+					pre_dma = m->vas_sync_done.dma[seen_idx];
+					pre_mirror_gen = m->vas_sync_done.mirror_gen[seen_idx];
 				}
 			}
 		}
@@ -1965,45 +2331,18 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 			rc = mdev_sync_chan_vas(m, ch, pre_pa, pre_sys, pre_dma,
 						pre_mirror_gen, &done_mirror_gen, NULL,
 						&inst_updated);
-			if (rc == 0 && inst_updated && ch->hp &&
-			    m->parent && m->parent->chip.profile_id == VGPU_PROFILE_TU102_RTX2080TI) {
-				bool dup = false;
-				u32 pk;
-				for (pk = 0; pk < preempt_cnt; pk++) {
-					if (m->tu102_preempt_hc[pk] == ch->hc &&
-					    m->tu102_preempt_hp[pk] == ch->hp) {
-						dup = true;
-						break;
-					}
-				}
-				if (!dup && preempt_cnt < ARRAY_SIZE(m->tu102_preempt_hp)) {
-					m->tu102_preempt_hc[preempt_cnt] = ch->hc;
-					m->tu102_preempt_hp[preempt_cnt] = ch->hp;
-					preempt_cnt++;
-				}
-			}
+			if (rc == 0 && inst_updated)
+				mdev_tu102_record_preempt_locked(m, &preempt_cnt, ch->hc, ch->hp);
 		}
 		if (rc != 0) {
 			ret = rc;
 		} else {
-			unsigned long pflags;
-			u8 snap_pdb[8];
-			bool snap_ok;
-
-			spin_lock_irqsave(&m->pdb_lock, pflags);
-			snap_ok = ch->guest_pdb_valid && ch->mirror_installed;
-			if (snap_ok)
-				memcpy(snap_pdb, ch->guest_pdb, sizeof(snap_pdb));
-			spin_unlock_irqrestore(&m->pdb_lock, pflags);
-			if (snap_ok) {
-				u32 lo = get_unaligned_le32(snap_pdb + 0);
-				u32 hi = get_unaligned_le32(snap_pdb + 4);
-				u64 pa = ((u64)hi << 32) | (u64)(lo & ~0xfffu);
-				bool is_sys = ((lo & 3u) >= 2u);
+			mdev_chan_snapshot_pdb_locked(m, ch, &snap, false, false);
+			if (snap.valid && snap.installed) {
 				if (seen_idx < 0) {
 					for (j = 0; j < done_cnt; j++) {
-						if (m->vas_sync_done.pa[j] == pa &&
-						    m->vas_sync_done.is_sys[j] == is_sys) {
+						if (m->vas_sync_done.pa[j] == snap.pa &&
+						    m->vas_sync_done.is_sys[j] == snap.is_sys) {
 							seen_idx = (int)j;
 							break;
 						}
@@ -2020,13 +2359,13 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 						m->vas_sync_done.mirror_gen[seen_idx] = done_mirror_gen;
 					}
 				} else if (done_cnt < ARRAY_SIZE(m->vas_sync_done.pa)) {
-					m->vas_sync_done.pa[done_cnt] = pa;
+					m->vas_sync_done.pa[done_cnt] = snap.pa;
 					m->vas_sync_done.dma[done_cnt] = ch->mirror_pd3_dma;
 					m->vas_sync_done.priv_dma[done_cnt] = ch->shadow ? ch->shadow->installed_root_dma : 0ULL;
 					m->vas_sync_done.mirror_gen[done_cnt] = ch->shadow
 						? ch->shadow->last_pt_mirror_gen
 						: done_mirror_gen;
-					m->vas_sync_done.is_sys[done_cnt] = is_sys;
+					m->vas_sync_done.is_sys[done_cnt] = snap.is_sys;
 					m->vas_sync_done.shadow_synced[done_cnt] = (ch->shadow != NULL);
 					done_cnt++;
 				}
@@ -2060,8 +2399,10 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 		}
 	}
 	any_changed = m->pt_any_changed;
-	if (any_changed)
+	if (any_changed) {
 		m->mmu_flush_pending = true;
+		atomic_inc(&m->va_tlb_gen);
+	}
 	/* If any VAS mirror failed (e.g. synthetic PT allocation failure after
 	 * clearing a node's dirty flag), force a full resync and re-arm
 	 * pt_vram_dirty so a subsequent doorbell cannot take the clean fast path. */
@@ -2070,30 +2411,10 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 	atomic64_inc(&m->prof_vas_slow);
 	atomic64_add(ktime_get_ns() - vas_t0, &m->prof_vas_slow_ns);
 	}
-	/* Flush physical GA102 MMU TLB BEFORE releasing chan_lock so no concurrent
+	/* Flush physical MMU TLB BEFORE releasing chan_lock so no concurrent
 	 * vCPU/doorbell can take the fast-path skip and ring a GPU channel before
-	 * the TLB invalidation for these mirrored PDE/PTE writes has completed.
-	 * Preserve `mmu_flush_pending` across failed flushes so a byte-identical
-	 * retry cannot skip invalidation (Astra Review Finding #6). */
-	if (m->mmu_flush_pending) {
-		u64 mf_t0 = ktime_get_ns();
-		int rc = mdev_flush_phys_mmu(m->parent);
-		atomic64_inc(&m->prof_mmu_ops);
-		atomic64_add(ktime_get_ns() - mf_t0, &m->prof_mmu_ns);
-		if (rc) {
-			atomic_set(&m->pt_vram_dirty, 1);
-			ret = rc;
-		} else {
-			m->mmu_flush_pending = false;
-			m->mirror_epoch++;
-		}
-	}
-	if (ret == 0 && preempt_cnt > 0u) {
-		u32 pk;
-		for (pk = 0; pk < preempt_cnt; pk++)
-			mdev_tu102_preempt_tsg_locked(m, m->tu102_preempt_hc[pk],
-						      m->tu102_preempt_hp[pk]);
-	}
+	 * the TLB invalidation for these mirrored PDE/PTE writes has completed. */
+	ret = mdev_finish_vas_flush_locked(m, ret, preempt_cnt, NULL);
 	if (drain_claims > 0u) {
 		if (ret == 0 &&
 		    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_RECONCILE_FAIL))
@@ -2131,34 +2452,28 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 	return ret;
 }
 
-/* Targeted per-doorbell VAS sync for 0FB GMMU v3 (GB10 / GB20B): when the VM
- * is in steady state (no pending VRAM PT dirty, full resync, MMU flush, CE
- * reconcile, or pending fence retirement) and the rung channel is ACTIVE with
- * an up-to-date mirror_epoch, verify/sync ONLY the rung channel's own VAS
- * instead of walking every unrelated RM/UVM/process VAS in the VM. Falls back
- * unconditionally to full mdev_sync_all_vas() on any non-steady condition. */
-int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
+/* Targeted per-doorbell VAS sync for all GPUs (0FB V3 + discrete V2/V3):
+ * resolves shadow identity BEFORE any fallback (Astra H1), falls back to
+ * global sync whenever any channel owns in-flight CE dirty state (Astra H2),
+ * and otherwise verifies/syncs ONLY the rung channel's VAS. */
+int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
+			       bool *out_is_shadow, bool *out_shadow_known)
 {
 	struct vgpu_guest_chan *ch = NULL;
+	struct mdev_chan_pdb_snap snap;
 	u64 vas_t0, done_gen = 0ULL;
-	u8 snap_pdb[8];
+	u32 i, preempt_cnt = 0u;
 	bool fast_hit = false;
-	u32 i;
+	bool inst_updated = false;
+	bool did_flush = false;
 	int ret;
 
-	if (!mdev_is_zero_fb(m) || !mdev_is_v3(m))
-		return mdev_sync_all_vas(m);
+	if (out_is_shadow)
+		*out_is_shadow = false;
+	if (out_shadow_known)
+		*out_shadow_known = false;
 
 	mutex_lock(&m->chan_lock);
-	if ((m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) ||
-	    m->mmu_flush_pending ||
-	    atomic_read(&m->pt_vram_dirty) != 0 ||
-	    m->ce_reconcile_pending != 0u ||
-	    READ_ONCE(m->pt_full_resync)) {
-		mutex_unlock(&m->chan_lock);
-		return mdev_sync_all_vas(m);
-	}
-
 	for (i = 0; i < m->chan_hi_water; i++) {
 		struct vgpu_guest_chan *c = &m->chans[i];
 		if (c->active && c->token_bound && c->work_token == host_tok) {
@@ -2166,26 +2481,74 @@ int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			break;
 		}
 	}
-	if (!ch || !ch->inst_base || !ch->guest_pdb_valid || !ch->mirror_installed ||
-	    ch->ce_dirty_state != 0u ||
-	    ch->submit.lifecycle != VGPU_CHAN_LC_ACTIVE ||
-	    ch->submit.mirror_epoch != m->mirror_epoch) {
+	if (ch) {
+		if (out_is_shadow)
+			*out_is_shadow = (ch->shadow != NULL);
+		if (out_shadow_known)
+			*out_shadow_known = true;
+	}
+
+	if (m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) {
+		if (vgpu_fence_queue_take_overflow(m->fence_q, 1u))
+			mdev_mark_pt_full_resync(m);
+		(void)mdev_retire_completed_fences_locked(m);
+		if (vgpu_fence_queue_has_pending(m->fence_q)) {
+			mutex_unlock(&m->chan_lock);
+			return mdev_sync_all_vas(m);
+		}
+	}
+	if (m->mmu_flush_pending || m->ce_reconcile_pending != 0u ||
+	    mdev_any_ce_dirty_owner_locked(m)) {
+		mutex_unlock(&m->chan_lock);
+		return mdev_sync_all_vas(m);
+	}
+	if (!ch || !ch->inst_base || ch->submit.lifecycle != VGPU_CHAN_LC_ACTIVE) {
 		mutex_unlock(&m->chan_lock);
 		return mdev_sync_all_vas(m);
 	}
 
-	{
-		unsigned long pflags;
-		spin_lock_irqsave(&m->pdb_lock, pflags);
-		memcpy(snap_pdb, ch->guest_pdb, sizeof(snap_pdb));
-		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	mdev_chan_snapshot_pdb_locked(m, ch, &snap, true, false);
+	if (!snap.valid || !snap.installed || snap.unset) {
+		mutex_unlock(&m->chan_lock);
+		return mdev_sync_all_vas(m);
 	}
+
+	/* Per-VAS clean fast path: drain pending dirty VRAM PT pages into
+	 * per-node flags, then check ONLY this channel's VAS root & RAMIN. */
+	mutex_lock(&m->pt_lock);
+	mdev_drain_dirty_pt_pages(m);
+	if (!snap.is_sys && snap.pa && (snap.lo & 3u) != 1u &&
+	    list_empty(&m->ce_pre_overlays)) {
+		u8 rlvl = mdev_is_v3(m) ? 6u : 3u;
+		struct vgpu_pt_node *root = mdev_pt_find_locked(m, snap.pa, false, rlvl);
+		if (root && !root->dirty && !root->child_dirty && !root->has_sys_desc) {
+			u64 want_priv = (ch->shadow && ch->shadow->is_v3)
+				? (u64)root->priv_pd4_dma
+				: (u64)root->priv_pd3_dma;
+			if (mdev_chan_inst_clean_locked(m, ch, &snap, (u64)root->dma,
+							want_priv, m->pt_mirror_gen)) {
+				mutex_unlock(&m->pt_lock);
+				if (ch->submit.mirror_epoch < m->mirror_epoch)
+					(void)vgpu_chan_submit_note_flushed(&ch->submit,
+									    m->mirror_epoch);
+				atomic64_inc(&m->prof_vas_fast);
+				mutex_unlock(&m->chan_lock);
+				return 0;
+			}
+		}
+	}
+	mutex_unlock(&m->pt_lock);
 
 	vas_t0 = ktime_get_ns();
 	m->pt_any_changed = false;
-	ret = mdev_sync_chan_vas(m, ch, 0ULL, false, 0ULL, 0ULL, &done_gen, &fast_hit, NULL);
-	if (m->pt_any_changed)
+	ret = mdev_sync_chan_vas(m, ch, 0ULL, false, 0ULL, 0ULL, &done_gen,
+				 &fast_hit, &inst_updated);
+	if (ret == 0 && inst_updated)
+		mdev_tu102_record_preempt_locked(m, &preempt_cnt, ch->hc, ch->hp);
+	if (m->pt_any_changed) {
 		m->mmu_flush_pending = true;
+		atomic_inc(&m->va_tlb_gen);
+	}
 	if (ret != 0)
 		mdev_mark_pt_full_resync(m);
 
@@ -2196,36 +2559,214 @@ int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		atomic64_add(ktime_get_ns() - vas_t0, &m->prof_vas_slow_ns);
 	}
 
-	if (m->mmu_flush_pending) {
-		u64 mf_t0 = ktime_get_ns();
-		int rc = mdev_flush_phys_mmu(m->parent);
-		atomic64_inc(&m->prof_mmu_ops);
-		atomic64_add(ktime_get_ns() - mf_t0, &m->prof_mmu_ns);
-		if (rc) {
-			atomic_set(&m->pt_vram_dirty, 1);
-			ret = rc;
-		} else {
-			m->mmu_flush_pending = false;
-			m->mirror_epoch++;
-			/* Advance mirror_epoch for all ACTIVE channels sharing this VAS. */
-			for (i = 0; i < m->chan_hi_water; i++) {
-				struct vgpu_guest_chan *c = &m->chans[i];
-				unsigned long pflags;
-				bool same_vas = false;
+	ret = mdev_finish_vas_flush_locked(m, ret, preempt_cnt, &did_flush);
+	if (ret == 0 && did_flush) {
+		/* Advance mirror_epoch only for ACTIVE channels sharing this VAS
+		 * whose RAMIN verification obligation is satisfied AND (for shadowed
+		 * siblings) whose private shadow directory matches pt_mirror_gen. */
+		for (i = 0; i < m->chan_hi_water; i++) {
+			struct vgpu_guest_chan *c = &m->chans[i];
+			unsigned long pflags;
+			bool same_vas = false;
 
-				if (!c->active || c->submit.lifecycle != VGPU_CHAN_LC_ACTIVE)
-					continue;
-				spin_lock_irqsave(&m->pdb_lock, pflags);
-				same_vas = c->guest_pdb_valid && c->mirror_installed &&
-					   memcmp(c->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0;
-				spin_unlock_irqrestore(&m->pdb_lock, pflags);
-				if (same_vas)
-					(void)vgpu_chan_submit_note_flushed(&c->submit,
-									    m->mirror_epoch);
+			if (!c->active || c->submit.lifecycle != VGPU_CHAN_LC_ACTIVE)
+				continue;
+			if (c != ch && c->shadow &&
+			    (!c->shadow->priv_vas_installed ||
+			     c->shadow->last_pt_mirror_gen != READ_ONCE(m->pt_mirror_gen)))
+				continue;
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			same_vas = c->guest_pdb_valid && c->mirror_installed &&
+				   c->inst_verify_gen == c->inst_verified_gen &&
+				   memcmp(c->guest_pdb, snap.pdb, sizeof(snap.pdb)) == 0;
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			if (same_vas)
+				(void)vgpu_chan_submit_note_flushed(&c->submit,
+								    m->mirror_epoch);
+		}
+	} else if (ret == 0 && !m->mmu_flush_pending &&
+		   ch->submit.mirror_epoch < m->mirror_epoch) {
+		(void)vgpu_chan_submit_note_flushed(&ch->submit, m->mirror_epoch);
+	}
+
+	mutex_unlock(&m->chan_lock);
+	return ret;
+}
+
+/* Targeted per-PDB VAS sync for NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE
+ * when ALL_PDB == 0: skips unrelated BAR2/BAR3 invalidations in O(chans) RAM
+ * without touching PRAMIN or physical MMU hardware, falls back to global sync
+ * when any CE dirty owner/fence/reconcile is pending (Astra H2), and syncs
+ * ONLY the matching user VAS root and its channels when a user VAS matches. */
+int mdev_sync_vas_for_invalidate(struct vgpu_rs_mdev *m, u64 inv_pa, bool inv_sys)
+{
+	DECLARE_BITMAP(match_bm, VGPU_MDEV_MAX_CHANS);
+	u32 match_cnt = 0u, preempt_cnt = 0u, i;
+	int match_set_pd3 = -1;
+	u64 vas_t0;
+	u64 pre_pa = 0ULL, pre_dma = 0ULL, pre_mirror_gen = 0ULL, done_gen = 0ULL;
+	bool pre_sys = false;
+	u8 rlvl = mdev_is_v3(m) ? 6u : 3u;
+	int ret = 0;
+
+	bitmap_zero(match_bm, VGPU_MDEV_MAX_CHANS);
+	mutex_lock(&m->chan_lock);
+	if (m->mmu_flush_pending || m->ce_reconcile_pending != 0u ||
+	    mdev_any_ce_dirty_owner_locked(m)) {
+		mutex_unlock(&m->chan_lock);
+		mdev_mark_bar1_mapped_pts_dirty(m);
+		return mdev_sync_all_vas(m);
+	}
+
+	for (i = 0; i < m->chan_hi_water; i++) {
+		struct vgpu_guest_chan *ch = &m->chans[i];
+		struct mdev_chan_pdb_snap snap;
+
+		if (!ch->active)
+			continue;
+		mdev_chan_snapshot_pdb_locked(m, ch, &snap, true, false);
+		if (snap.unset)
+			continue;
+		if (!snap.valid) {
+			if (ch->inst_base) {
+				/* Active channel has unknown PDB; fall back conservatively. */
+				mutex_unlock(&m->chan_lock);
+				atomic_inc(&m->va_tlb_gen);
+				mdev_mark_bar1_mapped_pts_dirty(m);
+				return mdev_sync_all_vas(m);
 			}
+			continue;
+		}
+		if (snap.pa == inv_pa && snap.is_sys == inv_sys) {
+			__set_bit(i, match_bm);
+			match_cnt++;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(m->set_pd3); i++) {
+		if (m->set_pd3[i].active &&
+		    m->set_pd3[i].gpa == inv_pa &&
+		    m->set_pd3[i].is_sys == inv_sys) {
+			match_set_pd3 = (int)i;
+			break;
 		}
 	}
 
+	if (match_cnt == 0u && match_set_pd3 < 0) {
+		/* BAR2/BAR3 or unreferenced VAS invalidation: nothing to mirror. */
+		mutex_unlock(&m->chan_lock);
+		return 0;
+	}
+
+	atomic_inc(&m->va_tlb_gen);
+	if (m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) {
+		if (vgpu_fence_queue_take_overflow(m->fence_q, 1u))
+			mdev_mark_pt_full_resync(m);
+		(void)mdev_retire_completed_fences_locked(m);
+		if (vgpu_fence_queue_has_pending(m->fence_q) ||
+		    m->mmu_flush_pending || m->ce_reconcile_pending != 0u) {
+			mutex_unlock(&m->chan_lock);
+			mdev_mark_bar1_mapped_pts_dirty(m);
+			return mdev_sync_all_vas(m);
+		}
+	}
+
+	mutex_lock(&m->pt_lock);
+	if (smp_load_acquire(&m->bar1_has_pt_overlap))
+		mdev_mark_bar1_mapped_pts_dirty_locked(m, true);
+	mdev_drain_dirty_pt_pages(m);
+	if (!inv_sys && !m->mmu_flush_pending && list_empty(&m->ce_pre_overlays)) {
+		struct vgpu_pt_node *root = mdev_pt_find_locked(m, inv_pa, false, rlvl);
+		if (root && !root->dirty && !root->child_dirty && !root->has_sys_desc) {
+			bool all_ok = true;
+			for_each_set_bit(i, match_bm, m->chan_hi_water) {
+				struct vgpu_guest_chan *ch = &m->chans[i];
+				struct mdev_chan_pdb_snap snap;
+				u64 want_priv;
+
+				/* Atomic snapshot + match revalidation under pdb_lock while pt_lock is held. */
+				mdev_chan_snapshot_pdb_locked(m, ch, &snap, true, true);
+				if (snap.unset || snap.pa != inv_pa || snap.is_sys != inv_sys) {
+					all_ok = false;
+					break;
+				}
+				want_priv = (ch->shadow && ch->shadow->is_v3)
+					? (u64)root->priv_pd4_dma
+					: (u64)root->priv_pd3_dma;
+				if (!mdev_chan_inst_clean_locked(m, ch, &snap, (u64)root->dma,
+								 want_priv, m->pt_mirror_gen)) {
+					all_ok = false;
+					break;
+				}
+			}
+			if (all_ok) {
+				mutex_unlock(&m->pt_lock);
+				atomic64_inc(&m->prof_vas_fast);
+				mutex_unlock(&m->chan_lock);
+				return 0;
+			}
+		}
+	}
+	mutex_unlock(&m->pt_lock);
+
+	vas_t0 = ktime_get_ns();
+	m->pt_any_changed = false;
+	{
+		bool synced_inv_root = false;
+
+		for_each_set_bit(i, match_bm, m->chan_hi_water) {
+			struct vgpu_guest_chan *ch = &m->chans[i];
+			struct mdev_chan_pdb_snap post_snap;
+			bool inst_updated = false;
+			int rc;
+
+			rc = mdev_sync_chan_vas(m, ch, pre_pa, pre_sys, pre_dma,
+						pre_mirror_gen, &done_gen, NULL, &inst_updated);
+			if (rc != 0) {
+				ret = rc;
+			} else if (ch->mirror_pd3_dma != 0ULL) {
+				mdev_chan_snapshot_pdb_locked(m, ch, &post_snap, true, false);
+				if (post_snap.valid && !post_snap.unset &&
+				    post_snap.pa == inv_pa && post_snap.is_sys == inv_sys) {
+					synced_inv_root = true;
+					pre_pa = inv_pa;
+					pre_sys = inv_sys;
+					pre_dma = ch->mirror_pd3_dma;
+					pre_mirror_gen = done_gen;
+				}
+			}
+			if (rc == 0 && inst_updated)
+				mdev_tu102_record_preempt_locked(m, &preempt_cnt, ch->hc, ch->hp);
+		}
+		if (!synced_inv_root && match_set_pd3 >= 0) {
+			u32 vc = 0, sc = 0;
+			int mrc = mdev_mirror_pd3_root(m, inv_pa, inv_sys,
+						       &m->set_pd3[match_set_pd3].mirror_dma, &vc, &sc);
+			if (mrc != 0)
+				ret = mrc;
+		}
+	}
+	if (m->pt_any_changed) {
+		m->mmu_flush_pending = true;
+		atomic_inc(&m->va_tlb_gen);
+	}
+	if (ret != 0)
+		mdev_mark_pt_full_resync(m);
+	atomic64_inc(&m->prof_vas_slow);
+	atomic64_add(ktime_get_ns() - vas_t0, &m->prof_vas_slow_ns);
+
+	ret = mdev_finish_vas_flush_locked(m, ret, preempt_cnt, NULL);
+	if (ret == 0 && !m->mmu_flush_pending && m->ce_reconcile_pending == 0u) {
+		for_each_set_bit(i, match_bm, m->chan_hi_water) {
+			struct vgpu_guest_chan *ch = &m->chans[i];
+			if (!ch->active)
+				continue;
+			if (ch->submit.lifecycle == VGPU_CHAN_LC_PREPARING &&
+			    ch->inst_protected && ch->mirror_installed)
+				(void)vgpu_chan_submit_publish_active(&ch->submit, 1u, 1u, 1u);
+			if (ch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE)
+				(void)vgpu_chan_submit_note_flushed(&ch->submit, m->mirror_epoch);
+		}
+	}
 	mutex_unlock(&m->chan_lock);
 	return ret;
 }
@@ -2534,6 +3075,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						any_protected = true;
 						if (memcmp(old_pdb, ch->guest_pdb, sizeof(old_pdb)) != 0) {
 							ch->mirror_installed = false;
+							ch->inst_verify_gen++;
 							ch->pdb_epoch++;
 							ch->pd3_cache_gen = 0;
 							atomic_inc(&m->va_tlb_gen);
@@ -2547,6 +3089,8 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 					if (pa < ch->inst_base + VGPU_RAMIN_SC_PDB_END &&
 					    pa + len > ch->inst_base + VGPU_RAMIN_SC_PDB_OFF) {
 						any_protected = true;
+						ch->inst_verify_gen++;
+						atomic_set(&m->pt_vram_dirty, 1);
 					}
 				}
 			}
@@ -2597,14 +3141,15 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 					u64 last_pg = (pa + (len ? len - 1ULL : 0ULL)) & ~0xfffULL;
 					while (pg <= last_pg) {
 						unsigned long bit = (unsigned long)((pg >> 12) & 0xffffULL);
-						if (test_bit(bit, m->pt_page_bloom)) {
-							mdev_mark_pt_page_dirty(m, pg);
-							mdev_bar1_mark_dirty(m);
-						}
+						if (test_bit(bit, m->pt_page_bloom))
+							mdev_mark_pt_page_dirty_mask(m, pg,
+										     mdev_pt_range_cl_mask(pg, pa, len));
 						if (test_bit(bit, m->bar_pt_bloom)) {
 							atomic_inc(&m->bar_tlb_gen);
 							mdev_bar1_mark_dirty(m);
 						}
+						if (test_bit(bit, m->bar1_pt_bloom))
+							mdev_bar1_mark_dirty(m);
 						if (m->slice.size > 0x200000ULL && pg == m->slice.size - 0x200000ULL &&
 						    pa < (m->slice.size - 0x200000ULL) + 8ULL) {
 							/* Legacy guest write to bar1PdeBase[0..7] clears cached BAR1 root
@@ -2626,8 +3171,6 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 							spin_unlock_irqrestore(&m->bar_root_lock, rflags);
 							if (cleared)
 								mdev_bar1_mark_dirty(m);
-						} else if (test_bit(bit, m->bar1_pt_bloom)) {
-							mdev_bar1_mark_dirty(m);
 						}
 						if (pg > last_pg - 0x1000ULL)
 							break;
@@ -2694,6 +3237,8 @@ static int32_t mdev_gmmu_walk_read_cb(void *ctx, uint64_t pa, uint32_t is_sys,
 
 	if (is_sys == 0u) {
 		set_bit((unsigned long)((pa >> 12) & 0xffffULL), wc->bloom);
+		if (wc->bloom == wc->m->bar_pt_bloom)
+			mdev_note_bar_pt_page(wc->m, pa);
 		smp_mb();
 	}
 	rc = mdev_guest_mem_rw(wc->m, pa, is_sys != 0u, dst, len, false);
@@ -3290,6 +3835,7 @@ static bool mdev_revoke_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
+	WRITE_ONCE(m->bar1_has_sys_pt, false);
 	smp_store_release(&m->bar1_has_pt_overlap, false);
 	flush_ok = mdev_zero_bar1_slot_pts_locked(d, bslot, m->bar1_pd0_cache);
 	spin_lock_irqsave(&m->bar1_sync_lock, bflags);
@@ -3347,19 +3893,14 @@ static void mdev_mark_bar1_mapped_pts_dirty_locked(struct vgpu_rs_mdev *m,
 		pa = node->guest_pa & ~0xfffULL;
 		if (mdev_pa_in_bar1_mapped_locked(m, pa)) {
 			node->dirty = true;
+			node->dirty_cl_mask = ~0ULL;
 			hits++;
 			if (mdev_propagate_child_dirty(node))
 				any_multi = true;
 		}
 	}
-	if (any_multi) {
-		u8 max_dir_lvl = mdev_is_v3(m) ? 3u : 2u;
-		list_for_each_entry(node, &m->pt_list, lnode) {
-			u8 lvl = node->level & 0x7fu;
-			if (lvl <= max_dir_lvl || (mdev_is_v3(m) && lvl == 6u))
-				node->child_dirty = true;
-		}
-	}
+	if (any_multi)
+		mdev_broadcast_dir_dirty_locked(m);
 	if (update_overlap_cache)
 		smp_store_release(&m->bar1_has_pt_overlap, hits > 0u);
 	if (hits > 0u) {
@@ -3406,6 +3947,7 @@ static void mdev_bar1_note_pt_bloom_cb(void *ctx, uint64_t pa)
 	struct mdev_bar1_cb_ctx *c = (struct mdev_bar1_cb_ctx *)ctx;
 	set_bit((unsigned long)((pa >> 12) & 0xffffULL), c->m->pt_page_bloom);
 	set_bit((unsigned long)((pa >> 12) & 0xffffULL), c->m->bar1_pt_bloom);
+	mdev_note_bar_pt_page(c->m, pa);
 }
 
 static void mdev_bar1_note_4k_cb(void *ctx, uint64_t gpa)
@@ -3431,7 +3973,7 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	struct vgpu_bar1_mirror_ops mops;
 	u64 pd3e, pd2_pa = 0, e1 = 0, pd1_pa = 0, e0 = 0, pd0_pa = 0;
 	u32 tag2, tag1, tag0, inst_cnt;
-	bool pd0_sys;
+	bool pd0_sys, bar1_sys = false;
 	uint64_t target_gen = 0;
 	unsigned long bflags, rflags;
 	bool was_synced, revoked;
@@ -3459,8 +4001,11 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 		u32 tag3 = pd3e ? vgpu_gmmu_decode_pde_v3(pd3e, 0u, &pd3_pa) : 0u;
 		if (tag3 < 2u)
 			return (was_synced && !mdev_revoke_bar1_hw_locked(m, bslot)) ? -EIO : 0;
-		if (tag3 == 2u)
+		if (tag3 == 2u) {
 			set_bit((unsigned long)((pd3_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+			mdev_note_bar_pt_page(m, pd3_pa);
+		} else if (tag3 == 3u)
+			bar1_sys = true;
 		if (mdev_guest_mem_rw(m, pd3_pa, tag3 == 3u, &e3, 8, false)) {
 			if (was_synced)
 				(void)mdev_revoke_bar1_hw_locked(m, bslot);
@@ -3472,8 +4017,10 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	}
 	if (tag2 < 2u)
 		return (was_synced && !mdev_revoke_bar1_hw_locked(m, bslot)) ? -EIO : 0;
-	if (tag2 == 2u)
+	if (tag2 == 2u) {
 		set_bit((unsigned long)((pd2_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+		mdev_note_bar_pt_page(m, pd2_pa);
+	}
 	if (mdev_guest_mem_rw(m, pd2_pa, tag2 == 3u, &e1, 8, false)) {
 		if (was_synced)
 			(void)mdev_revoke_bar1_hw_locked(m, bslot);
@@ -3483,8 +4030,10 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 			     : vgpu_gmmu_decode_pde_v1(e1, 0u, &pd1_pa);
 	if (tag1 < 2u)
 		return (was_synced && !mdev_revoke_bar1_hw_locked(m, bslot)) ? -EIO : 0;
-	if (tag1 == 2u)
+	if (tag1 == 2u) {
 		set_bit((unsigned long)((pd1_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+		mdev_note_bar_pt_page(m, pd1_pa);
+	}
 	if (mdev_guest_mem_rw(m, pd1_pa, tag1 == 3u, &e0, 8, false)) {
 		if (was_synced)
 			(void)mdev_revoke_bar1_hw_locked(m, bslot);
@@ -3496,19 +4045,42 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 		return (was_synced && !mdev_revoke_bar1_hw_locked(m, bslot)) ? -EIO : 0;
 	pd0_sys = (tag0 == 3u);
 
+	/* Register VID PD0 BEFORE reading g_pd0 with smp_mb() so concurrent
+	 * PRAMIN writes to PD0 cannot escape bar1_pt_bloom tracking (Astra H7). */
+	if (!pd0_sys) {
+		set_bit((unsigned long)((pd0_pa >> 12) & 0xffffULL), m->pt_page_bloom);
+		set_bit((unsigned long)((pd0_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+		mdev_note_bar_pt_page(m, pd0_pa);
+		smp_mb();
+	}
+
 	if (mdev_guest_mem_rw(m, pd0_pa, pd0_sys, g_pd0, (size_t)bslot->pd0_bytes, false)) {
 		(void)mdev_revoke_bar1_hw_locked(m, bslot);
 		return -EIO;
 	}
-
-	if (tag2 == 2u)
-		set_bit((unsigned long)((pd2_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
-	if (tag1 == 2u)
-		set_bit((unsigned long)((pd1_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
-	if (!pd0_sys) {
-		set_bit((unsigned long)((pd0_pa >> 12) & 0xffffULL), m->pt_page_bloom);
-		set_bit((unsigned long)((pd0_pa >> 12) & 0xffffULL), m->bar1_pt_bloom);
+	if (tag2 == 3u || tag1 == 3u || pd0_sys)
+		bar1_sys = true;
+	if (!bar1_sys) {
+		u32 si;
+		for (si = 0; si < bslot->pd0_slots; si++) {
+			u64 g_big = g_pd0[si * 2u];
+			u64 g_sml = g_pd0[si * 2u + 1u];
+			u64 tmp_pa = 0;
+			u32 bt = ((g_big & 1ULL) == 0ULL && g_big != 0ULL)
+				? (mdev_is_v3(m) ? vgpu_gmmu_decode_pde_v3(g_big, 1u, &tmp_pa)
+						 : vgpu_gmmu_decode_pde_v1(g_big, 1u, &tmp_pa))
+				: 0u;
+			u32 st = (g_sml != 0ULL)
+				? (mdev_is_v3(m) ? vgpu_gmmu_decode_pde_v3(g_sml, 0u, &tmp_pa)
+						 : vgpu_gmmu_decode_pde_v1(g_sml, 0u, &tmp_pa))
+				: 0u;
+			if (bt == 3u || st == 3u) {
+				bar1_sys = true;
+				break;
+			}
+		}
 	}
+	WRITE_ONCE(m->bar1_has_sys_pt, bar1_sys);
 
 	cb_ctx.m = m;
 	cb_ctx.new_4k_bloom = new_4k_bloom;
@@ -3522,8 +4094,9 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	memset(&mstats, 0, sizeof(mstats));
 	inst_cnt = mdev_snapshot_inst_bases(m, m->inst_snap, ARRAY_SIZE(m->inst_snap));
 	/* Publish conservative true BEFORE in-place hardware BAR1 leaf updates so any
-	 * concurrent doorbell blocks on pt_lock and scans updated BAR1 mappings (Astra PR12 R1 #5). */
+	 * concurrent doorbell/invalidate blocks on pt_lock and scans updated BAR1 mappings. */
 	smp_store_release(&m->bar1_has_pt_overlap, true);
+	smp_store_release(&m->bar1_has_bar_pt_overlap, true);
 	{
 		int32_t m_rc;
 		if (mdev_is_v3(m)) {
@@ -3568,6 +4141,28 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 		smp_store_release(&m->bar1_has_pt_overlap, m->bar1_has_mapped_vram);
 	} else if (!m->bar1_has_mapped_vram) {
 		smp_store_release(&m->bar1_has_pt_overlap, false);
+	}
+	{
+		bool bar_pt_ov = false;
+
+		if (m->bar1_has_mapped_vram) {
+			unsigned long tflags;
+			u32 bi;
+
+			spin_lock_irqsave(&m->va_tlb_lock, tflags);
+			if (m->bar_pt_overflow) {
+				bar_pt_ov = true;
+			} else {
+				for (bi = 0; bi < m->bar_pt_cnt; bi++) {
+					if (mdev_pa_in_bar1_mapped_locked(m, m->bar_pt_pages[bi])) {
+						bar_pt_ov = true;
+						break;
+					}
+				}
+			}
+			spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
+		}
+		smp_store_release(&m->bar1_has_bar_pt_overlap, bar_pt_ov);
 	}
 
 	{
