@@ -155,27 +155,35 @@ jobs:
           cat dist/SHA256SUMS
 
           PRERELEASE_FLAG=""
-          if [[ "${TAG}" == *-* || "${TAG}" == v0.* ]]; then
+          BANNER_LABEL="Experimental Software"
+          if [[ "${TAG}" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
+            BANNER_LABEL="Experimental Pre-release"
           fi
 
           cat > /tmp/release_notes.md <<EOF
-          > **Experimental Pre-release** — \`vgpu_rs\` takes full control of a physical GPU and is not yet audited by an independent human security team. Do not rely on it to isolate untrusted tenants.
+          > **${BANNER_LABEL}** — \`vgpu_rs\` takes full control of a physical GPU and is not yet audited by an independent human security team. Do not rely on it to isolate untrusted tenants.
 
           ### Highlights in ${TAG}
-          - **Windows 11 26H2 (\`Build 26300\`, WDDM 3.2) Verified Live PASS (\`#55\`, \`#70\`):** Eliminates the WDDM 3.2 async paging CE pipelining deadlock (\`22.67 s\` QEMU BQL AB-BA stall → \`25.4 ms\`), strips HAGS \`NV_SCHEDULER\` (\`0xcbcb\`) from \`GET_CLASSLIST_V2\` and allocs, and verifies live Win11 26H2 + WHQL \`572.83\` + HDA audio on RTX 3090 (\`HwSchMode=1\` + reboot before driver install; CUDA + 128 MiB pinned host in \`15 ms\` + 64 MiB bit-exact DMA + D3D11 \`fl=0xB000\` + \`Event4101=0\` + \`0\` MMU faults).
-          - **R620+ (\`621.47\`) Guest Driver Control Translation (\`#76\`):** Clean-room \`621.47\` → \`570.144\` host GSP-RM control size translation for \`0x0080_0292\` (\`804 ↔ 404 B\`), \`0x0080_1306\` (\`88 ↔ 80 B\`), and \`0x0080_1f02\` (\`16 ↔ 12 B\` with \`instanceId\` relocation), fail-closed on truncated replies.
-          - **Performance & CE Isolation Hardening (\`#69\`):** Disables PCIe ASPM L0s/L1 on probe, adds 4x-unrolled \`readq\` PRAMIN fast path, validates physical block-linear CE transfers with Verus \`ce_blocklinear_surface_bytes\`, raises GPE batch cap to 1 MiB (\`262,144\` DW) with bounded staging, adds \`0x40\` work-token negative cache, and hardens \`mdev_sync_all_vas\` sibling checks.
-          - **Blackwell (\`GB202\`) & Turing (\`TU102\`) Hardening (\`#70\`):** Programs GB202 52-bit NISO sysmem flush page (\`0x008a1d58/5c\`) while keeping guest reads virtualized zero, and adds TU102 40-bit \`GFP_DMA32\` guard.
-          - **Included from \`v0.8.0-alpha.1\`:** Host Physical CE MEMSET VRAM Scrubber (\`#34\`, \`~17.7x\` faster boot scrub / \`21–33x\` faster slice scrub), guest board-wide clock/fan/power control denial (\`#61\`), physical PCI subsystem ID reflection (\`#57\`), \`CONDITIONAL_INTR\` Vulkan timeline semaphores (\`#56\`), Ada (\`AD10x\`) cold-boot fix (\`#53\`/\`#62\`), \`scripts/probe-gpu.sh\`, \`docs/GUEST_AUDIO.md\`, and \`docs/HOST_VIDEO_DESIGN.md\`.
+          - **Targeted MMU Invalidation, 64-Byte Cacheline Dirty Masks & Exact CE Range Scanning (\`#92\`):**
+            - Decodes guest \`MMU_INVALIDATE_PDB\` / \`MMU_INVALIDATE_UPPER_PDB\` (\`ALL_PDB == 0\`) and performs per-doorbell targeted VAS sync on all GPUs, skipping unrelated BAR2/BAR3 invalidations and unrelated VASes.
+            - Tracks per-page 64-byte cacheline dirty masks (\`vgpu_ce_batch_dirty_masks_v1\`) with 64-entry CE dirty/miss rings, and replaces bloom false positives on large (>64 KiB) physical VRAM scrubs with exact \`O(pt_nodes)\` overlap checks + trusted-completion rescanning (dropping full PT resyncs during 30× \`cuCtxCreate\`/\`Destroy\` by \`-98.2%\`).
+            - Verified 3-way RTX 3090 benchmark (\`570.144\`): **840.6 GB/s** VRAM DtoD (\`99.95%\` native), **37.5–37.7 TFLOP/s** FP32 compute (\`~100%\` native), **34.5 µs** sync launch (\`2.2×\` faster than \`open-iov 1.0.14\`), **199–206 ms** 200× 4 MiB alloc/free (\`1.5×\` faster than \`1.0.14\`), **92 ms** 4 GiB CE VRAM scrub, **271 ms** clean teardown (\`WPR2_HI=0x0\`), **0 guest Xids / 0 host MMU faults**, plus 3-cycle 512 MiB \`0xCAFEBABE\` canary soak (\`leaked_words=0\`) and 2-VM concurrent isolation pass.
+            - Hardened across 4 rounds of Astra 6.3 (\`gpt-6.3-astra\`) review, Verus SMT, Kani BMC, \`panic-never\` (\`130/130 TCB_SYMS\`), \`KCFLAGS="-Werror" W=1\`, and \`elf-audit\`.
+          - **Oversized Continuation RPCs & Discrete GPC P0 Clock Floor (\`#91\`):** Supports >64 KiB multi-chunk continuation RPCs and raises discrete GPU GPC clocks out of idle P8 automatically (\`gpc_clock_mode=auto\` default), restoring full P0 compute/memory clocks.
+          - **BAR0 \`VFIO_DEVICE_IOEVENTFD\` & Active/Warm RPC Polling (\`#90\`):** Async kernel doorbell fast path via \`ioeventfd\`, lower-latency RPC polling, and \`VM_DONTCOPY\` hardening.
+          - **Non-Contig SYSMEM Bounce Reclamation & \`DUP_OBJECT\` Tracking (\`#89\`, \`#87\`):** Reclaims non-contiguous SYSMEM bounce buffers on \`FREE\` and tracks duplicated TSG / \`ALLOC_MEMORY\` handles cleanly.
+          - **Opt-In Host Video Output (\`#85\`) & Native \`.deb\` / \`.rpm\` / Multi-Arch DKMS Packaging (\`#84\`):** Ships build-time opt-in Host Video Output (Option D behind \`VGPU_HOST_VIDEO=1\`) alongside \`x86_64\` and \`aarch64\` DKMS tarballs, \`.deb\`, and \`.rpm\` packages.
+          - **Windows 11 26H2 (\`Build 26300\`, WDDM 3.2) Verified Live PASS (\`#55\`, \`#70\`):** Eliminates the WDDM 3.2 async paging CE pipelining deadlock, strips HAGS \`NV_SCHEDULER\` (\`0xcbcb\`), and verifies live Win11 26H2 + WHQL \`572.83\` + HDA audio on RTX 3090 (\`HwSchMode=1\` + reboot before driver install).
+          - **R620+ (\`621.47\`) Control Translation (\`#76\`), Host CE MEMSET VRAM Scrubber (\`#34\`), & Multi-Arch Hardening (\`#69\`, \`#70\`):** Clean-room \`621.47\` → \`570.144\` control translation, \`~21–33×\` faster CE MEMSET slice scrubbing, PCIe ASPM disable, GB202 52-bit NISO flush page, TU102 40-bit \`GFP_DMA32\` guard, \`scripts/probe-gpu.sh\`, \`docs/GUEST_AUDIO.md\`, and \`docs/HOST_VIDEO_DESIGN.md\`.
 
           ### Hardware Support Status (Verified vs. Experimental / Untested)
           - **Maintainer-Verified on Real Hardware (4 GPUs):**
             - **GeForce RTX 2080 SUPER Max-Q** (\`TU104\`, \`10de:1ed3\`, 8 GiB, \`x86_64\`, \`570.144\`)
-            - **GeForce RTX 3090** (\`GA102\`, \`10de:2204\`, 24 GiB, \`x86_64\`, \`570.144\`) — Linux \`570.144\` & Windows \`572.83\` WDDM, 2-VM concurrent + CE MEMSET scrub + 1 GiB zero-leak audit verified.
+            - **GeForce RTX 3090** (\`GA102\`, \`10de:2204\`, 24 GiB, \`x86_64\`, \`570.144\`) — Linux \`570.144\` & Windows \`572.83\` WDDM, 2-VM concurrent + CE MEMSET scrub + 512 MiB/1 GiB zero-leak canary audit verified.
             - **GeForce RTX 5090** (\`GB202\`, \`10de:2b85\`, 32 GiB, \`x86_64\`, \`570.144\`) — Linux \`570.144\` & Windows \`572.83\` WDDM, 8 GiB native ReBAR EPT BAR1.
             - **NVIDIA DGX Spark (GB10)** (\`GB20B\`, \`10de:2e12\`, unified \`0FB\` sysmem, \`aarch64\`, \`580.178.04\`) — Linux ARM64 \`580.178.04\`, up to 9 concurrent VMs.
-          - **Community-Reported Working (Linux):** RTX A6000 (\`10de:2230\`, \`#52\`), RTX 3060 LHR (\`10de:2504\`, \`#55\`), RTX 4060 (\`10de:2882\`, \`#62\`), RTX 5070 (\`10de:2f04\`, \`#54\`).
+          - **Community-Reported Working (Linux):** RTX A6000 (\`10de:2230\`, \`#52\`), RTX 3080 (\`10de:2206\`, \`#47\`), RTX 3060 LHR (\`10de:2504\`, \`#55\`), RTX 4060 (\`10de:2882\`, \`#62\`), RTX 5070 (\`10de:2f04\`, \`#54\`).
           - **Admitted — Experimental / Untested (231 discrete \`570.144\` PCI IDs):**
             - **Turing \`TU10x\` / \`TU11x\` (82 PCI IDs)**, **Ampere \`GA10x\` (85 PCI IDs)**, **Ada Lovelace \`AD10x\` (51 PCI IDs)**, **Blackwell \`GB20x\` (13 PCI IDs)**.
           - **Not Supported (Fail-Closed):** Pre-Turing (Pascal/Volta), Blackwell \`GB206\`/\`GB207\` (RTX 5060/5050, post-\`570.144\`), and datacenter compute (\`GA100\`/\`GH100\`/\`GB100\`).
