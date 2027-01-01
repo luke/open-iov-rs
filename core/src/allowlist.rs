@@ -157,7 +157,7 @@ pub open spec fn spec_classify_deferred_icmd(icmd: u32) -> Action {
 }
 
 /// Exact spec predicate: is guest-supplied handle `gh` a forged foreign root
-/// prefix (`0xc1a1xxxx..0xc1b8xxxx`, `0xc1d1xxxx..0xc1dfxxxx`, or unowned
+/// prefix (`0xc1a1xxxx..0xc1c0xxxx`, `0xc1d1xxxx..0xc1dfxxxx`, or unowned
 /// `host_client`)?
 pub open spec fn spec_is_foreign_root_handle(
     gh: u32,
@@ -169,7 +169,7 @@ pub open spec fn spec_is_foreign_root_handle(
         false
     } else {
         let pfx = gh & 0xffff_0000u32;
-        if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1b8_0000u32)
+        if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1c0_0000u32)
             || (pfx >= 0xc1d1_0000u32 && pfx <= 0xc1df_0000u32)
         {
             true
@@ -363,7 +363,7 @@ pub fn is_foreign_root_handle(
     ensures
         r == spec_is_foreign_root_handle(gh, is_internal, host_client, owned_in_map),
         (!is_internal && (gh & 0xffff_0000u32) >= 0xc1a1_0000u32
-            && (gh & 0xffff_0000u32) <= 0xc1b8_0000u32) ==> r,
+            && (gh & 0xffff_0000u32) <= 0xc1c0_0000u32) ==> r,
         (!is_internal && (gh & 0xffff_0000u32) >= 0xc1d1_0000u32
             && (gh & 0xffff_0000u32) <= 0xc1df_0000u32) ==> r,
         (!is_internal && gh != 0 && gh == host_client && !owned_in_map) ==> r,
@@ -375,7 +375,7 @@ pub fn is_foreign_root_handle(
         return false;
     }
     let pfx = gh & 0xffff_0000u32;
-    if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1b8_0000u32)
+    if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1c0_0000u32)
         || (pfx >= 0xc1d1_0000u32 && pfx <= 0xc1df_0000u32)
     {
         return true;

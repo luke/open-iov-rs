@@ -707,6 +707,7 @@ uint32_t vgpu_release_is_reusable(const struct vgpu_release_fsm *rel);
 uint32_t vgpu_release_is_quarantined(const struct vgpu_release_fsm *rel);
 uint32_t vgpu_release_can_restart_same_owner(const struct vgpu_release_fsm *rel);
 int32_t vgpu_release_reacquire_slice(struct vgpu_release_fsm *rel,
+				     uint32_t new_vm_id,
 				     uint64_t new_generation,
 				     uint64_t new_base,
 				     uint64_t new_size);

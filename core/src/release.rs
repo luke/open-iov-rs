@@ -70,7 +70,7 @@ pub enum ReleaseOp {
     MarkSysUnpinned,
     ConfirmScrub(bool),
     Quarantine,
-    ReacquireSlice(u64, VramSlice),
+    ReacquireSlice(u32, u64, VramSlice),
 }
 
 /// Per-VM teardown FSM carrying monotonic boolean witness bits for each step.
@@ -132,17 +132,17 @@ pub open spec fn witness_mono(before: ReleaseMachine, after: ReleaseMachine) -> 
 }
 
 /// Spec: per-operation monotonicity across generations — either within-generation
-/// [`witness_mono`], or a verified `Scrubbed -> Active` reacquisition for the same
-/// VM with strictly greater generation and identical slice size.
+/// [`witness_mono`], or a verified `Scrubbed -> Active` reacquisition with a
+/// valid active `vm_id` (`>= 1`), strictly greater generation, and valid 2 MiB-aligned
+/// discrete VRAM slice (allowing both relocation and resize-on-resume, #101).
 pub open spec fn spec_op_mono(before: ReleaseMachine, after: ReleaseMachine) -> bool {
     witness_mono(before, after)
         || (before.state == ReleaseState::Scrubbed
             && after.state == ReleaseState::Active
             && before.slice.size != 0u64
-            && after.owner.vm == before.owner.vm
+            && after.owner.vm.0 != 0u32
             && after.owner.generation.0 > before.owner.generation.0
             && spec_slice_ok(after.slice)
-            && after.slice.size == before.slice.size
             && before.closed && before.preempted && before.leaves_cleared
             && before.invalidated && before.vas_freed && before.unpinned && before.scrubbed)
 }
@@ -246,16 +246,16 @@ pub open spec fn spec_apply_op(m: ReleaseMachine, op: ReleaseOp) -> ReleaseMachi
             state: ReleaseState::Quarantined,
             ..m
         },
-        ReleaseOp::ReacquireSlice(new_gen, new_slice) => match m.state {
+        ReleaseOp::ReacquireSlice(new_vm_id, new_gen, new_slice) => match m.state {
             ReleaseState::Scrubbed => {
                 if m.slice.size != 0u64
+                    && new_vm_id != 0u32
                     && new_gen > m.owner.generation.0
                     && spec_slice_ok(new_slice)
-                    && new_slice.size == m.slice.size
                 {
                     ReleaseMachine {
                         state: ReleaseState::Active,
-                        owner: OwnerKey { vm: m.owner.vm, generation: Generation(new_gen) },
+                        owner: OwnerKey { vm: VmId(new_vm_id), generation: Generation(new_gen) },
                         slice: new_slice,
                         closed: false,
                         preempted: false,
@@ -682,26 +682,28 @@ impl ReleaseMachine {
     }
 
     /// Transition a cleanly `Scrubbed` discrete-VRAM machine back to `Active` on
-    /// a newly allocated (possibly relocated) VRAM slice with a strictly greater
-    /// generation counter (`OwnerKey`), enabling same-mdev VRAM eviction and
-    /// relocatable resume for GPU oversubscription (#99).
+    /// a newly allocated (possibly relocated and/or resized) VRAM slice with a
+    /// valid active `new_vm_id` (`>= 1`) and strictly greater generation counter
+    /// (`OwnerKey`), enabling VRAM eviction, relocatable resize-on-resume, and
+    /// dynamic `vm_id` leasing across 64+ parked mdevs (#99, #101).
     ///
     /// Refused unless:
     /// * `self.state == ReleaseState::Scrubbed` (all 7 teardown + physical scrub
     ///   steps completed; `Quarantined` remains strictly terminal),
     /// * `self.slice.size != 0` (discrete VRAM mdev, not `0FB`),
+    /// * `new_vm_id != 0` (valid leased active VM slot),
     /// * `new_generation > self.owner.generation` (strictly monotonic `OwnerKey`
     ///   preventing ABA/stale handle or token reuse),
-    /// * `slice_ok(new_slice)` and `new_slice.size == self.slice.size` (valid
-    ///   2 MiB-aligned slice matching the VM's advertised VRAM size, at any free
-    ///   `new_slice.base`).
+    /// * `slice_ok(new_slice)` (valid non-zero 2 MiB-aligned slice at any free
+    ///   `new_slice.base` and any valid 2 MiB-aligned `new_slice.size`).
     ///
     /// # Errors
     /// * [`ReleaseError::Quarantined`] if permanently quarantined.
-    /// * [`ReleaseError::WrongState`] if not `Scrubbed`, `0FB`, non-monotonic
-    ///   generation, or invalid/mismatched `new_slice`.
+    /// * [`ReleaseError::WrongState`] if not `Scrubbed`, `0FB`, `new_vm_id == 0`,
+    ///   non-monotonic generation, or invalid `new_slice`.
     pub fn reacquire_slice(
         &mut self,
+        new_vm_id: u32,
         new_generation: u64,
         new_slice: VramSlice,
     ) -> (r: Result<(), ReleaseError>)
@@ -711,7 +713,7 @@ impl ReleaseMachine {
             final(self).wf(),
             spec_op_mono(*old(self), *final(self)),
             spec_step_ok(old(self).state, final(self).state),
-            *final(self) == spec_apply_op(*old(self), ReleaseOp::ReacquireSlice(new_generation, new_slice)),
+            *final(self) == spec_apply_op(*old(self), ReleaseOp::ReacquireSlice(new_vm_id, new_generation, new_slice)),
             old(self).state == ReleaseState::Quarantined ==> (
                 r == Err(ReleaseError::Quarantined)
                     && *final(self) == *old(self)
@@ -720,13 +722,14 @@ impl ReleaseMachine {
             r.is_ok() <==> (
                 old(self).state == ReleaseState::Scrubbed
                     && old(self).slice.size != 0u64
+                    && new_vm_id != 0u32
                     && new_generation > old(self).owner.generation.0
                     && spec_slice_ok(new_slice)
-                    && new_slice.size == old(self).slice.size
             ),
             r.is_ok() ==> (
                 final(self).state == ReleaseState::Active
-                    && final(self).owner.vm == old(self).owner.vm
+                    && final(self).owner.vm.0 == new_vm_id
+                    && final(self).owner.vm.0 != 0u32
                     && final(self).owner.generation.0 == new_generation
                     && final(self).owner.generation.0 > old(self).owner.generation.0
                     && final(self).slice == new_slice
@@ -740,13 +743,13 @@ impl ReleaseMachine {
             ReleaseState::Quarantined => Err(ReleaseError::Quarantined),
             ReleaseState::Scrubbed => {
                 if self.slice.size == 0u64
+                    || new_vm_id == 0u32
                     || new_generation <= self.owner.generation.0
                     || !slice_ok(new_slice)
-                    || new_slice.size != self.slice.size
                 {
                     return Err(ReleaseError::WrongState);
                 }
-                self.owner = OwnerKey { vm: self.owner.vm, generation: Generation(new_generation) };
+                self.owner = OwnerKey { vm: VmId(new_vm_id), generation: Generation(new_generation) };
                 self.slice = new_slice;
                 self.state = ReleaseState::Active;
                 self.closed = false;
@@ -857,11 +860,13 @@ pub proof fn lemma_scrubbed_requires_all_steps(m: ReleaseMachine)
 {
 }
 
-/// **SPEC I7 relocatable re-acquire gate**: `ReacquireSlice` only succeeds from
-/// `Scrubbed` (all 7 teardown + physical scrub steps completed) with strictly
-/// greater generation and identical slice size, and never escapes `Quarantined`.
+/// **SPEC I7 relocatable & resizable re-acquire gate**: `ReacquireSlice` only
+/// succeeds from `Scrubbed` (all 7 teardown + physical scrub steps completed)
+/// with valid active `new_vm_id`, strictly greater generation, and valid 2 MiB-aligned
+/// discrete slice, and never escapes `Quarantined` (#99, #101).
 pub proof fn lemma_reacquire_requires_scrub_and_strict_gen(
     before: ReleaseMachine,
+    new_vm_id: u32,
     new_gen: u64,
     new_slice: VramSlice,
 )
@@ -869,17 +874,17 @@ pub proof fn lemma_reacquire_requires_scrub_and_strict_gen(
         before.wf(),
     ensures
         before.state != ReleaseState::Scrubbed
-            ==> spec_apply_op(before, ReleaseOp::ReacquireSlice(new_gen, new_slice)) == before,
-        spec_apply_op(before, ReleaseOp::ReacquireSlice(new_gen, new_slice)).state
+            ==> spec_apply_op(before, ReleaseOp::ReacquireSlice(new_vm_id, new_gen, new_slice)) == before,
+        spec_apply_op(before, ReleaseOp::ReacquireSlice(new_vm_id, new_gen, new_slice)).state
             == ReleaseState::Active
             && before.state != ReleaseState::Active
             ==> (before.state == ReleaseState::Scrubbed
                 && before.closed && before.preempted && before.leaves_cleared
                 && before.invalidated && before.vas_freed && before.unpinned && before.scrubbed
                 && before.slice.size != 0u64
+                && new_vm_id != 0u32
                 && new_gen > before.owner.generation.0
-                && spec_slice_ok(new_slice)
-                && new_slice.size == before.slice.size),
+                && spec_slice_ok(new_slice)),
 {
 }
 

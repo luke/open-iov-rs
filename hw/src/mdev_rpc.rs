@@ -4085,8 +4085,8 @@ mod tests {
         assert_eq!(ops2.tx_gp_off, 0x00ff_e000_0000);
         assert_eq!(ops2.tx_gp_ent, 2048);
         assert_eq!(ops2.tx_userd_dma, 0x9999_0000);
-        // VM 2 remaps upg 0 -> 16 (0x10 << 12 = 0x10000), preserving ChID bank isolation!
-        assert_eq!(ops2.tx_flags, 0x0021_0120);
+        // VM 2 remaps upg 0 -> 8 (0x8 << 12 = 0x8000), preserving ChID bank isolation (32 active VMs, #101)!
+        assert_eq!(ops2.tx_flags, 0x0020_8120);
         assert_eq!(ops2.rsp_gp_off, 0x1200_64000);
         assert_eq!(ops2.rsp_gp_ent, 4096);
         assert_eq!(ops2.rsp_flags, 0x0020_0120);

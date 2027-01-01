@@ -493,7 +493,7 @@ int vgpu_rs_ce_scrub_init(struct vgpu_rs_dev *d)
 
 	/* 3. Allocate host-only physical-mode GPFIFO channel ONLY on the Verus-reserved
 	 *    host scrubber ChID 2047 (HOST_SCRUB_UPG=255, idx=7). core/src/rpc_med.rs
-	 *    proves NO guest VM (vm_id 1..=16) can allocate UPG 255 / ChID 2040..=2047.
+	 *    proves NO guest VM (vm_id 1..=32) can allocate UPG 255 / ChID 2040..=2047.
 	 *    Never fall back to dynamic ChIDs that could collide with guest VM banks. */
 	memset(ch_params, 0, sizeof(ch_params));
 	put_unaligned_le64(VGPU_SCRUB_VA_BASE + VGPU_SCRUB_GP_OFF, ch_params + 8u);

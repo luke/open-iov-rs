@@ -476,7 +476,7 @@ static int mdev_bind_doorbell_token(struct vgpu_rs_mdev *m, u32 guest_tok, u32 *
 	bool tok_shape_ok = is_v3 ? ((guest_tok & 0xff80f000u) == 0x40000000u) : true;
 	u32 req_runlist = is_v3 ? ((guest_tok >> 16) & 0x7fu) : (guest_tok >> 16);
 	u32 req_chid = is_v3 ? (guest_tok & 0xfffu) : (guest_tok & 0xffffu);
-	u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * 128u) : 0u;
+	u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * VGPU_VM_CHID_STRIDE) : 0u;
 	int tlk_rc;
 
 	mutex_lock(&m->chan_lock);
@@ -526,7 +526,7 @@ static int mdev_bind_doorbell_token(struct vgpu_rs_mdev *m, u32 guest_tok, u32 *
 			if (!rl_ok)
 				continue;
 			gchid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
-			if ((ch->flags & 0x200000u) && req_chid < 128u && gchid == req_chid)
+			if ((ch->flags & 0x200000u) && req_chid < VGPU_VM_CHID_STRIDE && gchid == req_chid)
 				matched_gchid = true;
 			else if (!is_v3 && !(ch->flags & 0x200000u) && ch->cid == req_chid)
 				matched_cid = true;
@@ -538,7 +538,8 @@ static int mdev_bind_doorbell_token(struct vgpu_rs_mdev *m, u32 guest_tok, u32 *
 				bool had_old = false;
 				int irc;
 
-				if (is_v3 && host_chid >= 4096u)
+				if ((is_v3 && host_chid >= 4096u) ||
+				    (host_chid >= 2040u && host_chid <= 2047u))
 					continue;
 				bound_host_tok = is_v3
 					? (0x40000000u | (req_runlist << 16) | (host_chid & 0xfffu))

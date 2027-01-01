@@ -3603,6 +3603,10 @@ void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d)
 			(void)mdev_flush_phys_mmu(d);
 		}
 	}
+	if (d->bar1_wc_reserved) {
+		arch_io_free_memtype_wc(d->bar1_phys_base, d->bar1_phys_len);
+		d->bar1_wc_reserved = false;
+	}
 	d->bar1_hw_ready = false;
 	d->bar1_rebar_mode = false;
 	d->bar1_vram_pd1_pa = 0;
@@ -3724,6 +3728,10 @@ void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
 	u64 orig_pd3e = 0, orig_pd2e0 = 0, orig_pd1_pa = 0, orig_pd1e0 = 0, orig_pd0_pa = 0;
 	struct vgpu_bar1_layout lay;
 
+	if (d->bar1_wc_reserved) {
+		arch_io_free_memtype_wc(d->bar1_phys_base, d->bar1_phys_len);
+		d->bar1_wc_reserved = false;
+	}
 	d->bar1_hw_ready = false;
 	d->bar1_rebar_mode = false;
 	d->bar1_vram_pd1_pa = 0;
@@ -3826,6 +3834,23 @@ void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
 				  vgpu_hw_bar1_selftest_slot(d, last_slot.pd0_pa, last_slot.hw_bar1_off,
 							     test_vram_pa, test_vram_pt_pa, false);
 			if (ok_first && ok_last) {
+				if (!d->bar1_wc_reserved) {
+					if (arch_io_reserve_memtype_wc(d->bar1_phys_base,
+								       d->bar1_phys_len) == 0) {
+						d->bar1_wc_reserved = true;
+					} else {
+						/* Fail closed to trapped BAR1 rather than silently
+						 * downgrading demand-fault BAR1 pages to UC- (#101). */
+						memset(new_pd1, 0, sizeof(new_pd1));
+						(void)vgpu_rs_phys_vram_rw(d,
+							orig_pd1_pa + (u64)VGPU_MDEV_BAR1_REBAR_PD1_BASE * 8ULL,
+							new_pd1, (size_t)pd1_cnt * 8u, true);
+						(void)mdev_flush_phys_mmu(d);
+						pr_warn("vgpu_rs: arch_io_reserve_memtype_wc failed for BAR1 %pa — using trapped BAR1\n",
+							&d->bar1_phys_base);
+						return;
+					}
+				}
 				d->bar1_layout = lay;
 				d->bar1_rebar_mode = true;
 				d->bar1_vram_pd1_pa = orig_pd1_pa;
@@ -3881,6 +3906,16 @@ void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
 		if (vgpu_hw_bar1_selftest_slot(d, s0.pd0_pa, s0.hw_bar1_off,
 					       d->bar1_vram_pt_pool + lay.scratch_off,
 					       d->bar1_vram_pt_pool + lay.scratch_off + 0x100000ULL, true)) {
+			if (!d->bar1_wc_reserved) {
+				if (arch_io_reserve_memtype_wc(d->bar1_phys_base,
+							       d->bar1_phys_len) == 0) {
+					d->bar1_wc_reserved = true;
+				} else {
+					pr_warn("vgpu_rs: arch_io_reserve_memtype_wc failed for legacy BAR1 %pa — using trapped BAR1\n",
+						&d->bar1_phys_base);
+					return;
+				}
+			}
 			d->bar1_layout = lay;
 			d->bar1_rebar_mode = false;
 			d->bar1_vram_pd1_pa = orig_pd1_pa;

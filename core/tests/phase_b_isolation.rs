@@ -600,30 +600,34 @@ fn rpc_local_denies_guest_board_wide_clock_fan_and_power_controls() {
 }
 
 #[test]
-fn host_ce_scrubber_upg_255_and_chids_2040_2047_are_disjoint_from_all_16_vms() {
+fn host_ce_scrubber_upg_255_and_chids_2040_2047_are_disjoint_from_all_32_vms() {
     use vgpu_core::rpc_med::{
-        HOST_SCRUB_CHID_HI, HOST_SCRUB_CHID_LO, HOST_SCRUB_UPG, remap_chan_chid, remap_chan_upg,
+        HOST_SCRUB_CHID_HI, HOST_SCRUB_CHID_LO, HOST_SCRUB_UPG, VM_CHID_STRIDE, VM_UPG_STRIDE,
+        remap_chan_chid, remap_chan_upg,
     };
 
-    for vm_id in 1u32..=16u32 {
-        for upg in 0u32..16u32 {
+    for vm_id in 1u32..=32u32 {
+        for upg in 0u32..VM_UPG_STRIDE {
             let cflags = 0x0020_0000u32 | (upg << 12) | (7u32 << 8);
             let res = remap_chan_upg(cflags, vm_id);
-            if vm_id == 16 && upg == 15 {
-                assert_eq!(res, None, "VM 16 upg=15 must be rejected (reserved for host scrubber)");
+            if vm_id == 32 && upg == 7 {
+                assert_eq!(res, None, "VM 32 upg=7 must be rejected (reserved for host scrubber)");
             } else {
                 assert!(matches!(res, Some((hc, _)) if ((hc >> 12) & 0x1ffu32) != HOST_SCRUB_UPG));
             }
         }
-        for chid in 0u32..128u32 {
+        for chid in 0u32..VM_CHID_STRIDE {
             let res = remap_chan_chid(chid, vm_id);
-            if vm_id == 16 && chid >= 120 {
-                assert_eq!(res, None, "VM 16 chid={chid} must be rejected (reserved 2040..=2047)");
+            if vm_id == 32 && chid >= 56 {
+                assert_eq!(res, None, "VM 32 chid={chid} must be rejected (reserved 2040..=2047)");
             } else {
                 assert!(matches!(res, Some((h, _)) if !(HOST_SCRUB_CHID_LO..=HOST_SCRUB_CHID_HI).contains(&h)));
             }
         }
     }
+    // Out-of-stride guest UPG/ChID must fail closed.
+    assert_eq!(remap_chan_upg(0x0020_0000u32 | (8u32 << 12), 1), None);
+    assert_eq!(remap_chan_chid(64u32, 1), None);
 }
 
 #[test]
@@ -675,41 +679,42 @@ fn rpc_privileged_controls_and_alloc_classes_denied_without_false_positives() {
 #[test]
 fn release_reacquire_relocatable_slice_requires_scrub_and_strict_gen() {
     let sl1 = VramSlice { base: 0x0040_0000, size: 0x0080_0000 };
-    let sl2 = VramSlice { base: 0x0100_0000, size: 0x0080_0000 }; // relocated base, same size
+    let sl2 = VramSlice { base: 0x0100_0000, size: 0x0200_0000 }; // relocated & resized (8M -> 32M)
     let owner = OwnerKey { vm: VmId(2), generation: Generation(5) };
     let mut rm = ReleaseMachine::new(owner, sl1).unwrap();
 
     // Active / partial teardown must refuse reacquire.
-    assert_eq!(rm.reacquire_slice(6, sl2), Err(ReleaseError::WrongState));
+    assert_eq!(rm.reacquire_slice(2, 6, sl2), Err(ReleaseError::WrongState));
     assert!(rm.close_admission().is_ok());
     assert!(rm.confirm_preempt(true).is_ok());
     assert!(rm.mark_leaves_cleared().is_ok());
     assert!(rm.confirm_invalidate(true).is_ok());
     assert!(rm.confirm_vas_freed(true).is_ok());
     assert!(rm.mark_sys_unpinned().is_ok());
-    assert_eq!(rm.reacquire_slice(6, sl2), Err(ReleaseError::WrongState));
+    assert_eq!(rm.reacquire_slice(2, 6, sl2), Err(ReleaseError::WrongState));
 
     // Complete physical scrub -> Scrubbed.
     assert!(rm.confirm_scrub(true).is_ok());
     assert!(rm.can_reuse_slice());
 
-    // Non-monotonic generation or size/alignment mismatch must fail closed without mutating state.
-    assert_eq!(rm.reacquire_slice(5, sl2), Err(ReleaseError::WrongState));
-    assert_eq!(rm.reacquire_slice(4, sl2), Err(ReleaseError::WrongState));
+    // Zero vm_id, non-monotonic generation, zero/misaligned slice must fail closed without mutating state.
+    assert_eq!(rm.reacquire_slice(0, 6, sl2), Err(ReleaseError::WrongState));
+    assert_eq!(rm.reacquire_slice(2, 5, sl2), Err(ReleaseError::WrongState));
+    assert_eq!(rm.reacquire_slice(2, 4, sl2), Err(ReleaseError::WrongState));
     assert_eq!(
-        rm.reacquire_slice(6, VramSlice { base: 0x0100_0000, size: 0x0040_0000 }),
+        rm.reacquire_slice(2, 6, VramSlice { base: 0x0100_0000, size: 0 }),
         Err(ReleaseError::WrongState)
     );
     assert_eq!(
-        rm.reacquire_slice(6, VramSlice { base: 0x0100_1000, size: 0x0080_0000 }),
+        rm.reacquire_slice(2, 6, VramSlice { base: 0x0100_1000, size: 0x0080_0000 }),
         Err(ReleaseError::WrongState)
     );
     assert_eq!(rm.state, ReleaseState::Scrubbed);
 
-    // Valid relocated slice with strictly newer generation succeeds and resets witness bits.
-    assert_eq!(rm.reacquire_slice(6, sl2), Ok(()));
+    // Valid relocated + resized slice with leased new_vm_id=19 and strictly newer generation succeeds.
+    assert_eq!(rm.reacquire_slice(19, 6, sl2), Ok(()));
     assert_eq!(rm.state, ReleaseState::Active);
-    assert_eq!(rm.owner, OwnerKey { vm: VmId(2), generation: Generation(6) });
+    assert_eq!(rm.owner, OwnerKey { vm: VmId(19), generation: Generation(6) });
     assert_eq!(rm.slice, sl2);
     assert!(!rm.closed && !rm.scrubbed);
 
@@ -722,10 +727,10 @@ fn release_reacquire_relocatable_slice_requires_scrub_and_strict_gen() {
     assert!(zrm.confirm_vas_freed(true).is_ok());
     assert!(zrm.mark_sys_unpinned().is_ok());
     assert!(zrm.confirm_scrub(true).is_ok());
-    assert_eq!(zrm.reacquire_slice(6, sl2), Err(ReleaseError::WrongState));
+    assert_eq!(zrm.reacquire_slice(2, 6, sl2), Err(ReleaseError::WrongState));
 
     // Quarantined remains strictly terminal.
     rm.quarantine();
-    assert_eq!(rm.reacquire_slice(7, sl1), Err(ReleaseError::Quarantined));
+    assert_eq!(rm.reacquire_slice(19, 7, sl1), Err(ReleaseError::Quarantined));
     assert_eq!(rm.state, ReleaseState::Quarantined);
 }

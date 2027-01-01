@@ -2,14 +2,15 @@
 # Operator CLI for open-iov-lab-rs (GA102 RTX 3090 & GB202 RTX 5090 VFIO-mdev vGPU).
 #
 # Subcommands:
-#   build [--rust-only|--kmod-only]   Build vgpu_rs_rust.o_shipped and vgpu_rs.ko
-#   load <bdf> [--unbind]             Reset PCI GPU, load vgpu_rs.ko, verify mdev types
-#   create <bdf> <1g|2g|4g|8g> [uuid] Create an mdev instance and show Verus FbHeap slice
-#   evict <uuid>                      Scrub & release an mdev's VRAM slice back to FbHeap (#99)
-#   resume <uuid>                     Re-acquire a (possibly relocated) VRAM slice for an evicted mdev (#99)
-#   remove <uuid>                     Remove an mdev cleanly (triggers physical VRAM scrub)
-#   status [bdf]                      Show module state, mdev inventory, and dmesg warnings
-#   unload <bdf> [--force]            Unload vgpu_rs and verify clean WPR2_HI=0x00000000 teardown
+#   build [--rust-only|--kmod-only]             Build vgpu_rs_rust.o_shipped and vgpu_rs.ko
+#   load <bdf> [--unbind]                       Reset PCI GPU, load vgpu_rs.ko, verify mdev types
+#   create <bdf> <512m|1g|2g|4g|8g> [uuid]      Create an mdev instance and show Verus FbHeap slice
+#   create-parked <bdf> <512m|1g|2g|4g|8g> [uuid] Create an mdev and immediately evict it to 0-VRAM parked state (#101)
+#   evict <uuid>                                Scrub & release an mdev's VRAM slice back to FbHeap (#99)
+#   resume <uuid> [--size <512m|1g|...|MB>]     Re-acquire a (possibly relocated/resized) VRAM slice (#99, #101)
+#   remove <uuid>                               Remove an mdev cleanly (triggers physical VRAM scrub)
+#   status [bdf]                                Show module state, mdev inventory, and dmesg warnings
+#   unload <bdf> [--force]                      Unload vgpu_rs and verify clean WPR2_HI=0x00000000 teardown
 
 set -euo pipefail
 
@@ -90,25 +91,30 @@ Commands:
       another driver), perform PCI function reset, load vgpu_rs.ko with
       hazard_ack=1 boot_gsp=1, and verify mdev_supported_types appear.
 
-  create <bdf> <1g|2g|4g|8g> [uuid]
-      Create a pci-1g, pci-2g, pci-4g, or pci-8g mdev instance. Generates a UUID
-      via uuidgen if omitted. Prints the created sysfsdev path and Verus FbHeap slice.
+  create <bdf> <512m|1g|2g|4g|8g> [uuid] [--json]
+      Create a pci-512m, pci-1g, pci-2g, pci-4g, or pci-8g mdev instance. Generates
+      a UUID via uuidgen if omitted. Prints the created sysfsdev path and Verus FbHeap slice.
 
-  evict <uuid>
-      Quiesce, physically scrub, and release an mdev's VRAM slice back to Verus
-      FbHeap so another VM can use the freed VRAM (GPU oversubscription, #99).
+  create-parked <bdf> <512m|1g|2g|4g|8g> [uuid] [--json]
+      Create an mdev and immediately evict it into 0-VRAM parked state (releasing
+      its active vm_id, bar1_slot, and VRAM slice for 64+ parked VM density, #101).
 
-  resume <uuid>
-      Re-acquire a clean VRAM slice (at any free 2 MiB-aligned base) with a new
-      OwnerKey generation for a previously evicted mdev (#99).
+  evict <uuid> [--json]
+      Quiesce, physically scrub, and release an mdev's VRAM slice, vm_id, and
+      bar1_slot back to Verus FbHeap so another VM can use them (#99, #101).
+
+  resume <uuid> [--size <512m|1g|2g|4g|8g|MB>] [--json]
+      Re-acquire a clean VRAM slice (at any free 2 MiB-aligned base, optionally
+      resized to --size) with a new OwnerKey generation for an evicted mdev (#99, #101).
 
   remove <uuid>
       Remove an active mdev instance cleanly, triggering real physical WC
       PRAMIN VRAM scrubbing and readback verification.
 
-  status [bdf]
+  status [bdf] [--json]
       Show vgpu_rs module status, active mdev UUIDs/types, available instances
-      (pci-1g, pci-2g, pci-4g, pci-8g), and recent vgpu_rs dmesg warnings/errors.
+      (pci-512m..pci-8g), and recent vgpu_rs dmesg warnings/errors (pass --json
+      for machine-readable output consumed by companion orchestrators).
 
   unload <bdf> [--force]
       Refuse if active mdevs remain unless --force is passed (which removes
@@ -473,31 +479,72 @@ cmd_load() {
     fi
 
     info "Loaded ${MOD_NAME} on ${bdf}; available mdev types:"
-    for t in pci-1g pci-2g pci-4g pci-8g; do
-        local avail desc
-        avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
-        desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
-        printf '  %-8s available=%s  %s\n' "${t}" "${avail}" "${desc}"
+    for t in pci-512m pci-1g pci-2g pci-4g pci-8g; do
+        if [[ -d "${types_dir}/${t}" ]]; then
+            local avail desc
+            avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
+            desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
+            printf '  %-8s available=%s  %s\n' "${t}" "${avail}" "${desc}"
+        fi
     done
+}
+
+emit_mdev_json() {
+    local uuid="$1"
+    local mpath="/sys/bus/mdev/devices/${uuid}"
+    local mtype="unknown" parent="unknown" raw_slice=""
+    if [[ -L "${mpath}/mdev_type" ]]; then
+        mtype="$(basename "$(readlink -f "${mpath}/mdev_type")")"
+    fi
+    if [[ -e "${mpath}" ]]; then
+        parent="$(basename "$(dirname "$(readlink -f "${mpath}")")")"
+    fi
+    raw_slice="$(cat "${mpath}/vram_slice" 2>/dev/null || true)"
+    local s_base="0x0" s_size="0x0" s_gen="0" s_vmid="0" s_bslot="trapped" s_state="unknown" tok
+    for tok in ${raw_slice}; do
+        case "${tok}" in
+            base=*)      s_base="${tok#base=}" ;;
+            size=*)      s_size="${tok#size=}" ;;
+            gen=*)       s_gen="${tok#gen=}" ;;
+            vm_id=*)     s_vmid="${tok#vm_id=}" ;;
+            bar1_slot=*) s_bslot="${tok#bar1_slot=}" ;;
+            state=*)     s_state="${tok#state=}" ;;
+        esac
+    done
+    local size_bytes=$(( s_size ))
+    local size_mb=$(( size_bytes >> 20 ))
+    printf '{"uuid":"%s","type":"%s","parent":"%s","sysfsdev":"%s","base":"%s","size_hex":"%s","size_bytes":%d,"size_mb":%d,"gen":%d,"vm_id":%d,"bar1_slot":"%s","state":"%s"}' \
+        "${uuid}" "${mtype}" "${parent}" "${mpath}" "${s_base}" "${s_size}" \
+        "${size_bytes}" "${size_mb}" "$((10#${s_gen}))" "$((10#${s_vmid}))" "${s_bslot}" "${s_state}"
 }
 
 cmd_create() {
     require_root
-    [[ $# -ge 2 && $# -le 3 ]] || die "Usage: vgpu-rs-ctl.sh create <bdf> <1g|2g|4g|8g> [uuid]"
+    local json_out=0
+    local pos=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) json_out=1 ;;
+            *) pos+=("$1") ;;
+        esac
+        shift
+    done
+    [[ "${#pos[@]}" -ge 2 && "${#pos[@]}" -le 3 ]] || die "Usage: vgpu-rs-ctl.sh create <bdf> <512m|1g|2g|4g|8g> [uuid] [--json]"
 
     local bdf profile mtype uuid
-    bdf="$(normalize_bdf "$1")"
-    profile="$2"
+    bdf="$(normalize_bdf "${pos[0]}")"
+    profile="${pos[1]}"
     case "${profile}" in
+        512m|pci-512m) mtype="pci-512m" ;;
         1g|pci-1g) mtype="pci-1g" ;;
         2g|pci-2g) mtype="pci-2g" ;;
         4g|pci-4g) mtype="pci-4g" ;;
         8g|pci-8g) mtype="pci-8g" ;;
-        *) die "Invalid profile '${profile}' (expected 1g, 2g, 4g, or 8g)." ;;
+        *) die "Invalid profile '${profile}' (expected 512m, 1g, 2g, 4g, or 8g)." ;;
     esac
 
-    if [[ $# -eq 3 ]]; then
-        uuid="$3"
+    if [[ "${#pos[@]}" -eq 3 ]]; then
+        uuid="${pos[2]}"
     else
         if command -v uuidgen >/dev/null 2>&1; then
             uuid="$(uuidgen)"
@@ -525,10 +572,16 @@ cmd_create() {
     local mark
     mark="$(dmesg_line_count)"
 
-    info "Creating ${mtype} mdev ${uuid} on ${bdf}..."
+    [[ "${json_out}" -eq 0 ]] && info "Creating ${mtype} mdev ${uuid} on ${bdf}..."
     echo "${uuid}" > "${type_dir}/create"
 
     [[ -e "${mdev_path}" ]] || die "mdev creation did not produce ${mdev_path}."
+
+    if [[ "${json_out}" -eq 1 ]]; then
+        emit_mdev_json "${uuid}"
+        printf '\n'
+        return 0
+    fi
 
     printf 'sysfsdev=%s\n' "${mdev_path}"
     printf 'uuid=%s\n' "${uuid}"
@@ -573,11 +626,59 @@ cmd_remove() {
 }
 
 cmd_status() {
-    local bdf=""
-    if [[ $# -ge 1 ]]; then
-        bdf="$(normalize_bdf "$1")"
-    elif is_module_loaded; then
+    local bdf="" json_out=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) json_out=1 ;;
+            *) bdf="$(normalize_bdf "$1")" ;;
+        esac
+        shift
+    done
+    if [[ -z "${bdf}" ]] && is_module_loaded; then
         bdf="$(detect_loaded_bdf || true)"
+    fi
+
+    if [[ "${json_out}" -eq 1 ]]; then
+        local mod_state="not_loaded" refcnt="0" p_bdf="" p_gsp="" p_ack=""
+        if is_module_loaded; then
+            mod_state="loaded"
+            refcnt="$(cat "/sys/module/${MOD_NAME}/refcnt" 2>/dev/null || printf '0')"
+            p_bdf="$(cat "/sys/module/${MOD_NAME}/parameters/bdf" 2>/dev/null || true)"
+            p_gsp="$(cat "/sys/module/${MOD_NAME}/parameters/boot_gsp" 2>/dev/null || true)"
+            p_ack="$(cat "/sys/module/${MOD_NAME}/parameters/hazard_ack" 2>/dev/null || true)"
+        fi
+        printf '{"module":{"state":"%s","refcnt":%d,"bdf":"%s","boot_gsp":"%s","hazard_ack":"%s"},"types":[' \
+            "${mod_state}" "$((10#${refcnt}))" "${p_bdf}" "${p_gsp}" "${p_ack}"
+        local first_t=1 t
+        if [[ -n "${bdf}" && -d "/sys/bus/pci/devices/${bdf}/mdev_supported_types" ]]; then
+            local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
+            for t in pci-512m pci-1g pci-2g pci-4g pci-8g; do
+                if [[ -d "${types_dir}/${t}" ]]; then
+                    local avail
+                    avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '0')"
+                    [[ "${first_t}" -eq 0 ]] && printf ','
+                    first_t=0
+                    printf '{"type":"%s","parent":"%s","available":%d}' "${t}" "${bdf}" "$((10#${avail}))"
+                fi
+            done
+        fi
+        printf '],"mdevs":['
+        local mdevs=() u
+        if [[ -n "${bdf}" ]]; then
+            while IFS= read -r u; do [[ -n "${u}" ]] && mdevs+=("${u}"); done < <(list_mdevs_for_bdf "${bdf}")
+        else
+            while IFS= read -r u; do [[ -n "${u}" ]] && mdevs+=("${u}"); done < <(list_vgpu_rs_mdevs)
+        fi
+        local first_m=1
+        if [[ "${#mdevs[@]}" -gt 0 ]]; then
+            for u in "${mdevs[@]}"; do
+                [[ "${first_m}" -eq 0 ]] && printf ','
+                first_m=0
+                emit_mdev_json "${u}"
+            done
+        fi
+        printf ']}\n'
+        return 0
     fi
 
     printf '=== vgpu_rs Module ===\n'
@@ -597,7 +698,7 @@ cmd_status() {
     if [[ -n "${bdf}" && -d "/sys/bus/pci/devices/${bdf}/mdev_supported_types" ]]; then
         local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
         local t
-        for t in pci-1g pci-2g pci-4g pci-8g; do
+        for t in pci-512m pci-1g pci-2g pci-4g pci-8g; do
             if [[ -d "${types_dir}/${t}" ]]; then
                 local avail desc
                 avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
@@ -738,32 +839,119 @@ cmd_unload() {
     fi
 }
 
+parse_size_mb() {
+    local raw
+    raw="$(to_lower "$1")"
+    if [[ "${raw}" =~ ^([0-9]+)g$ ]]; then
+        printf '%s' "$(( 10#${BASH_REMATCH[1]} * 1024 ))"
+    elif [[ "${raw}" =~ ^([0-9]+)m$ ]]; then
+        printf '%s' "$(( 10#${BASH_REMATCH[1]} ))"
+    elif [[ "${raw}" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$(( 10#${raw} ))"
+    else
+        die "Invalid --size '${1}' (expected e.g. 512m, 1g, 2g, 4g, 8g, or integer MiB)."
+    fi
+}
+
+cmd_create_parked() {
+    require_root
+    local json_out=0
+    local pos=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) json_out=1 ;;
+            *) pos+=("$1") ;;
+        esac
+        shift
+    done
+    [[ "${#pos[@]}" -ge 2 && "${#pos[@]}" -le 3 ]] || die "Usage: vgpu-rs-ctl.sh create-parked <bdf> <512m|1g|2g|4g|8g> [uuid] [--json]"
+    local out uuid
+    out="$(cmd_create "${pos[@]}")"
+    [[ "${json_out}" -eq 0 ]] && printf '%s\n' "${out}"
+    uuid="$(printf '%s\n' "${out}" | awk -F= '/^uuid=/{print $2; exit}')"
+    [[ -n "${uuid}" ]] || die "Failed to parse created UUID."
+    if [[ "${json_out}" -eq 1 ]]; then
+        cmd_evict "${uuid}" --json
+    else
+        cmd_evict "${uuid}"
+    fi
+}
+
 cmd_evict() {
     require_root
-    [[ $# -eq 1 ]] || die "Usage: vgpu-rs-ctl.sh evict <uuid>"
-    local uuid
-    uuid="$(to_lower "$1")"
+    local json_out=0 uuid=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) json_out=1 ;;
+            *)
+                [[ -z "${uuid}" ]] || die "Usage: vgpu-rs-ctl.sh evict <uuid> [--json]"
+                uuid="$1"
+                ;;
+        esac
+        shift
+    done
+    [[ -n "${uuid}" ]] || die "Usage: vgpu-rs-ctl.sh evict <uuid> [--json]"
+    uuid="$(to_lower "${uuid}")"
     validate_uuid "${uuid}"
     local mpath="/sys/bus/mdev/devices/${uuid}"
     [[ -w "${mpath}/vram_evict" ]] || die "mdev ${uuid} does not expose writable vram_evict (is vgpu_rs >= 0.8.3 loaded?)."
-    info "Evicting and physically scrubbing VRAM slice for mdev ${uuid}..."
+    [[ "${json_out}" -eq 0 ]] && info "Evicting and physically scrubbing VRAM slice for mdev ${uuid}..."
     printf '1' > "${mpath}/vram_evict"
-    if [[ -r "${mpath}/vram_slice" ]]; then
+    if [[ "${json_out}" -eq 1 ]]; then
+        emit_mdev_json "${uuid}"
+        printf '\n'
+    elif [[ -r "${mpath}/vram_slice" ]]; then
         info "State: $(cat "${mpath}/vram_slice")"
     fi
 }
 
 cmd_resume() {
     require_root
-    [[ $# -eq 1 ]] || die "Usage: vgpu-rs-ctl.sh resume <uuid>"
-    local uuid
-    uuid="$(to_lower "$1")"
+    local uuid="" size_arg="" json_out=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --size)
+                [[ $# -ge 2 ]] || die "--size requires a value (e.g. 512m, 1g, 8g, or MiB)."
+                size_arg="$2"
+                shift 2
+                ;;
+            --size=*)
+                size_arg="${1#--size=}"
+                shift
+                ;;
+            --json)
+                json_out=1
+                shift
+                ;;
+            *)
+                [[ -z "${uuid}" ]] || die "Usage: vgpu-rs-ctl.sh resume <uuid> [--size <512m|1g|2g|4g|8g|MB>] [--json]"
+                uuid="$1"
+                shift
+                ;;
+        esac
+    done
+    [[ -n "${uuid}" ]] || die "Usage: vgpu-rs-ctl.sh resume <uuid> [--size <512m|1g|2g|4g|8g|MB>] [--json]"
+    uuid="$(to_lower "${uuid}")"
     validate_uuid "${uuid}"
     local mpath="/sys/bus/mdev/devices/${uuid}"
-    [[ -w "${mpath}/vram_evict" ]] || die "mdev ${uuid} does not expose writable vram_evict (is vgpu_rs >= 0.8.3 loaded?)."
-    info "Re-acquiring VRAM slice for evicted mdev ${uuid}..."
-    printf '0' > "${mpath}/vram_evict"
-    if [[ -r "${mpath}/vram_slice" ]]; then
+    if [[ -n "${size_arg}" ]]; then
+        local size_mb
+        size_mb="$(parse_size_mb "${size_arg}")"
+        if (( size_mb < 64 || (size_mb % 2) != 0 )); then
+            die "Invalid resume size ${size_mb} MiB (must be >= 64 MiB and 2 MiB-aligned)."
+        fi
+        [[ -w "${mpath}/vram_resume_mb" ]] || die "mdev ${uuid} does not expose writable vram_resume_mb (is Phase 2 vgpu_rs loaded?)."
+        [[ "${json_out}" -eq 0 ]] && info "Re-acquiring ${size_mb} MiB VRAM slice for evicted mdev ${uuid}..."
+        printf '%s' "${size_mb}" > "${mpath}/vram_resume_mb"
+    else
+        [[ -w "${mpath}/vram_evict" ]] || die "mdev ${uuid} does not expose writable vram_evict (is vgpu_rs >= 0.8.3 loaded?)."
+        [[ "${json_out}" -eq 0 ]] && info "Re-acquiring VRAM slice for evicted mdev ${uuid}..."
+        printf '0' > "${mpath}/vram_evict"
+    fi
+    if [[ "${json_out}" -eq 1 ]]; then
+        emit_mdev_json "${uuid}"
+        printf '\n'
+    elif [[ -r "${mpath}/vram_slice" ]]; then
         info "State: $(cat "${mpath}/vram_slice")"
     fi
 }
@@ -778,14 +966,15 @@ main() {
     shift
 
     case "${cmd}" in
-        build)  cmd_build "$@" ;;
-        load)   cmd_load "$@" ;;
-        create) cmd_create "$@" ;;
-        evict)  cmd_evict "$@" ;;
-        resume) cmd_resume "$@" ;;
-        remove) cmd_remove "$@" ;;
-        status) cmd_status "$@" ;;
-        unload) cmd_unload "$@" ;;
+        build)         cmd_build "$@" ;;
+        load)          cmd_load "$@" ;;
+        create)        cmd_create "$@" ;;
+        create-parked) cmd_create_parked "$@" ;;
+        evict)         cmd_evict "$@" ;;
+        resume)        cmd_resume "$@" ;;
+        remove)        cmd_remove "$@" ;;
+        status)        cmd_status "$@" ;;
+        unload)        cmd_unload "$@" ;;
         -h|--help|help) usage ;;
         *) die "Unknown command '${cmd}'. Run '$0 --help' for usage." ;;
     esac

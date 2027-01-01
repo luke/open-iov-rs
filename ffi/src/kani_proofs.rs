@@ -823,28 +823,29 @@ fn prove_bar1_sync_and_release_quarantine_fail_closed() {
         assert_eq!(vgpu_release_is_reusable(rp), 0);
         // Quarantined machine must refuse reacquire_slice.
         assert_eq!(
-            vgpu_release_reacquire_slice(rp, 2, 0xA000_0000, 0x8000_0000),
+            vgpu_release_reacquire_slice(rp, 1, 2, 0xA000_0000, 0x8000_0000),
             VGPU_ERR_QUARANTINE
         );
     }
 
-    // Relocatable reacquire_slice: null/misaligned refused, partial state refused,
-    // full 7-step scrub allows relocated base with strictly newer generation only.
+    // Relocatable & resizable reacquire_slice: null/misaligned refused, partial state
+    // refused, full 7-step scrub allows relocated/resized slice with valid vm_id and
+    // strictly newer generation only.
     let mut rrel_storage = core::mem::MaybeUninit::<VgpuReleaseFsm>::uninit();
     unsafe {
         assert_eq!(
-            vgpu_release_reacquire_slice(ptr::null_mut(), 2, 0xA000_0000, 0x8000_0000),
+            vgpu_release_reacquire_slice(ptr::null_mut(), 1, 2, 0xA000_0000, 0x8000_0000),
             VGPU_ERR_INVAL
         );
         let bad = 1usize as *mut VgpuReleaseFsm;
         assert_eq!(
-            vgpu_release_reacquire_slice(bad, 2, 0xA000_0000, 0x8000_0000),
+            vgpu_release_reacquire_slice(bad, 1, 2, 0xA000_0000, 0x8000_0000),
             VGPU_ERR_INVAL
         );
         let rrp = rrel_storage.as_mut_ptr();
         assert_eq!(vgpu_release_init(rrp, 1, 1, 0x2000_0000, 0x8000_0000), VGPU_OK);
         assert_eq!(
-            vgpu_release_reacquire_slice(rrp, 2, 0xA000_0000, 0x8000_0000),
+            vgpu_release_reacquire_slice(rrp, 1, 2, 0xA000_0000, 0x8000_0000),
             VGPU_ERR_INVAL
         );
         assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_CLOSE_ADMISSION, 1), VGPU_OK);
@@ -855,15 +856,19 @@ fn prove_bar1_sync_and_release_quarantine_fail_closed() {
         assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_MARK_SYS_UNPINNED, 1), VGPU_OK);
         assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_CONFIRM_SCRUB, 1), VGPU_OK);
         assert_eq!(
-            vgpu_release_reacquire_slice(rrp, 1, 0xA000_0000, 0x8000_0000),
+            vgpu_release_reacquire_slice(rrp, 0, 2, 0xA000_0000, 0x8000_0000),
             VGPU_ERR_INVAL
         );
         assert_eq!(
-            vgpu_release_reacquire_slice(rrp, 2, 0xA000_0000, 0x4000_0000),
+            vgpu_release_reacquire_slice(rrp, 5, 1, 0xA000_0000, 0x8000_0000),
             VGPU_ERR_INVAL
         );
         assert_eq!(
-            vgpu_release_reacquire_slice(rrp, 2, 0xA000_0000, 0x8000_0000),
+            vgpu_release_reacquire_slice(rrp, 5, 2, 0xA000_1000, 0x4000_0000),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_release_reacquire_slice(rrp, 5, 2, 0xA000_0000, 0x4000_0000),
             VGPU_OK
         );
         assert_eq!(vgpu_release_state(rrp), 0);
@@ -957,7 +962,7 @@ fn prove_bar1_layout_v1_forced_fallback_and_slot_overflow() {
 fn prove_policy_roles_and_unknowns() {
     let gh: u32 = kani::any();
     let pfx = gh & 0xffff_0000;
-    if (pfx >= 0xc1a1_0000 && pfx <= 0xc1b8_0000) || (pfx >= 0xc1d1_0000 && pfx <= 0xc1df_0000) {
+    if (pfx >= 0xc1a1_0000 && pfx <= 0xc1c0_0000) || (pfx >= 0xc1d1_0000 && pfx <= 0xc1df_0000) {
         assert_eq!(vgpu_policy_foreign_root_v1(gh, 0, 0xc1d0_0001, 1), 1);
     }
     assert_eq!(vgpu_policy_foreign_root_v1(0xc1d0_0001, 0, 0xc1d0_0001, 0), 1);
@@ -2692,7 +2697,7 @@ fn prove_tokenmap_storage_and_purge_isolation() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn prove_fbheap_ffi_init_build_and_avail() {
     assert_eq!(vgpu_fbheap_storage_size(), size_of::<VgpuFbHeap>());
     unsafe {
@@ -2711,7 +2716,7 @@ fn prove_fbheap_ffi_init_build_and_avail() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn prove_fbheap_ffi_scrub_and_avail() {
     unsafe {
         let mut h = VgpuFbHeap::built_for_kani();
@@ -2736,7 +2741,7 @@ fn prove_fbheap_ffi_scrub_and_avail() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn prove_fbheap_ffi_alloc_and_in_slice() {
     unsafe {
         assert_eq!(vgpu_fbheap_in_slice(ptr::null(), ptr::null(), 0, 4096), 0);
@@ -2767,7 +2772,7 @@ fn prove_fbheap_ffi_alloc_and_in_slice() {
 }
 
 #[kani::proof]
-#[kani::unwind(17)]
+#[kani::unwind(33)]
 fn prove_fbheap_ffi_release_slice() {
     unsafe {
         let (mut h, sh) = VgpuFbHeap::assigned_for_kani();

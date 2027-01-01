@@ -5,12 +5,12 @@
 //!
 //! Guarantees (`#![no_std]`, `#![forbid(unsafe_code)]`, zero `assume`/`admit`):
 //! - Zero out-of-bounds reads or writes on untrusted guest RPC payloads.
-//! - Forged cross-VM root handle prefixes (`0xc1a1xxxx..0xc1b8xxxx`,
+//! - Forged cross-VM root handle prefixes (`0xc1a1xxxx..0xc1c0xxxx`,
 //!   `0xc1d1xxxx..0xc1dfxxxx`) and internal host handles are unconditionally
 //!   rejected on `ALLOC_ROOT`.
-//! - Per-VM `USERD` page bank (`upg < 16`, `upg + (vm_id - 1) * 16 < 512`) and
-//!   per-VM `ChID` bank (`chid < 128`, `chid + (vm_id - 1) * 128`) are strictly
-//!   disjoint across distinct `vm_id`s.
+//! - Per-VM `USERD` page bank (`upg < 8`, `upg + (vm_id - 1) * 8 < 512`) and
+//!   per-VM `ChID` bank (`chid < 64`, `chid + (vm_id - 1) * 64`) are strictly
+//!   disjoint across distinct `vm_id`s (`1..=32`, #101).
 //! - Every RPC FBMEM buffer (`PROMOTE_CTX`, `INITIALIZE_CTX`, `DEFERRED_API`,
 //!   `PROMOTE_FAULT_METHOD_BUFFERS`) is strictly contained in `slice` AND never
 //!   overlaps any active channel `inst_base` (Astra C1/C2/C3).
@@ -441,10 +441,10 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
 }
 
 /// Validate a guest `ALLOC_ROOT` client handle `hc` and rewrite it into this
-/// VM's disjoint `handle_prefix` (`0xc1a0_0000 | (vm_id << 16)`).
+/// VM's disjoint `handle_prefix` (`0xc1a0_0000 + (vm_id << 16)`).
 ///
-/// Rejects forged cross-VM handle prefixes (`0xc1a1_0000..=0xc1b8_0000`,
-/// `0xc1d1_0000..=0xc1df_0000`) and internal host handles.
+/// Rejects forged cross-VM handle prefixes (`0xc1a1_0000..=0xc1c0_0000` for
+/// active `vm_id 1..=32`, `0xc1d1_0000..=0xc1df_0000`) and internal host handles.
 pub fn validate_guest_root_alloc_handle(
     hc: u32,
     handle_prefix: u32,
@@ -454,7 +454,7 @@ pub fn validate_guest_root_alloc_handle(
         is_internal ==> r.is_none(),
         (hc == 0u32 && !is_internal) ==> r == Some(0u32),
         (hc != 0u32 && !is_internal && (
-            ((hc & 0xffff_0000u32) >= 0xc1a1_0000u32 && (hc & 0xffff_0000u32) <= 0xc1b8_0000u32)
+            ((hc & 0xffff_0000u32) >= 0xc1a1_0000u32 && (hc & 0xffff_0000u32) <= 0xc1c0_0000u32)
                 || ((hc & 0xffff_0000u32) >= 0xc1d1_0000u32
                     && (hc & 0xffff_0000u32) <= 0xc1df_0000u32)
         )) ==> r.is_none(),
@@ -469,7 +469,7 @@ pub fn validate_guest_root_alloc_handle(
         return Some(0u32);
     }
     let pfx = hc & 0xffff_0000u32;
-    if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1b8_0000u32)
+    if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1c0_0000u32)
         || (pfx >= 0xc1d1_0000u32 && pfx <= 0xc1df_0000u32)
     {
         return None;
@@ -478,31 +478,36 @@ pub fn validate_guest_root_alloc_handle(
 }
 
 /// Host-only physical Copy Engine scrubber reserved USERD page (`UPG 255` = `ChID 2040..=2047`).
-/// Disjoint from all guest VMs (`vm_id 1..=15` use `UPG 0..=239`; `vm_id 16` uses `UPG 240..=254`).
+/// Disjoint from all 32 active guest VMs (`vm_id 1..=31` use `UPG 0..=247`;
+/// `vm_id 32` uses `UPG 248..=254`, #101).
 pub const HOST_SCRUB_UPG: u32 = 255u32;
 pub const HOST_SCRUB_CHID_LO: u32 = 2040u32;
 pub const HOST_SCRUB_CHID_HI: u32 = 2047u32;
+/// Per-VM USERD page stride (8 pages = 64 channels per VM, supporting 32 active VMs).
+pub const VM_UPG_STRIDE: u32 = 8u32;
+/// Per-VM ChID bank stride (64 channels per VM, supporting 32 active VMs).
+pub const VM_CHID_STRIDE: u32 = 64u32;
 
 /// Remap a channel's `USERD` page bank (`cflags[20:12]`) when `cflags & 0x200000 != 0`
-/// into VM `vm_id`'s disjoint 16-page bank (`(vm_id - 1) * 16 .. +16 < 512`), excluding
+/// into VM `vm_id`'s disjoint 8-page bank (`(vm_id - 1) * 8 .. +8 < 512`), excluding
 /// `HOST_SCRUB_UPG` (`255`, `ChID 2040..=2047`) reserved for the host physical CE scrubber.
 ///
-/// Returns `Some((host_cflags, patched))` on success, `None` if `upg >= 16`,
+/// Returns `Some((host_cflags, patched))` on success, `None` if `upg >= 8`,
 /// `host_upg == HOST_SCRUB_UPG`, or bank overflow occurs.
 pub fn remap_chan_upg(cflags: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
     ensures
         vm_id == 0u32 ==> r.is_none(),
         (vm_id >= 1u32 && (cflags & 0x0020_0000u32) == 0u32) ==> r == Some((cflags, false)),
-        (vm_id >= 1u32 && (cflags & 0x0020_0000u32) != 0u32 && ((cflags >> 12u32) & 0x1ffu32) >= 16u32)
+        (vm_id >= 1u32 && (cflags & 0x0020_0000u32) != 0u32 && ((cflags >> 12u32) & 0x1ffu32) >= 8u32)
             ==> r.is_none(),
         r matches Some((hc, _)) ==> (
             (cflags & 0x0020_0000u32) != 0u32 ==> (((hc >> 12u32) & 0x1ffu32) != HOST_SCRUB_UPG)
         ),
         r matches Some((hc, true)) ==> (
             vm_id > 1u32
-                && ((cflags >> 12u32) & 0x1ffu32) < 16u32
+                && ((cflags >> 12u32) & 0x1ffu32) < 8u32
                 && (((hc >> 12u32) & 0x1ffu32) as int)
-                    == (((cflags >> 12u32) & 0x1ffu32) as int) + ((vm_id - 1u32) as int) * 16
+                    == (((cflags >> 12u32) & 0x1ffu32) as int) + ((vm_id - 1u32) as int) * 8
         ),
 {
     if vm_id == 0u32 {
@@ -512,14 +517,14 @@ pub fn remap_chan_upg(cflags: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
         return Some((cflags, false));
     }
     let upg = (cflags >> 12) & 0x1ffu32;
-    if upg >= 16u32 {
+    if upg >= 8u32 {
         return None;
     }
     if vm_id == 1u32 {
         return Some((cflags, false));
     }
     let vm_idx = vm_id - 1u32;
-    let vm_upg_off = match vm_idx.checked_mul(16u32) {
+    let vm_upg_off = match vm_idx.checked_mul(8u32) {
         Some(v) => v,
         None => return None,
     };
@@ -536,22 +541,22 @@ pub fn remap_chan_upg(cflags: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
 }
 
 /// Remap a guest channel ID (`p_chid`) in `PROMOTE_CTX` / `EVICT_CTX` /
-/// `INITIALIZE_CTX` into VM `vm_id`'s disjoint 128-channel bank, excluding
+/// `INITIALIZE_CTX` into VM `vm_id`'s disjoint 64-channel bank, excluding
 /// `[HOST_SCRUB_CHID_LO..=HOST_SCRUB_CHID_HI]` (`2040..=2047`) reserved for the host scrubber.
 ///
 /// `0xffff_ffff` is the sentinel "unspecified" ChID and passes through unchanged.
-/// Returns `Some((host_chid, patched))` on success, `None` if `chid >= 128`,
+/// Returns `Some((host_chid, patched))` on success, `None` if `chid >= 64`,
 /// `host_chid` lands in `[2040..=2047]`, or overflow.
 pub fn remap_chan_chid(chid: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
     ensures
         vm_id == 0u32 ==> r.is_none(),
         (vm_id >= 1u32 && chid == 0xffff_ffffu32) ==> r == Some((0xffff_ffffu32, false)),
-        (vm_id >= 1u32 && chid != 0xffff_ffffu32 && chid >= 128u32) ==> r.is_none(),
+        (vm_id >= 1u32 && chid != 0xffff_ffffu32 && chid >= 64u32) ==> r.is_none(),
         r matches Some((h, _)) ==> (h < HOST_SCRUB_CHID_LO || h > HOST_SCRUB_CHID_HI),
         r matches Some((h, true)) ==> (
             vm_id > 1u32
-                && chid < 128u32
-                && (h as int) == (chid as int) + ((vm_id - 1u32) as int) * 128
+                && chid < 64u32
+                && (h as int) == (chid as int) + ((vm_id - 1u32) as int) * 64
         ),
 {
     if vm_id == 0u32 {
@@ -560,14 +565,14 @@ pub fn remap_chan_chid(chid: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
     if chid == 0xffff_ffffu32 {
         return Some((0xffff_ffffu32, false));
     }
-    if chid >= 128u32 {
+    if chid >= 64u32 {
         return None;
     }
     if vm_id == 1u32 {
         return Some((chid, false));
     }
     let vm_idx = vm_id - 1u32;
-    let off = match vm_idx.checked_mul(128u32) {
+    let off = match vm_idx.checked_mul(64u32) {
         Some(v) => v,
         None => return None,
     };
@@ -875,10 +880,10 @@ pub proof fn lemma_chid_banks_disjoint(vm1: u32, c1: u32, vm2: u32, c2: u32)
         vm1 >= 1u32,
         vm2 >= 1u32,
         vm1 != vm2,
-        c1 < 128u32,
-        c2 < 128u32,
+        c1 < 64u32,
+        c2 < 64u32,
     ensures
-        (c1 as int) + ((vm1 - 1u32) as int) * 128 != (c2 as int) + ((vm2 - 1u32) as int) * 128,
+        (c1 as int) + ((vm1 - 1u32) as int) * 64 != (c2 as int) + ((vm2 - 1u32) as int) * 64,
 {
 }
 
@@ -888,10 +893,10 @@ pub proof fn lemma_upg_banks_disjoint(vm1: u32, u1: u32, vm2: u32, u2: u32)
         vm1 >= 1u32,
         vm2 >= 1u32,
         vm1 != vm2,
-        u1 < 16u32,
-        u2 < 16u32,
+        u1 < 8u32,
+        u2 < 8u32,
     ensures
-        (u1 as int) + ((vm1 - 1u32) as int) * 16 != (u2 as int) + ((vm2 - 1u32) as int) * 16,
+        (u1 as int) + ((vm1 - 1u32) as int) * 8 != (u2 as int) + ((vm2 - 1u32) as int) * 8,
 {
 }
 

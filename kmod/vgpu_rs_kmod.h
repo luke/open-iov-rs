@@ -233,10 +233,14 @@ struct vgpu_rs_dev {
 	bool mdev_driver_registered;
 	struct mutex mdev_lock;
 	struct list_head mdev_list;
+	u32 mdev_total_count; /* atomic reservation cap <= VGPU_MDEV_MAX_PARKED_MDEVS (#101 M1) */
 	u32 next_vm_id;
-	unsigned long vm_id_bitmap;     /* recycled VM IDs 1..24 (bits 0..23) */
+	unsigned long vm_id_bitmap;     /* recycled active VM IDs 1..32 (bits 0..31) */
 	unsigned long bar1_slot_bitmap; /* Phase C EPT BAR1 slots (up to 24 bits) */
 	u64 next_generation;
+	/* Pre-allocated PF-stop drain snapshot (avoids GFP_KERNEL OOM during emergency
+	 * reset so all <= 128 siblings have BAR1 VMAs revoked cleanly, #101 H3). */
+	struct vgpu_rs_mdev *pf_stop_snap[128];
 
 	/* Phase C: Partitioned physical BAR1 hardware aperture:
 	 * - Native PF ReBAR mode (bar1_phys_len >= 4 GiB): up to 24 x 256 MiB full-BAR1 EPT
@@ -258,6 +262,7 @@ struct vgpu_rs_dev {
 	struct vgpu_bar1_layout bar1_layout; /* Verus-verified single source of truth */
 	bool bar1_rebar_mode;
 	bool bar1_hw_ready;
+	bool bar1_wc_reserved; /* arch_io_reserve_memtype_wc active for demand-fault BAR1 (#101) */
 	bool pf_fatal_reset; /* set when PF stop begins; blocks all new host/guest HW ops (Astra R9/R10 #10) */
 	spinlock_t pf_stop_lock;
 	enum vgpu_pf_stop_state pf_stop_state;
@@ -301,7 +306,7 @@ struct vgpu_rs_dev {
 	struct vgpu_golden_buf golden_retired[VGPU_GOLDEN_RETIRED_MAX];
 	u32 golden_retired_cnt;
 
-	/* Per-device non-stall IRQ fanout registry */
+	/* Per-device non-stall IRQ fanout registry (0-based by vm_id - 1 for active vm_id 1..=32) */
 	spinlock_t nonstall_lock;
 	struct vgpu_rs_mdev *active_mdevs[32];
 

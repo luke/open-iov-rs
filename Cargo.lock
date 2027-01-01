@@ -131,6 +131,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vgpu-coord"
+version = "0.1.0"
+
+[[package]]
 name = "vgpu-core"
 version = "0.1.0"
 dependencies = [
