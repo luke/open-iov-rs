@@ -53,6 +53,9 @@ jobs:
           bash scripts/test-dkms-packaging.sh
           python3 -m py_compile scripts/extract_gb20b_bundle.py
 
+      - name: Build zero-dep Rust coordinator binary (vgpu-rs-coord)
+        run: cargo build --locked --release -p vgpu-coord
+
       - name: Install nightly Rust toolchain (no_std staticlib)
         uses: dtolnay/rust-toolchain@nightly
         with:
@@ -104,6 +107,7 @@ jobs:
           TARBALL="${OUT_DIR}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
           tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${TARBALL}" "${PKG_DIR}"
           cp kmod/vgpu_rs_rust.o_shipped "${OUT_DIR}/vgpu_rs_rust-${VER}-${ARCH}.o_shipped"
+          cp target/release/vgpu-rs-coord "${OUT_DIR}/vgpu-rs-coord-${VER}-${ARCH}"
 
           bash packaging/dkms/build-deb.sh \
             --version "${VER}" \
@@ -149,6 +153,7 @@ jobs:
             sha256sum \
               *.tar.gz \
               *.o_shipped \
+              vgpu-rs-coord-* \
               *.deb \
               *.rpm > SHA256SUMS
           )
@@ -165,20 +170,19 @@ jobs:
           > **${BANNER_LABEL}** — \`vgpu_rs\` takes full control of a physical GPU and is not yet audited by an independent human security team. Do not rely on it to isolate untrusted tenants.
 
           ### Highlights in ${TAG}
-          - **DGX Spark (\`GB10\` / \`GB20B\` \`0FB\`) Native Headless Xorg + OpenGL 4.6 + Vulkan 1.4 (\`#35\`, \`#97\`):**
-            - Fixes \`NV2080_CTRL_CMD_FB_GET_CARVEOUT_REGION_INFO\` (\`0x20801360\`) on \`GB10\` (\`NV_ERR_NOT_SUPPORTED\` on 1st \`StatePreInit\` query, \`NV_OK\` with zeroed body on subsequent \`StateInit\` queries, gated on confirmed guest status-record delivery and reset on queue link / \`UNLOADING_GUEST_DRIVER\` / reset-admission restart) — eliminating \`memmgrAllocScanoutCarveoutRegionResources_GB10B EheapAlloc 0x51\`.
-            - Fixes \`Graphics FECS Exception: UCODE Fatal Error\` on \`0xce97\` context switch by setting \`dma_set_max_seg_size(&pdev->dev, UINT_MAX)\`, verifying scatterlist DMA contiguity (\`mdev_sgt_dma_is_contig\`), and adding bounded IOMMU alias coalescing (\`alias_run_list\`) so \`>64 KiB\` physical SYSMEM descriptors (e.g., Xorg's \`1.375 MiB\` \`MAIN\` GR context buffer) coalesce directly onto guest RAM instead of falling back to disconnected coherent bounce buffers. Also benefits \`x86_64\` hosts running with strict/non-passthrough IOMMU (\`iommu.passthrough=0\`).
-            - Hardened across 4 rounds of Astra 6.3 (\`gpt-6.3-astra\`) security review (TSG-persisted & \`DUP_OBJECT\`-propagated \`ctrl_sys\` ranges, non-widening alias reclaim on DMA unmap, same-owner \`active_ctrl_tx_id\` tracking, and exact \`unmap_raw_lo/hi\` pre-submit cancellation).
-            - Verified live on bare-metal DGX Spark (\`GB10\`, \`aarch64\`, \`580.178.04\`): headless \`Xorg :5\` (\`UseDisplayDevice "none"\`, \`10,972–11,263 FPS\` \`glxgears\`, Vulkan \`1.4.312\`), headless \`Xorg :6\` (\`AllowEmptyInitialConfiguration\` only), guest driver reload + 2nd \`Xorg :5\`, \`0\` \`EheapAlloc\` / \`0\` Xids, \`M3.1 GB20B teardown CLEAN\`, and zero CUDA performance regressions (\`insmod\` \`1,968 ms\`, cold init \`455.0 ms\`, DtoD \`238.9 GB/s\`, Pinned \`53.6 / 53.7 GB/s\`).
-          - **100% Kani \`TCB_SYMS\` Coverage (\`131/131\`, 49 Harnesses) (\`#44\`, \`#96\`):**
-            - Every symbol in the \`panic-never\` \`TCB_SYMS\` set (\`131/131\`, \`100%\`) and \`140/186\` C FFI exports are now covered by Kani bounded model checking harnesses (\`49/49\` green in CI), alongside Verus SMT (\`817\` verified, \`0\` errors) and \`panic-never\` link checks on \`x86_64\` & \`aarch64\`.
-          - **\`x86_64\` Regression Verification (\`v0.8.2\`):**
-            - Verified live on bare-metal RTX 3090 (\`GA102\`, Linux \`7.0.14-26-pve\`, \`KCFLAGS="-Werror" W=1\` \`0\` warnings, \`ELF AUDIT PASS\`): \`insmod\` \`2,087 ms\`, DtoD \`840.0 GB/s\`, Pinned \`13.34 / 13.11 GB/s\`, Pageable \`8.26 / 7.57 GB/s\`, \`200×4 MiB\` alloc \`205.0 ms\`, Vulkan \`1.4.303\`, 2-VM concurrent \`pci-4g\` isolation (\`MT_11111111_PASS\` + \`MT_22222222_PASS\`), \`92 ms\` 4 GiB CE scrub, \`0\` Xids, and clean \`WPR2_HI=0x00000000\` teardown.
-          - **3-GPU Verified Baseline (from \`v0.8.0\` / \`v0.8.1\`, \`#89\`–\`#94\`):**
-            - **RTX 3090 (\`GA102\`, \`570.144\`):** \`840.6 GB/s\` DtoD (\`99.95%\` native), \`37.5–37.7 TFLOP/s\` FP32 (\`~100%\` native), \`34.5 µs\` sync launch, \`92 ms\` 4 GiB CE scrub, 2-VM concurrent + 512 MiB \`0xCAFEBABE\` canary soak (\`leaked_words=0\`), Win11 26H2 + WHQL \`572.83\` PASS.
-            - **RTX 5090 (\`GB202\`, \`570.144\`):** \`1,554.7 GB/s\` DtoD (\`99.9%\` native), \`99.13 TFLOP/s\` FP32 (\`~100%\` native), \`25.27 GB/s\` pinned HtoD, \`14.95 GB/s\` pageable HtoD (\`14.8×\` speedup via \`#33\`/\`#94\`), \`197 ms\` 4 GiB CE scrub, 2-VM concurrent PASS.
-            - **DGX Spark (\`GB10\` / \`GB20B\`, \`aarch64\`, \`580.178.04\`):** \`238.9–244.2 GB/s\` DtoD, \`26.5 TFLOP/s\` FP32 (\`99.8%\` native), native headless Xorg + OpenGL 4.6 + Vulkan 1.4, 2–9 VM concurrent PASS (0 Xids / 0 host MMU faults).
-            - Includes \`AD10x\` ucode version fuse mirroring (\`#88\`), underclock-only \`mem_clk_offset_mhz\` (\`#60\`), targeted \`MMU_INVALIDATE\`, 64-byte cacheline dirty masks, discrete GPC P0 clock floor (\`gpc_clock_mode=auto\`), \`VFIO_DEVICE_IOEVENTFD\`, non-contig SYSMEM bounce reclamation, \`DUP_OBJECT\` tracking, R620+ (\`621.47\`) control translation, opt-in Host Video Output (\`VGPU_HOST_VIDEO=1\`), and native \`.deb\`/\`.rpm\`/DKMS multi-arch packaging.
+          - **Phase 1 — VRAM Slice Eviction & Relocatable Resume (\`#99\`, \`#100\`):**
+            - Adds formally verified \`ReleaseMachine::reacquire_slice\` (\`core/src/release.rs\`) and sysfs controls (\`vram_evict\`, \`vram_state\`, \`vram_slice\`) so an idle or checkpointed VM can surrender its physical VRAM slice (running the full 7-step teardown + GPU CE MEMSET scrub) and later resume onto a **different physical VRAM base address** without rebooting the VM.
+            - Verified live on bare-metal RTX 3090 (\`GA102\`, OpenRM \`570.144\`): bit-identical 512 MiB \`cuCheckpointProcessRestore\`/\`Unlock\` across physical VRAM relocation (\`0x6200000 -> 0x206200000\`), \`0\` leaked canary words across 512 MiB on neighbor VMs, and \`0\` Xids.
+          - **Phase 2 — Elastic Resize-on-Resume, 32-Active / 128-Parked Density & Rust Coordinator (\`#101\`, \`#104\`):**
+            - **Formally verified 32-VM density & resize-on-resume:** Raised \`FbHeap::MAX_SLICES\` \`16 -> 32\`, halved per-VM channel/UPG strides (\`VM_CHID_STRIDE = 64\`, \`VM_UPG_STRIDE = 8\`, preserving host CE scrubber \`UPG 255\` / \`ChID 2040..=2047\` disjointness), widened foreign root prefix enforcement to \`0xc1a1..=0xc1c0\`, and proved relocatable + resizable \`ReleaseMachine::reacquire_slice\` under Verus (\`822\` verified, \`0\` errors) and Kani (\`132/132\` \`TCB_SYMS\`, \`49/49\` harnesses).
+            - **Kernel elastic sizing & dynamic slot leasing (\`kmod/\`):** Added \`pci-512m\` alongside \`pci-1g..pci-8g\`, up to **32 simultaneous active slices** and **128 parked/evicted mdevs**, dynamic \`vm_id\` & EPT \`bar1_slot\` leasing (with trapped-BAR1 fallback beyond \`bar1_max_slots\`), demand-fault BAR1 mmap (\`bar1_mmap_sem\` + \`unmap_mapping_range\` + fail-closed \`arch_io_reserve_memtype_wc\`), and \`vram_resume_mb\` exact \`NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE\` resize-on-resume.
+            - **Machine-readable CLI & zero-dependency Rust coordinator:** Extended \`scripts/vgpu-rs-ctl.sh\` with \`512m\`, \`create-parked\`, \`resume --size\`, and \`--json\` output for downstream orchestrators (\`#102\`, \`#103\`), and added the zero-dependency Rust binary \`vgpu-rs-coord\` (\`coord/\`) with per-mdev priority/quota, guest-requested grow/shrink/release, priority preemption + auto-resume, idle auto-evict, \`flock\`-locked atomic state persistence, CID-authenticated Linux \`AF_VSOCK\` guest RPC, and a \`0600\` admin Unix socket.
+            - **Verified live on bare-metal RTX 3090 (\`GA102\`, Linux \`7.0.14-26-pve\`, \`16/16 PASS\`):** 40 parked / 32 active \`512m\` slices + \`-ENOSPC\` on 33rd + dynamic \`vm_id\`/\`bar1_slot\` leasing; live VM resize **\`1g -> 8g -> 512m\` with zero VM reboot** (\`nvidia-smi\` \`1024 -> 8192 -> 512 MiB\`, 6 GiB CUDA verify \`0\` errs, \`833.98 GB/s\` DtoD / \`13.39 GB/s\` HtoD / \`13.17 GB/s\` DtoH, \`0\` Xids); live Rust \`vgpu-rs-coord serve --unix\` \`-ENOSPC\` preemption + shrink + auto-resume smoke pass; clean \`WPR2_HI=0x00000000\` teardown.
+            - **Inspiration & Credits:** BinBin (\`@binsquares\` / \`smolvm\`) and EJ Campbell (\`@ejc3\` / \`fcvm\`).
+          - **3-GPU Verified Baseline (carried forward from \`v0.8.x\`):**
+            - **DGX Spark (\`GB10\` / \`GB20B\` \`0FB\`, \`aarch64\`, \`580.178.04\`):** Native headless \`Xorg\` + OpenGL \`4.6.0\` + Vulkan \`1.4.312\`, \`238.9–244.2 GB/s\` DtoD, \`26.5 TFLOP/s\` FP32, up to 9 concurrent ARM64 VMs (\`0\` Xids / \`0\` host faults).
+            - **RTX 3090 (\`GA102\`, \`570.144\`):** \`834–840 GB/s\` DtoD (\`~100%\` native), \`37.5–37.7 TFLOP/s\` FP32, \`92 ms\` 4 GiB CE scrub, Win11 26H2 + WHQL \`572.83\` PASS.
+            - **RTX 5090 (\`GB202\`, \`570.144\`):** \`1,554.7 GB/s\` DtoD (\`99.9%\` native), \`99.13 TFLOP/s\` FP32, \`25.27 GB/s\` pinned HtoD, \`14.95 GB/s\` pageable HtoD, \`197 ms\` 4 GiB CE scrub, Win Server 2022 + \`572.83\` PASS. *(Note: on bare-metal Intel VT-d Scalable Mode hosts where a GPU was previously bound to \`vfio-pci\`, see \`#105\` for the \`intel_iommu=on,sm_off\` workaround.)*
 
           ### Hardware Support Status (Verified vs. Experimental / Untested)
           - **Maintainer-Verified on Real Hardware (4 GPUs):**
@@ -223,6 +227,7 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             dist/*.tar.gz \
             dist/*.o_shipped \
+            dist/vgpu-rs-coord-* \
             dist/*.deb \
             dist/*.rpm \
             dist/SHA256SUMS \

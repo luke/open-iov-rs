@@ -53,7 +53,7 @@ Operator guide for building, deploying, verifying, and operating **`open-iov-lab
 | **GSP Firmware** | NVIDIA `570.144` under `/lib/firmware/nvidia/ga102/gsp/` (`gsp-570.144.bin`, `bootloader-570.144.bin`, `booter_load-570.144.bin`, `booter_unload-570.144.bin`) or `/lib/firmware/nvidia/gb202/gsp/` (`gsp-570.144.bin`, `bootloader-570.144.bin`, `fmc-570.144.bin`) |
 | **Host Kernel** | Linux `>= 6.13` (tested on Linux `7.0` Proxmox VE & Ubuntu `x86_64`) with IOMMU (`intel_iommu=on` / `amd_iommu=on`), `vfio`, `vfio_iommu_type1`, and `mdev` |
 | **Guest Driver** | Unmodified NVIDIA Linux `570.144` (GA102 & GB202); unmodified Windows Server 2022 WDDM `572.83` (GA102 only) |
-| **mdev Profiles** | `pci-1g`, `pci-2g`, `pci-4g`, `pci-8g` (fixed contiguous 2 MiB-aligned real VRAM slices) |
+| **mdev Profiles** | `pci-512m`, `pci-1g`, `pci-2g`, `pci-4g`, `pci-8g` (contiguous 2 MiB-aligned real VRAM slices, up to 32 simultaneous active / 128 parked VMs, resizable on resume via `vram_resume_mb`) |
 
 > **Hardware-verified baseline (RTX 3090, `570.144`, Proxmox Linux 7.0):** Up to **4 concurrent KVM VMs** (`pci-4g` × 4, `16 GiB` disjoint VRAM) and **2 concurrent VMs** (`pci-8g` × 2) running heterogeneous workloads simultaneously — **CUDA 3D 4×SSAA Raytracer** (`1,661 FPS`) + **cuBLAS Tensor Cores** (`140.7 TF`), **Google Chrome WebGL 2.0**, **Vulkan 1.4.303** (`211.2 GB/s`, `0` errs) + **OpenGL 4.6** (`19,050 FPS`), and **NVENC 13.0** + **3-Process CUDA** + **128 MiB Pinned PCIe DMA** (`24.13 GB/s`) — with **0 Xids**, **0 MMU faults**, **0 IOMMU faults**, **5/5 live adversarial isolation tests passing**, **97.7%–101.0% of direct VFIO passthrough compute/bandwidth/DMA performance**, and clean `WPR2_HI=0x00000000` teardown.
 
@@ -65,10 +65,10 @@ Run the full verification suite locally with `./scripts/verify.sh`:
 
 | Layer | Tool | Verified Result | Scope |
 | :--- | :--- | :--- | :--- |
-| `core/` (`vgpu-core`) | **Verus** | **940 verified, 0 errors** (0 `assume`, 0 `admit`, 0 `external_body`) | Arch profiles, range/slice arithmetic, GMMU v2/v3 VID/SYS leaf bounds & kind sanitization, ReBAR BAR1 partitioning, block-level `FbHeap::in_slice` poison/RM-overlap proofs, scrub state machine, `HandleMap`/`TokenMap`, CE precopy & shadow ring, allowlist & release safety |
-| `ffi/` (`vgpu-ffi`) | **Kani** | **41/41 harnesses verified** | C ABI pointer/null/slice/integer safety across exported `extern "C"` wrappers |
-| Workspace | **`cargo test --offline`** | **61/61 tests passing** | Core invariants, GA102 & GB202 simulators, guest boot FSM, GMMU v2/v3 mirroring, CE shadow scanner, dual-flavor proxy, `vgsp_gtrace` replay |
-| Workspace | **`cargo clippy --offline --all-targets -- -D warnings`** | **0 warnings** | Pedantic lints, `panic`/`unwrap`/`expect`/`as`/indexing/float denied |
+| `core/` (`vgpu-core`) | **Verus** | **822 verified, 0 errors** (0 `assume`, 0 `admit`, 0 `external_body`) | Arch profiles, range/slice arithmetic, GMMU v2/v3 VID/SYS leaf bounds & kind sanitization, ReBAR BAR1 partitioning, block-level `FbHeap::in_slice` (`MAX_SLICES=32`), scrub state machine, `HandleMap`/`TokenMap`, CE precopy & shadow ring, allowlist & relocatable/resizable release proofs |
+| `ffi/` (`vgpu-ffi`) | **Kani** | **49/49 harnesses verified** (`132/132` `TCB_SYMS`) | C ABI pointer/null/slice/integer safety across exported `extern "C"` wrappers |
+| Workspace | **`cargo test --locked`** | **102/102 tests passing** | Core invariants, GA102 & GB202 simulators, guest boot FSM, GMMU v2/v3 mirroring, CE shadow scanner, dual-flavor proxy, `vgpu-coord` coordinator tests |
+| Workspace | **`cargo clippy --locked --all-targets -- -D warnings`** | **0 warnings** | Pedantic lints, `panic`/`unwrap`/`expect`/`as`/indexing/float denied |
 
 ### Trust Boundary
 
@@ -120,7 +120,7 @@ KDIR=/lib/modules/$(uname -r)/build ./scripts/vgpu-rs-ctl.sh build --kmod-only
 Once `kmod/vgpu_rs_rust.o_shipped` has been built, register the module with DKMS so future kernel upgrades rebuild `vgpu_rs.ko` automatically without needing a nightly Rust toolchain on the host:
 
 ```bash
-VER=0.8.2
+VER=0.9.0
 sudo mkdir -p "/usr/src/vgpu_rs-${VER}"
 sudo cp kmod/dkms.conf kmod/Kbuild kmod/*.h kmod/mdev_*.c \
         kmod/vgpu_rs_kmod.c kmod/vgpu_rs_ce_scrub.c kmod/vgpu_rs_ce_shadow.c \
@@ -157,6 +157,34 @@ sudo ./scripts/vgpu-rs-ctl.sh remove <uuid>
 sudo ./scripts/vgpu-rs-ctl.sh unload "${BDF}"
 # Or force-remove any remaining mdevs before unloading:
 sudo ./scripts/vgpu-rs-ctl.sh unload "${BDF}" --force
+```
+
+### 5.5 Elastic VRAM Eviction, Resize-on-Resume & `vgpu-rs-coord` (`v0.9.0`)
+
+Each mdev exposes four machine-readable sysfs attributes under `/sys/bus/mdev/devices/<uuid>/`:
+
+| Attribute | Access | Format / Behavior |
+| :--- | :---: | :--- |
+| `vram_state` | RO | `active`, `evicted`, `quarantined`, or `zero_fb` |
+| `vram_slice` | RO | `base=0x... size=0x... gen=<N> vm_id=<N> bar1_slot=<N\|trapped> state=<S>` |
+| `vram_evict` | RW (`CAP_SYS_ADMIN`) | Write `1` to quiesce, 7-step scrub, and release VRAM/`vm_id`/`bar1_slot`; write `0` to reacquire the same size (relocatable physical base) |
+| `vram_resume_mb` | WO (`CAP_SYS_ADMIN`) | Write a target size in MiB (e.g. `512`, `1024`, `8192`; must be `>= 64`, 2 MiB-aligned, and exact in `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE`) to resume an `evicted` mdev at a new size without rebooting the VM |
+
+Use `vgpu-rs-ctl.sh` (`--json` supported on `status`, `create`, `create-parked`, `evict`, `resume`) or the zero-dependency Rust coordinator `vgpu-rs-coord` (`cargo build --locked --release -p vgpu-coord`):
+
+```bash
+# Park a 0-VRAM standby mdev, then grow/shrink without rebooting the guest VM
+sudo ./scripts/vgpu-rs-ctl.sh create-parked "${BDF}" 512m --json
+sudo ./scripts/vgpu-rs-ctl.sh resume <uuid> --size 8g --json
+# Inside guest: echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia/unbind  (before evict)
+#               echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia/bind    (after resume)
+
+# Optional single-host Rust coordinator (priority preemption, quota, idle auto-evict, AF_VSOCK/Unix RPC)
+sudo ./target/release/vgpu-rs-coord register <uuid> --name agent1 --priority 50 --max-vram 8g \
+  --guest-pause-cmd /path/to/pause.sh --guest-resume-cmd /path/to/resume.sh
+sudo ./target/release/vgpu-rs-coord request <uuid> 8g
+sudo ./target/release/vgpu-rs-coord serve --unix /run/vgpu-rs-coord.sock
+# Or CID-authenticated guest RPC: sudo ./target/release/vgpu-rs-coord serve --vsock-port 9443
 ```
 
 ---
@@ -223,4 +251,5 @@ Run the reproducible host-side suites against 4 active `pci-4g` VMs:
 | `vgpu_boot_check_clean FAILED` in `dmesg` | The GPU still has an active WPR2 lock (`WPR2_HI != 0`) from an earlier unclean shutdown. Perform a PCI function reset (`echo 1 > /sys/bus/pci/devices/<bdf>/reset`) or power-cycle the host if WPR2 remains latched. |
 | `create` fails with `available_instances=0` or `alloc_slice FAILED` | Either the type's instance cap (`4g` × 4, `8g` × 2) is reached or contiguous 2 MiB VRAM blocks are exhausted/quarantined. Check `./scripts/vgpu-rs-ctl.sh status` and `dmesg \| grep vgpu_rs`. |
 | `physical VRAM scrub FAILED — slice quarantined!` | Hardware readback after WC zero-fill saw non-zero data. `FbHeap` intentionally quarantines those blocks to prevent cross-VM leakage; inspect `dmesg`, evacuate VMs, and reload/reset the GPU. |
+| `DMAR: [DMA Read NO_PASID] ... [fault reason 0x59] SM: Present bit in PASID Table Entry is clear` (`insmod` `-EPROTO`) | On bare-metal Intel VT-d Scalable Mode hosts (`intel_iommu=on`), unbinding `vfio-pci` can leave the PASID table entry cleared (tracked in `#105`). Boot with `intel_iommu=on,sm_off iommu=pt` as a workaround. |
 | `unload` reports `M3.1 teardown FAILED` | GSP-RM did not clear `WPR2_HI` on exit; the module intentionally clears bus-master and leaks DMA mappings to avoid host UAF. Do **not** reload without a full host reboot / PCIe reset. |
