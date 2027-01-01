@@ -1789,6 +1789,10 @@ void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)
 		u32 count = (u32)(hv->slice.size >> 21);
 		bool scrub_started = false;
 
+		mutex_lock(&d->scrub_tx_lock);
+		can_scrub = can_scrub &&
+			    !READ_ONCE(d->pf_fatal_reset) &&
+			    READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
 		mutex_lock(&d->heap_lock);
 		(void)vgpu_fbheap_release_slice(d->fbheap, &hv->slice, can_scrub ? 1u : 0u);
 		if (can_scrub &&
@@ -1809,6 +1813,7 @@ void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)
 						     scrub_ok ? 1u : 0u);
 			mutex_unlock(&d->heap_lock);
 		}
+		mutex_unlock(&d->scrub_tx_lock);
 		pr_info("vgpu_rs: HOST_VIDEO opt-in torn down cleanly (vpci=%04x:00:00.0, slice=[0x%llx..0x%llx), clean=%u)\n",
 			hv->vpci_domain, hv->slice.base,
 			hv->slice.base + hv->slice.size, scrub_ok ? 1u : 0u);

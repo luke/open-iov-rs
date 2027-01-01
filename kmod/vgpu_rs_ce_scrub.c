@@ -711,6 +711,16 @@ static int scrub_submit_and_wait_locked(struct vgpu_rs_dev *d,
 	}
 }
 
+void vgpu_rs_ce_scrub_mark_stopped(struct vgpu_rs_dev *d)
+{
+	if (!d)
+		return;
+	mutex_lock(&d->ce_scrub_lock);
+	if (d->ce_scrub)
+		d->ce_scrub->ready = false;
+	mutex_unlock(&d->ce_scrub_lock);
+}
+
 /* Zero physical VRAM [phys_fb_off .. phys_fb_off + len) using host physical CE MEMSET.
  * Requires phys_fb_off and len to be multiples of 4 KiB (always true for 2 MiB FbHeap blocks).
  * Returns 0 on verified completion, or negative errno (caller falls back to WC PRAMIN). */
@@ -731,6 +741,11 @@ int vgpu_rs_ce_scrub_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		return -ERANGE;
 
 	mutex_lock(&d->ce_scrub_lock);
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+		mutex_unlock(&d->ce_scrub_lock);
+		return -ESHUTDOWN;
+	}
 	s = d->ce_scrub;
 	if (!s || !s->ready) {
 		mutex_unlock(&d->ce_scrub_lock);
@@ -744,6 +759,13 @@ int vgpu_rs_ce_scrub_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		u32 dw = 0;
 		u64 sem_va = VGPU_SCRUB_VA_BASE + VGPU_SCRUB_SEM_OFF;
 		u64 target_seq;
+
+		if (READ_ONCE(d->pf_fatal_reset) ||
+		    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+			s->ready = false;
+			rc = -ESHUTDOWN;
+			break;
+		}
 
 		/* Bind DMA_COPY object to subchannel 4 on every batch (2 dwords). */
 		pb[dw++] = ce_inc(4u, 0x0000u, 1u); /* SET_OBJECT */

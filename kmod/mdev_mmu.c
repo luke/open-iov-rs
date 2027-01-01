@@ -3001,8 +3001,9 @@ void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
  * Guest VRAM / Sysmem + GA102 GMMU v2 walker (for PRAMIN, BAR1, BAR2/BAR3)
  * ------------------------------------------------------------------------- */
 
-int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
-			     void *buf, size_t len, bool write)
+int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
+			  void *buf, size_t len, bool write,
+			  bool check_gen, u64 expected_gen)
 {
 	struct vgpu_rs_dev *d = m->parent;
 
@@ -3011,6 +3012,19 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 
 		if (atomic_read(&m->open_count) <= 0)
 			return -ENODEV;
+		/* Hold inst_wr_sem (shared reader) and validate session_gen across
+		 * both pinned kmap_local_page and vfio_dma_rw fallback so trapped
+		 * sysmem MMIO cannot cross eviction/resume boundaries (#99 Astra R3 #2). */
+		down_read(&m->inst_wr_sem);
+		if (READ_ONCE(m->slice_evicted) ||
+		    (!mdev_is_zero_fb(m) && !READ_ONCE(m->slice_valid))) {
+			up_read(&m->inst_wr_sem);
+			return -ENODEV;
+		}
+		if (check_gen && READ_ONCE(m->session_gen) != expected_gen) {
+			up_read(&m->inst_wr_sem);
+			return -ESTALE;
+		}
 		/* Fast path: already-pinned guest SYSMEM access via kmap_local_page
 		 * (covers 2 MiB runs, 0FB var_run RB-tree spans, 4 KiB pins, and
 		 * read-only meta_pin PT pages) — avoids ~20 us vfio_dma_rw overhead. */
@@ -3068,28 +3082,47 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 				continue;
 			}
 			mutex_unlock(&m->pin_lock);
-			return vfio_dma_rw(&m->vdev, cur, (u8 *)buf + done, len - done, write);
+			{
+				int vrc = vfio_dma_rw(&m->vdev, cur, (u8 *)buf + done, len - done, write);
+				up_read(&m->inst_wr_sem);
+				return vrc;
+			}
 		}
+		up_read(&m->inst_wr_sem);
 		return 0;
 	}
 	if (mdev_is_zero_fb(m))
 		return -EINVAL;
-	if (!vgpu_range_ok(pa, (u64)len, m->slice.size) ||
-	    !mdev_fbheap_in_slice(d, &m->slice, m->slice.base + pa, len))
-		return -ERANGE;
-	/* Protect EVERY active channel's inst+0x200..0x207 PDB across arbitrary overlaps (Astra #6). */
+	/* Hold inst_wr_sem (shared reader) across slice-lease validation, pdb_lock
+	 * overlap check, AND physical VRAM read/write so concurrent VRAM slice
+	 * eviction/resume (down_write) drains all in-flight PRAMIN/BAR1/BAR3 VRAM
+	 * accesses before releasing or scrubbing the slice (#99). */
 	{
 		unsigned long pflags;
 		u32 ci;
 		bool any_protected = false;
+		u64 slice_base, slice_size;
+
+		down_read(&m->inst_wr_sem);
+		if (READ_ONCE(m->slice_evicted) || !READ_ONCE(m->slice_valid)) {
+			up_read(&m->inst_wr_sem);
+			return -ENODEV;
+		}
+		if (check_gen && READ_ONCE(m->session_gen) != expected_gen) {
+			up_read(&m->inst_wr_sem);
+			return -ESTALE;
+		}
+		slice_base = m->slice.base;
+		slice_size = m->slice.size;
+		if (!vgpu_range_ok(pa, (u64)len, slice_size) ||
+		    !mdev_fbheap_in_slice(d, &m->slice, slice_base + pa, len)) {
+			up_read(&m->inst_wr_sem);
+			return -ERANGE;
+		}
 
 		if (write) {
 			bool single_pg = (len <= 4096u &&
 					  (((pa ^ (pa + len - 1ULL)) & ~0xfffULL) == 0ULL));
-			/* Hold inst_wr_sem (shared reader) across BOTH the pdb_lock overlap check
-			 * AND the physical VRAM write so concurrent channel activation cannot race
-			 * a new inst_base into [pa, pa + len) between unlock and write. */
-			down_read(&m->inst_wr_sem);
 			spin_lock_irqsave(&m->pdb_lock, pflags);
 			if (!single_pg ||
 			    test_bit((unsigned long)((pa >> 12) & 0xfffULL), m->inst_pdb_bloom)) {
@@ -3155,7 +3188,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						}
 						spin_unlock_irqrestore(&m->pdb_lock, pflags);
 						if (!blocked) {
-							int vrc = vgpu_rs_phys_vram_rw(d, m->slice.base + cur,
+							int vrc = vgpu_rs_phys_vram_rw(d, slice_base + cur,
 										       (u8 *)buf + off, 1, true);
 							if (vrc != 0) {
 								wr_err = vrc;
@@ -3165,12 +3198,13 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						off++;
 					}
 				} else {
-					wr_err = vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, true);
+					wr_err = vgpu_rs_phys_vram_rw(d, slice_base + pa, buf, len, true);
 				}
-				up_read(&m->inst_wr_sem);
 				/* Always conservatively mark dirty across the attempted write range
 				 * EVEN on partial write error so any written prefix cannot escape
-				 * mirror invalidation (Astra R4 #6). */
+				 * mirror invalidation (Astra R4 #6). Keep inst_wr_sem held across
+				 * post-write bookkeeping so concurrent eviction/resume drains both
+				 * the physical write AND BAR1/PT dirty state (#99 Astra R2 #3). */
 				wmb();
 				{
 					u64 pg = pa & ~0xfffULL;
@@ -3186,8 +3220,11 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						}
 						if (test_bit(bit, m->bar1_pt_bloom))
 							mdev_bar1_mark_dirty(m);
-						if (m->slice.size > 0x200000ULL && pg == m->slice.size - 0x200000ULL &&
-						    pa < (m->slice.size - 0x200000ULL) + 8ULL) {
+						if (slice_size > 0x200000ULL && pg == slice_size - 0x200000ULL &&
+						    pa < (slice_size - 0x200000ULL) + 8ULL &&
+						    !READ_ONCE(m->slice_evicted) &&
+						    !READ_ONCE(m->evict_in_progress) &&
+						    READ_ONCE(m->slice_valid)) {
 							/* Legacy guest write to bar1PdeBase[0..7] clears cached BAR1 root
 							 * ONLY when bar1_pd3e was actually latched from bar1PdeBase (or
 							 * not yet latched). On Turing, guest RM places kernel-CE USERD at
@@ -3213,6 +3250,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						pg += 0x1000ULL;
 					}
 				}
+				up_read(&m->inst_wr_sem);
 				if (wr_err)
 					return wr_err;
 			}
@@ -3220,9 +3258,11 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 		} else {
 			bool single_pg = (len <= 4096u &&
 					  (((pa ^ (pa + len - 1ULL)) & ~0xfffULL) == 0ULL));
-			int vrc = vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, false);
-			if (vrc != 0)
+			int vrc = vgpu_rs_phys_vram_rw(d, slice_base + pa, buf, len, false);
+			if (vrc != 0) {
+				up_read(&m->inst_wr_sem);
 				return vrc;
+			}
 			spin_lock_irqsave(&m->pdb_lock, pflags);
 			if (!single_pg ||
 			    test_bit((unsigned long)((pa >> 12) & 0xfffULL), m->inst_pdb_bloom)) {
@@ -3250,10 +3290,16 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 				}
 			}
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			up_read(&m->inst_wr_sem);
 			return 0;
 		}
 	}
-	return vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, write);
+}
+
+int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
+		      void *buf, size_t len, bool write)
+{
+	return mdev_guest_mem_rw_gen(m, pa, is_sys, buf, len, write, false, 0ULL);
 }
 
 struct vgpu_gmmu_walk_cb_ctx {
@@ -3446,17 +3492,27 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m)
 
 	if (pd3e || revoked)
 		return pd3e;
-	/* 1. Direct read from guest bar1PdeBase (slice.size - 2 MiB) reported in GET_GSP_STATIC_INFO! */
-	if (m->slice.size > 0x200000ULL) {
-		u64 b1_base = m->slice.size - 0x200000ULL;
-		u64 tmp_cand = 0;
-		u32 dtag = 0u;
-		if (!mdev_guest_mem_rw(m, b1_base, false, &tmp_cand, 8, false)) {
-			dtag = mdev_is_v3(m) ? vgpu_gmmu_decode_pde_v3(tmp_cand, 0u, &pa)
-					     : vgpu_gmmu_decode_pde_v1(tmp_cand, 0u, &pa);
-			if (dtag >= 2u) {
-				cand = tmp_cand;
-				from_base = true;
+	/* 1. Direct read from guest bar1PdeBase (slice.size - 2 MiB) reported in GET_GSP_STATIC_INFO!
+	 *    Snapshot slice_size under inst_wr_sem to prevent concurrent eviction data race (#99 Auditor #4). */
+	{
+		u64 slice_size = 0ULL;
+
+		down_read(&m->inst_wr_sem);
+		if (!READ_ONCE(m->slice_evicted) && READ_ONCE(m->slice_valid))
+			slice_size = m->slice.size;
+		up_read(&m->inst_wr_sem);
+
+		if (slice_size > 0x200000ULL) {
+			u64 b1_base = slice_size - 0x200000ULL;
+			u64 tmp_cand = 0;
+			u32 dtag = 0u;
+			if (!mdev_guest_mem_rw(m, b1_base, false, &tmp_cand, 8, false)) {
+				dtag = mdev_is_v3(m) ? vgpu_gmmu_decode_pde_v3(tmp_cand, 0u, &pa)
+						     : vgpu_gmmu_decode_pde_v1(tmp_cand, 0u, &pa);
+				if (dtag >= 2u) {
+					cand = tmp_cand;
+					from_base = true;
+				}
 			}
 		}
 	}

@@ -240,6 +240,35 @@ pub unsafe extern "C" fn vgpu_release_can_restart_same_owner(rel: *const VgpuRel
     u32::from(s.fsm.can_restart_same_owner())
 }
 
+/// Transitions a cleanly `Scrubbed` discrete-VRAM [`VgpuReleaseFsm`] back to
+/// `Active` on a newly allocated (possibly relocated) VRAM slice with a strictly
+/// greater `new_generation` (`#99`). Returns `VGPU_OK` on success,
+/// `VGPU_ERR_QUARANTINE` if permanently quarantined, or `VGPU_ERR_INVAL` if
+/// null/uninitialized, not `Scrubbed`, `0FB`, non-monotonic generation, or
+/// invalid/mismatched slice.
+///
+/// # Safety
+/// `rel` must be initialized by [`vgpu_release_init`] or [`vgpu_release_init_zero_fb`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_release_reacquire_slice(
+    rel: *mut VgpuReleaseFsm,
+    new_generation: u64,
+    new_base: u64,
+    new_size: u64,
+) -> i32 {
+    #[allow(unsafe_code)]
+    // SAFETY: `rel_mut` validates null, alignment, and magic.
+    let s = match unsafe { rel_mut(rel) } {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    match s.fsm.reacquire_slice(new_generation, VramSlice { base: new_base, size: new_size }) {
+        Ok(()) => VGPU_OK,
+        Err(ReleaseError::Quarantined | ReleaseError::StepUnconfirmed) => VGPU_ERR_QUARANTINE,
+        Err(ReleaseError::WrongState) => VGPU_ERR_INVAL,
+    }
+}
+
 /// Returns the numeric [`ReleaseState`] code (`0=Active .. 6=SysUnpinned, 7=Scrubbed, 8=Quarantined`).
 /// Returns `8` (`Quarantined`) if `rel` is null/invalid (fail-closed!).
 ///

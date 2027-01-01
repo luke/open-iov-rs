@@ -270,7 +270,9 @@ struct vgpu_rs_dev {
 	void *flush_sysmem_va;
 	dma_addr_t flush_sysmem_dma;
 
-	/* Host-only physical Copy Engine MEMSET VRAM scrubber (#34) */
+	/* Host-only physical Copy Engine MEMSET VRAM scrubber (#34) & PF-level
+	 * FbHeap release+scrub transaction serializer (#99 Astra R2 #4/#5). */
+	struct mutex scrub_tx_lock;
 	struct mutex ce_scrub_lock;
 	struct vgpu_host_ce_scrub *ce_scrub;
 
@@ -319,6 +321,7 @@ int vgpu_rs_ce_scrub_init(struct vgpu_rs_dev *d);
 void vgpu_rs_ce_scrub_exit(struct vgpu_rs_dev *d);
 int vgpu_rs_ce_scrub_quiesce_and_disable(struct vgpu_rs_dev *d);
 int vgpu_rs_ce_scrub_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
+void vgpu_rs_ce_scrub_mark_stopped(struct vgpu_rs_dev *d);
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,
 			 u32 *out_rpc_result,

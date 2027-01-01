@@ -70,6 +70,7 @@ pub enum ReleaseOp {
     MarkSysUnpinned,
     ConfirmScrub(bool),
     Quarantine,
+    ReacquireSlice(u64, VramSlice),
 }
 
 /// Per-VM teardown FSM carrying monotonic boolean witness bits for each step.
@@ -98,7 +99,8 @@ pub struct ReleaseMachine {
     pub scrubbed: bool,
 }
 
-/// Spec: allowed single-step state transitions (including no-op on refusal).
+/// Spec: allowed single-step state transitions (including no-op on refusal
+/// and verified `Scrubbed -> Active` relocatable slice reacquisition).
 pub open spec fn spec_step_ok(from: ReleaseState, to: ReleaseState) -> bool {
     from == to
         || to == ReleaseState::Quarantined
@@ -109,13 +111,14 @@ pub open spec fn spec_step_ok(from: ReleaseState, to: ReleaseState) -> bool {
             | (ReleaseState::LeavesCleared, ReleaseState::TlbInvalidated)
             | (ReleaseState::TlbInvalidated, ReleaseState::VasFreed)
             | (ReleaseState::VasFreed, ReleaseState::SysUnpinned)
-            | (ReleaseState::SysUnpinned, ReleaseState::Scrubbed) => true,
+            | (ReleaseState::SysUnpinned, ReleaseState::Scrubbed)
+            | (ReleaseState::Scrubbed, ReleaseState::Active) => true,
             _ => false,
         }
 }
 
-/// Spec: witness bits are monotonic (never cleared once set) and identity
-/// (`owner`, `slice`) never changes.
+/// Spec: witness bits are monotonic within a single generation (never cleared
+/// once set) and identity (`owner`, `slice`) never changes.
 pub open spec fn witness_mono(before: ReleaseMachine, after: ReleaseMachine) -> bool {
     (before.closed ==> after.closed)
         && (before.preempted ==> after.preempted)
@@ -126,6 +129,22 @@ pub open spec fn witness_mono(before: ReleaseMachine, after: ReleaseMachine) -> 
         && (before.scrubbed ==> after.scrubbed)
         && before.owner == after.owner
         && before.slice == after.slice
+}
+
+/// Spec: per-operation monotonicity across generations — either within-generation
+/// [`witness_mono`], or a verified `Scrubbed -> Active` reacquisition for the same
+/// VM with strictly greater generation and identical slice size.
+pub open spec fn spec_op_mono(before: ReleaseMachine, after: ReleaseMachine) -> bool {
+    witness_mono(before, after)
+        || (before.state == ReleaseState::Scrubbed
+            && after.state == ReleaseState::Active
+            && before.slice.size != 0u64
+            && after.owner.vm == before.owner.vm
+            && after.owner.generation.0 > before.owner.generation.0
+            && spec_slice_ok(after.slice)
+            && after.slice.size == before.slice.size
+            && before.closed && before.preempted && before.leaves_cleared
+            && before.invalidated && before.vas_freed && before.unpinned && before.scrubbed)
 }
 
 /// Pure functional transition model matching every method on [`ReleaseMachine`].
@@ -226,6 +245,31 @@ pub open spec fn spec_apply_op(m: ReleaseMachine, op: ReleaseOp) -> ReleaseMachi
         ReleaseOp::Quarantine => ReleaseMachine {
             state: ReleaseState::Quarantined,
             ..m
+        },
+        ReleaseOp::ReacquireSlice(new_gen, new_slice) => match m.state {
+            ReleaseState::Scrubbed => {
+                if m.slice.size != 0u64
+                    && new_gen > m.owner.generation.0
+                    && spec_slice_ok(new_slice)
+                    && new_slice.size == m.slice.size
+                {
+                    ReleaseMachine {
+                        state: ReleaseState::Active,
+                        owner: OwnerKey { vm: m.owner.vm, generation: Generation(new_gen) },
+                        slice: new_slice,
+                        closed: false,
+                        preempted: false,
+                        leaves_cleared: false,
+                        invalidated: false,
+                        vas_freed: false,
+                        unpinned: false,
+                        scrubbed: false,
+                    }
+                } else {
+                    m
+                }
+            },
+            _ => m,
         },
     }
 }
@@ -637,6 +681,87 @@ impl ReleaseMachine {
         }
     }
 
+    /// Transition a cleanly `Scrubbed` discrete-VRAM machine back to `Active` on
+    /// a newly allocated (possibly relocated) VRAM slice with a strictly greater
+    /// generation counter (`OwnerKey`), enabling same-mdev VRAM eviction and
+    /// relocatable resume for GPU oversubscription (#99).
+    ///
+    /// Refused unless:
+    /// * `self.state == ReleaseState::Scrubbed` (all 7 teardown + physical scrub
+    ///   steps completed; `Quarantined` remains strictly terminal),
+    /// * `self.slice.size != 0` (discrete VRAM mdev, not `0FB`),
+    /// * `new_generation > self.owner.generation` (strictly monotonic `OwnerKey`
+    ///   preventing ABA/stale handle or token reuse),
+    /// * `slice_ok(new_slice)` and `new_slice.size == self.slice.size` (valid
+    ///   2 MiB-aligned slice matching the VM's advertised VRAM size, at any free
+    ///   `new_slice.base`).
+    ///
+    /// # Errors
+    /// * [`ReleaseError::Quarantined`] if permanently quarantined.
+    /// * [`ReleaseError::WrongState`] if not `Scrubbed`, `0FB`, non-monotonic
+    ///   generation, or invalid/mismatched `new_slice`.
+    pub fn reacquire_slice(
+        &mut self,
+        new_generation: u64,
+        new_slice: VramSlice,
+    ) -> (r: Result<(), ReleaseError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_op_mono(*old(self), *final(self)),
+            spec_step_ok(old(self).state, final(self).state),
+            *final(self) == spec_apply_op(*old(self), ReleaseOp::ReacquireSlice(new_generation, new_slice)),
+            old(self).state == ReleaseState::Quarantined ==> (
+                r == Err(ReleaseError::Quarantined)
+                    && *final(self) == *old(self)
+                    && final(self).state == ReleaseState::Quarantined
+            ),
+            r.is_ok() <==> (
+                old(self).state == ReleaseState::Scrubbed
+                    && old(self).slice.size != 0u64
+                    && new_generation > old(self).owner.generation.0
+                    && spec_slice_ok(new_slice)
+                    && new_slice.size == old(self).slice.size
+            ),
+            r.is_ok() ==> (
+                final(self).state == ReleaseState::Active
+                    && final(self).owner.vm == old(self).owner.vm
+                    && final(self).owner.generation.0 == new_generation
+                    && final(self).owner.generation.0 > old(self).owner.generation.0
+                    && final(self).slice == new_slice
+                    && old(self).closed && old(self).preempted && old(self).leaves_cleared
+                    && old(self).invalidated && old(self).vas_freed && old(self).unpinned
+                    && old(self).scrubbed
+            ),
+            r.is_err() ==> *final(self) == *old(self),
+    {
+        match self.state {
+            ReleaseState::Quarantined => Err(ReleaseError::Quarantined),
+            ReleaseState::Scrubbed => {
+                if self.slice.size == 0u64
+                    || new_generation <= self.owner.generation.0
+                    || !slice_ok(new_slice)
+                    || new_slice.size != self.slice.size
+                {
+                    return Err(ReleaseError::WrongState);
+                }
+                self.owner = OwnerKey { vm: self.owner.vm, generation: Generation(new_generation) };
+                self.slice = new_slice;
+                self.state = ReleaseState::Active;
+                self.closed = false;
+                self.preempted = false;
+                self.leaves_cleared = false;
+                self.invalidated = false;
+                self.vas_freed = false;
+                self.unpinned = false;
+                self.scrubbed = false;
+                Ok(())
+            },
+            _ => Err(ReleaseError::WrongState),
+        }
+    }
+
     /// Numeric state code for FFI callers (`0 = Active`, `1 = AdmissionClosed`,
     /// `2 = PreemptConfirmed`, `3 = LeavesCleared`, `4 = TlbInvalidated`,
     /// `5 = VasFreed`, `6 = SysUnpinned`, `7 = Scrubbed`, `8 = Quarantined`).
@@ -671,7 +796,7 @@ pub proof fn lemma_op_preserves_wf(m: ReleaseMachine, op: ReleaseOp)
         m.wf(),
     ensures
         spec_apply_op(m, op).wf(),
-        witness_mono(m, spec_apply_op(m, op)),
+        spec_op_mono(m, spec_apply_op(m, op)),
         spec_step_ok(m.state, spec_apply_op(m, op).state),
 {
 }
@@ -729,6 +854,32 @@ pub proof fn lemma_scrubbed_requires_all_steps(m: ReleaseMachine)
     ensures
         m.closed && m.preempted && m.leaves_cleared && m.invalidated && m.vas_freed && m.unpinned
             && m.scrubbed,
+{
+}
+
+/// **SPEC I7 relocatable re-acquire gate**: `ReacquireSlice` only succeeds from
+/// `Scrubbed` (all 7 teardown + physical scrub steps completed) with strictly
+/// greater generation and identical slice size, and never escapes `Quarantined`.
+pub proof fn lemma_reacquire_requires_scrub_and_strict_gen(
+    before: ReleaseMachine,
+    new_gen: u64,
+    new_slice: VramSlice,
+)
+    requires
+        before.wf(),
+    ensures
+        before.state != ReleaseState::Scrubbed
+            ==> spec_apply_op(before, ReleaseOp::ReacquireSlice(new_gen, new_slice)) == before,
+        spec_apply_op(before, ReleaseOp::ReacquireSlice(new_gen, new_slice)).state
+            == ReleaseState::Active
+            && before.state != ReleaseState::Active
+            ==> (before.state == ReleaseState::Scrubbed
+                && before.closed && before.preempted && before.leaves_cleared
+                && before.invalidated && before.vas_freed && before.unpinned && before.scrubbed
+                && before.slice.size != 0u64
+                && new_gen > before.owner.generation.0
+                && spec_slice_ok(new_slice)
+                && new_slice.size == before.slice.size),
 {
 }
 

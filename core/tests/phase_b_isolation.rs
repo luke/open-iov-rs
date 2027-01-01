@@ -671,3 +671,61 @@ fn rpc_privileged_controls_and_alloc_classes_denied_without_false_positives() {
     assert_eq!(classify_alloc_class(0x0073), AllocClassKind::DisplaylessReject);
     assert_eq!(classify_alloc_class(0xc574), AllocClassKind::ReturnClient);
 }
+
+#[test]
+fn release_reacquire_relocatable_slice_requires_scrub_and_strict_gen() {
+    let sl1 = VramSlice { base: 0x0040_0000, size: 0x0080_0000 };
+    let sl2 = VramSlice { base: 0x0100_0000, size: 0x0080_0000 }; // relocated base, same size
+    let owner = OwnerKey { vm: VmId(2), generation: Generation(5) };
+    let mut rm = ReleaseMachine::new(owner, sl1).unwrap();
+
+    // Active / partial teardown must refuse reacquire.
+    assert_eq!(rm.reacquire_slice(6, sl2), Err(ReleaseError::WrongState));
+    assert!(rm.close_admission().is_ok());
+    assert!(rm.confirm_preempt(true).is_ok());
+    assert!(rm.mark_leaves_cleared().is_ok());
+    assert!(rm.confirm_invalidate(true).is_ok());
+    assert!(rm.confirm_vas_freed(true).is_ok());
+    assert!(rm.mark_sys_unpinned().is_ok());
+    assert_eq!(rm.reacquire_slice(6, sl2), Err(ReleaseError::WrongState));
+
+    // Complete physical scrub -> Scrubbed.
+    assert!(rm.confirm_scrub(true).is_ok());
+    assert!(rm.can_reuse_slice());
+
+    // Non-monotonic generation or size/alignment mismatch must fail closed without mutating state.
+    assert_eq!(rm.reacquire_slice(5, sl2), Err(ReleaseError::WrongState));
+    assert_eq!(rm.reacquire_slice(4, sl2), Err(ReleaseError::WrongState));
+    assert_eq!(
+        rm.reacquire_slice(6, VramSlice { base: 0x0100_0000, size: 0x0040_0000 }),
+        Err(ReleaseError::WrongState)
+    );
+    assert_eq!(
+        rm.reacquire_slice(6, VramSlice { base: 0x0100_1000, size: 0x0080_0000 }),
+        Err(ReleaseError::WrongState)
+    );
+    assert_eq!(rm.state, ReleaseState::Scrubbed);
+
+    // Valid relocated slice with strictly newer generation succeeds and resets witness bits.
+    assert_eq!(rm.reacquire_slice(6, sl2), Ok(()));
+    assert_eq!(rm.state, ReleaseState::Active);
+    assert_eq!(rm.owner, OwnerKey { vm: VmId(2), generation: Generation(6) });
+    assert_eq!(rm.slice, sl2);
+    assert!(!rm.closed && !rm.scrubbed);
+
+    // 0FB machine must refuse discrete slice reacquire.
+    let mut zrm = ReleaseMachine::new_zero_fb(owner).unwrap();
+    assert!(zrm.close_admission().is_ok());
+    assert!(zrm.confirm_preempt(true).is_ok());
+    assert!(zrm.mark_leaves_cleared().is_ok());
+    assert!(zrm.confirm_invalidate(true).is_ok());
+    assert!(zrm.confirm_vas_freed(true).is_ok());
+    assert!(zrm.mark_sys_unpinned().is_ok());
+    assert!(zrm.confirm_scrub(true).is_ok());
+    assert_eq!(zrm.reacquire_slice(6, sl2), Err(ReleaseError::WrongState));
+
+    // Quarantined remains strictly terminal.
+    rm.quarantine();
+    assert_eq!(rm.reacquire_slice(7, sl1), Err(ReleaseError::Quarantined));
+    assert_eq!(rm.state, ReleaseState::Quarantined);
+}

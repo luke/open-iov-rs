@@ -5,6 +5,8 @@
 #   build [--rust-only|--kmod-only]   Build vgpu_rs_rust.o_shipped and vgpu_rs.ko
 #   load <bdf> [--unbind]             Reset PCI GPU, load vgpu_rs.ko, verify mdev types
 #   create <bdf> <1g|2g|4g|8g> [uuid] Create an mdev instance and show Verus FbHeap slice
+#   evict <uuid>                      Scrub & release an mdev's VRAM slice back to FbHeap (#99)
+#   resume <uuid>                     Re-acquire a (possibly relocated) VRAM slice for an evicted mdev (#99)
 #   remove <uuid>                     Remove an mdev cleanly (triggers physical VRAM scrub)
 #   status [bdf]                      Show module state, mdev inventory, and dmesg warnings
 #   unload <bdf> [--force]            Unload vgpu_rs and verify clean WPR2_HI=0x00000000 teardown
@@ -91,6 +93,14 @@ Commands:
   create <bdf> <1g|2g|4g|8g> [uuid]
       Create a pci-1g, pci-2g, pci-4g, or pci-8g mdev instance. Generates a UUID
       via uuidgen if omitted. Prints the created sysfsdev path and Verus FbHeap slice.
+
+  evict <uuid>
+      Quiesce, physically scrub, and release an mdev's VRAM slice back to Verus
+      FbHeap so another VM can use the freed VRAM (GPU oversubscription, #99).
+
+  resume <uuid>
+      Re-acquire a clean VRAM slice (at any free 2 MiB-aligned base) with a new
+      OwnerKey generation for a previously evicted mdev (#99).
 
   remove <uuid>
       Remove an active mdev instance cleanly, triggering real physical WC
@@ -625,7 +635,12 @@ cmd_status() {
             if [[ -e "${mpath}" ]]; then
                 parent="$(basename "$(dirname "$(readlink -f "${mpath}")")")"
             fi
-            printf '%s  type=%-8s  parent=%s  sysfsdev=%s\n' "${u}" "${mtype}" "${parent}" "${mpath}"
+            local vslice=""
+            local raw_slice=""
+            if raw_slice="$(cat "${mpath}/vram_slice" 2>/dev/null)"; then
+                vslice="  ${raw_slice//$'\n'/}"
+            fi
+            printf '%s  type=%-8s  parent=%s  sysfsdev=%s%s\n' "${u}" "${mtype}" "${parent}" "${mpath}" "${vslice}"
         done
     fi
 
@@ -723,6 +738,36 @@ cmd_unload() {
     fi
 }
 
+cmd_evict() {
+    require_root
+    [[ $# -eq 1 ]] || die "Usage: vgpu-rs-ctl.sh evict <uuid>"
+    local uuid
+    uuid="$(to_lower "$1")"
+    validate_uuid "${uuid}"
+    local mpath="/sys/bus/mdev/devices/${uuid}"
+    [[ -w "${mpath}/vram_evict" ]] || die "mdev ${uuid} does not expose writable vram_evict (is vgpu_rs >= 0.8.3 loaded?)."
+    info "Evicting and physically scrubbing VRAM slice for mdev ${uuid}..."
+    printf '1' > "${mpath}/vram_evict"
+    if [[ -r "${mpath}/vram_slice" ]]; then
+        info "State: $(cat "${mpath}/vram_slice")"
+    fi
+}
+
+cmd_resume() {
+    require_root
+    [[ $# -eq 1 ]] || die "Usage: vgpu-rs-ctl.sh resume <uuid>"
+    local uuid
+    uuid="$(to_lower "$1")"
+    validate_uuid "${uuid}"
+    local mpath="/sys/bus/mdev/devices/${uuid}"
+    [[ -w "${mpath}/vram_evict" ]] || die "mdev ${uuid} does not expose writable vram_evict (is vgpu_rs >= 0.8.3 loaded?)."
+    info "Re-acquiring VRAM slice for evicted mdev ${uuid}..."
+    printf '0' > "${mpath}/vram_evict"
+    if [[ -r "${mpath}/vram_slice" ]]; then
+        info "State: $(cat "${mpath}/vram_slice")"
+    fi
+}
+
 main() {
     if [[ $# -lt 1 ]]; then
         usage
@@ -736,6 +781,8 @@ main() {
         build)  cmd_build "$@" ;;
         load)   cmd_load "$@" ;;
         create) cmd_create "$@" ;;
+        evict)  cmd_evict "$@" ;;
+        resume) cmd_resume "$@" ;;
         remove) cmd_remove "$@" ;;
         status) cmd_status "$@" ;;
         unload) cmd_unload "$@" ;;

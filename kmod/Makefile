@@ -57,7 +57,7 @@ SYMS := \
 	vgpu_release_storage_size \
 	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
-	vgpu_release_can_restart_same_owner vgpu_release_state \
+	vgpu_release_can_restart_same_owner vgpu_release_reacquire_slice vgpu_release_state \
 	vgpu_chan_submit_begin_prepare \
 	vgpu_chan_submit_publish_active vgpu_chan_submit_note_flushed \
 	vgpu_chan_submit_deactivate vgpu_chan_submit_quarantine \
@@ -140,7 +140,7 @@ TCB_SYMS := \
 	vgpu_release_storage_size \
 	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
-	vgpu_release_can_restart_same_owner vgpu_release_state \
+	vgpu_release_can_restart_same_owner vgpu_release_reacquire_slice vgpu_release_state \
 	vgpu_chan_submit_begin_prepare \
 	vgpu_chan_submit_publish_active vgpu_chan_submit_note_flushed \
 	vgpu_chan_submit_deactivate vgpu_chan_submit_quarantine \

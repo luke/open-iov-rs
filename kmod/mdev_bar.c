@@ -315,19 +315,25 @@ static void mdev_pramin_rw(struct vgpu_rs_mdev *m, u32 pramin_off,
 {
 	unsigned long flags;
 	u32 win, target;
-	u64 pa;
+	u64 pa, expected_gen;
 	u64 t0 = ktime_get_ns();
 
+	expected_gen = READ_ONCE(m->session_gen);
+	smp_rmb();
 	spin_lock_irqsave(&m->bar0_lock, flags);
+	if (READ_ONCE(m->slice_evicted) || READ_ONCE(m->evict_in_progress)) {
+		spin_unlock_irqrestore(&m->bar0_lock, flags);
+		return;
+	}
 	win = vgpu_guest_bar0_window(m->bar0_model);
 	spin_unlock_irqrestore(&m->bar0_lock, flags);
 
 	target = (win >> 24) & 3u;
 	pa = ((u64)(win & 0x00ffffffu) << 16) + (u64)pramin_off;
 	if (target == 0u && !mdev_is_zero_fb(m))
-		mdev_guest_mem_rw(m, pa, false, buf, count, write);
+		mdev_guest_mem_rw_gen(m, pa, false, buf, count, write, true, expected_gen);
 	else if (target >= 2u)
-		mdev_guest_mem_rw(m, pa, true, buf, count, write);
+		mdev_guest_mem_rw_gen(m, pa, true, buf, count, write, true, expected_gen);
 	atomic64_inc(&m->prof_pramin_ops);
 	atomic64_add(ktime_get_ns() - t0, &m->prof_pramin_ns);
 }
@@ -393,11 +399,24 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 			return;
 		}
 		if (off == 0x0008c300u) {
-			if (!m->xp_cya1_init) {
-				m->xp_cya1 = vgpu_rs_phys_read32(d, 0x0008c300u);
-				m->xp_cya1_init = true;
+			u32 cya1;
+			bool need_hw;
+
+			spin_lock_irqsave(&m->bar0_lock, flags);
+			need_hw = !m->xp_cya1_init;
+			cya1 = m->xp_cya1;
+			spin_unlock_irqrestore(&m->bar0_lock, flags);
+			if (need_hw) {
+				cya1 = vgpu_rs_phys_read32(d, 0x0008c300u);
+				spin_lock_irqsave(&m->bar0_lock, flags);
+				if (!m->xp_cya1_init && !READ_ONCE(m->slice_evicted) &&
+				    !READ_ONCE(m->evict_in_progress)) {
+					m->xp_cya1 = cya1;
+					m->xp_cya1_init = true;
+				}
+				spin_unlock_irqrestore(&m->bar0_lock, flags);
 			}
-			put_unaligned_le32(m->xp_cya1, dst);
+			put_unaligned_le32(cya1, dst);
 			return;
 		}
 
@@ -428,11 +447,6 @@ static bool mdev_doorbell_enter_gen(struct vgpu_rs_mdev *m, bool check_gen,
 		m->active_doorbells++;
 	mutex_unlock(&m->chan_lock);
 	return admitted;
-}
-
-static bool mdev_doorbell_enter(struct vgpu_rs_mdev *m)
-{
-	return mdev_doorbell_enter_gen(m, false, 0ULL);
 }
 
 static void mdev_doorbell_exit(struct vgpu_rs_mdev *m)
@@ -1307,20 +1321,31 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 	}
 
 	if (count == 4 && off == 0x0008c300u) {
-		m->xp_cya1 = get_unaligned_le32(src);
-		m->xp_cya1_init = true;
+		unsigned long flags;
+
+		spin_lock_irqsave(&m->bar0_lock, flags);
+		if (!READ_ONCE(m->slice_evicted) && !READ_ONCE(m->evict_in_progress)) {
+			m->xp_cya1 = get_unaligned_le32(src);
+			m->xp_cya1_init = true;
+		}
+		spin_unlock_irqrestore(&m->bar0_lock, flags);
 		return;
 	}
 	if (count == 4 && off == 0x00001704u) {
 		u32 bval = get_unaligned_le32(src);
-		if ((bval & 0x80000000u) && mdev_doorbell_enter(m)) {
+		u64 expected_gen = READ_ONCE(m->session_gen);
+		if ((bval & 0x80000000u) && !READ_ONCE(m->slice_evicted) &&
+		    !READ_ONCE(m->evict_in_progress) &&
+		    mdev_doorbell_enter_gen(m, true, expected_gen)) {
 			mdev_bar1_mark_dirty(m);
 			(void)mdev_sync_bar1_hw(m);
 			mdev_doorbell_exit(m);
 		}
 	}
 	if (count == 4 && off == 0x00100cb8u) {
-		if (mdev_doorbell_enter(m)) {
+		u64 expected_gen = READ_ONCE(m->session_gen);
+		if (!READ_ONCE(m->slice_evicted) && !READ_ONCE(m->evict_in_progress) &&
+		    mdev_doorbell_enter_gen(m, true, expected_gen)) {
 			(void)mdev_sync_bar1_hw(m);
 			mdev_doorbell_exit(m);
 		}
@@ -1331,9 +1356,15 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		unsigned long flags;
 		u32 val = get_unaligned_le32(src);
 		u64 reset_gen = 0ULL;
+		u64 trap_gen = 0ULL;
 
 		memset(&act, 0, sizeof(act));
 		spin_lock_irqsave(&m->bar0_lock, flags);
+		if (READ_ONCE(m->slice_evicted) || READ_ONCE(m->evict_in_progress)) {
+			spin_unlock_irqrestore(&m->bar0_lock, flags);
+			return;
+		}
+		trap_gen = READ_ONCE(m->session_gen);
 		vgpu_guest_bar0_write32(m->bar0_model, off, val, &act);
 		if (act.kind == VGPU_TRAP_BOOTER_LOADED) {
 			m->pending_gb202_cot = false;
@@ -1378,9 +1409,10 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			wake_up_interruptible(&m->gsp_wq);
 			break;
 		case VGPU_TRAP_MMU_INVALIDATE:
-			/* Join the same admission/drain barrier as doorbells so teardown
-			 * cannot race BAR1/VAS hardware sync (Astra R5 #4, R11 #10). */
-			if (mdev_doorbell_enter(m)) {
+			/* Join the same admission/drain barrier as doorbells with trap_gen
+			 * validation so eviction/resume cannot replay a stale invalidation
+			 * across generations (Astra R5 #4, R11 #10, #99 Astra R3 #4). */
+			if (mdev_doorbell_enter_gen(m, true, trap_gen)) {
 				u32 pdb_lo = (u32)act.arg_u64;
 				u32 pdb_hi = (u32)(act.arg_u64 >> 32);
 				u32 trig = act.arg_u32;
@@ -1407,7 +1439,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			}
 			break;
 		case VGPU_TRAP_DOORBELL:
-			mdev_handle_doorbell_gen(m, off, act.arg_u32, false, 0ULL);
+			mdev_handle_doorbell_gen(m, off, act.arg_u32, true, trap_gen);
 			break;
 		default:
 			break;
@@ -1430,11 +1462,19 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 {
 	size_t done = 0;
 	u64 t0 = ktime_get_ns();
+	/* Capture session_gen ONCE before root discovery and retain it across
+	 * every chunk and retry so eviction/resume can never retarget an
+	 * in-flight trapped BAR1/BAR3 access to a replacement slice (#99 Astra R3 #1). */
+	u64 expected_gen = READ_ONCE(m->session_gen);
+	bool aborted = false;
 
+	smp_rmb();
+	if (READ_ONCE(m->slice_evicted))
+		return;
 	if (is_bar1)
 		(void)mdev_ensure_bar1_pd3e(m);
 
-	while (done < count) {
+	while (done < count && !aborted) {
 		u64 cur = off + done;
 		size_t chunk = min_t(size_t, count - done, 0x1000u - (size_t)(cur & 0xfffu));
 		u32 attempt;
@@ -1446,8 +1486,13 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 			bool revoked, gen_changed = false, epoch_same;
 			u64 pa = 0;
 			bool is_sys = false, is_msg_kind = false;
-			int wrc;
+			int wrc, rw_rc;
 
+			if (READ_ONCE(m->session_gen) != expected_gen ||
+			    READ_ONCE(m->slice_evicted)) {
+				aborted = true;
+				break;
+			}
 			spin_lock_irqsave(&m->bar_root_lock, rflags);
 			gen = (u32)atomic_read(&m->bar_tlb_gen);
 			snap_epoch = m->bar_root_epoch;
@@ -1459,7 +1504,10 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				if (is_bar1 && !revoked) {
 					if (attempt + 1u < 4u && mdev_ensure_bar1_pd3e(m) != 0ULL)
 						continue;
-					mdev_guest_mem_rw(m, cur, false, (u8 *)buf + done, chunk, write);
+					rw_rc = mdev_guest_mem_rw_gen(m, cur, false, (u8 *)buf + done, chunk,
+								      write, true, expected_gen);
+					if (rw_rc == -ESTALE || rw_rc == -ENODEV)
+						aborted = true;
 				}
 				break;
 			}
@@ -1477,12 +1525,14 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 					/* Hopper/Blackwell BLACKWELL_USERMODE_A (pBar1VF) maps
 					 * NV_VIRTUAL_FUNCTION (0x30000..0x3ffff) via BAR1 SYS PTE
 					 * with KIND=0xF (SMSKED_MESSAGE). Route doorbell writes
-					 * (0x30090) and PTIMER reads (0x30080/84) through our
-					 * Verus-verified BAR0 trap handler; fail-closed otherwise. */
+					 * (0x30090) with expected_gen and PTIMER reads (0x30080/84)
+					 * through our Verus-verified handlers; fail-closed otherwise. */
 					if (write &&
 					    (pa == 0x00030090ULL || pa == 0x00bb0090ULL) &&
 					    chunk == 4u) {
-						mdev_bar0_write(m, 0x00bb0090u, (u8 *)buf + done, 4u);
+						u32 tok = get_unaligned_le32((u8 *)buf + done);
+						mdev_handle_doorbell_gen(m, 0x00bb0090u, tok,
+									 true, expected_gen);
 					} else if (!write && chunk == 4u &&
 						   (pa == 0x00030080ULL || pa == 0x00030084ULL ||
 						    pa == 0x00bb0080ULL || pa == 0x00bb0084ULL)) {
@@ -1494,7 +1544,10 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 						memset((u8 *)buf + done, 0, chunk);
 					}
 				} else {
-					mdev_guest_mem_rw(m, pa, is_sys, (u8 *)buf + done, chunk, write);
+					rw_rc = mdev_guest_mem_rw_gen(m, pa, is_sys, (u8 *)buf + done, chunk,
+								      write, true, expected_gen);
+					if (rw_rc == -ESTALE || rw_rc == -ENODEV)
+						aborted = true;
 				}
 			}
 			break;

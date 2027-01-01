@@ -79,7 +79,8 @@ use super::tcb_ffi::{
     vgpu_fence_queue_retire, vgpu_fence_queue_storage_size, vgpu_fence_queue_take_overflow,
     vgpu_policy_foreign_root_v1, vgpu_profile_engine_runlist_v1,
     vgpu_release_can_restart_same_owner, vgpu_release_init, vgpu_release_init_zero_fb,
-    vgpu_release_is_quarantined, vgpu_release_is_reusable, vgpu_release_state, vgpu_release_step,
+    vgpu_release_is_quarantined, vgpu_release_is_reusable, vgpu_release_reacquire_slice,
+    vgpu_release_state, vgpu_release_step,
     vgpu_release_storage_size,
 };
 use super::{
@@ -820,6 +821,54 @@ fn prove_bar1_sync_and_release_quarantine_fail_closed() {
         assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_CONFIRM_PREEMPT, 0), VGPU_ERR_QUARANTINE);
         assert_eq!(vgpu_release_is_quarantined(rp), 1);
         assert_eq!(vgpu_release_is_reusable(rp), 0);
+        // Quarantined machine must refuse reacquire_slice.
+        assert_eq!(
+            vgpu_release_reacquire_slice(rp, 2, 0xA000_0000, 0x8000_0000),
+            VGPU_ERR_QUARANTINE
+        );
+    }
+
+    // Relocatable reacquire_slice: null/misaligned refused, partial state refused,
+    // full 7-step scrub allows relocated base with strictly newer generation only.
+    let mut rrel_storage = core::mem::MaybeUninit::<VgpuReleaseFsm>::uninit();
+    unsafe {
+        assert_eq!(
+            vgpu_release_reacquire_slice(ptr::null_mut(), 2, 0xA000_0000, 0x8000_0000),
+            VGPU_ERR_INVAL
+        );
+        let bad = 1usize as *mut VgpuReleaseFsm;
+        assert_eq!(
+            vgpu_release_reacquire_slice(bad, 2, 0xA000_0000, 0x8000_0000),
+            VGPU_ERR_INVAL
+        );
+        let rrp = rrel_storage.as_mut_ptr();
+        assert_eq!(vgpu_release_init(rrp, 1, 1, 0x2000_0000, 0x8000_0000), VGPU_OK);
+        assert_eq!(
+            vgpu_release_reacquire_slice(rrp, 2, 0xA000_0000, 0x8000_0000),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_CLOSE_ADMISSION, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_CONFIRM_PREEMPT, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_MARK_LEAVES_CLEARED, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_CONFIRM_INVALIDATE, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_CONFIRM_VAS_FREED, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_MARK_SYS_UNPINNED, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rrp, VGPU_REL_OP_CONFIRM_SCRUB, 1), VGPU_OK);
+        assert_eq!(
+            vgpu_release_reacquire_slice(rrp, 1, 0xA000_0000, 0x8000_0000),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_release_reacquire_slice(rrp, 2, 0xA000_0000, 0x4000_0000),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_release_reacquire_slice(rrp, 2, 0xA000_0000, 0x8000_0000),
+            VGPU_OK
+        );
+        assert_eq!(vgpu_release_state(rrp), 0);
+        assert_eq!(vgpu_release_is_reusable(rrp), 0);
+        assert_eq!(vgpu_release_is_quarantined(rrp), 0);
     }
 
     // Zero-FB Release FSM: null/misaligned refused, full 7-step release reaches Reusable,
