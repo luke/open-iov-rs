@@ -250,7 +250,7 @@ bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 	 * PF golden capture DMA (`force_hw_stopped=false` retains any `fw_visible`
 	 * slot until `vgpu_rs_mdev_release_golden` confirms PF stop, Astra R5 #11). */
 	mutex_lock(&d->golden_lock);
-	if (!d->golden_ctx_done && d->golden_owner_vm_id == m->vm_id) {
+	if (!d->golden_ctx_done && m->vm_id != 0u && d->golden_owner_vm_id == m->vm_id) {
 		if (all_ok && !d->golden_quarantined) {
 			mdev_golden_reset_unlocked(d, false);
 		} else {
@@ -741,10 +741,15 @@ static bool mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 		 * On TU102 (async LCE runlists 8..10) and GB202, leave unbound until the first doorbell so the
 		 * hardware-selected runlist is bound & locked via vgpu_profile_engine_runlist_v1. */
 		u32 guest_chid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
-		u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * 128u) : 0u;
+		u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * VGPU_VM_CHID_STRIDE) : 0u;
+		u32 host_chid = guest_chid + vm_chid_off;
 		u32 guest_tok = 0x00010000u | (guest_chid & 0xffffu);
-		u32 host_tok = 0x00010000u | ((guest_chid + vm_chid_off) & 0xffffu);
+		u32 host_tok = 0x00010000u | (host_chid & 0xffffu);
 		int irc;
+
+		if (guest_chid >= VGPU_VM_CHID_STRIDE ||
+		    (host_chid >= 2040u && host_chid <= 2047u))
+			return false;
 
 		mutex_lock(&m->map_lock);
 		irc = vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation, guest_tok, host_tok);
@@ -949,7 +954,8 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		}
 		mutex_unlock(&m->pin_lock);
 		mutex_lock(&m->parent->golden_lock);
-		if (!m->parent->golden_ctx_done && m->parent->golden_owner_vm_id == m->vm_id) {
+		if (!m->parent->golden_ctx_done && m->vm_id != 0u &&
+		    m->parent->golden_owner_vm_id == m->vm_id) {
 			u32 gk;
 			for (gk = 0; gk < 3u; gk++) {
 				if (m->parent->golden_bufs[gk].pf_cpu || m->parent->golden_bufs[gk].pf_vram_pa)
@@ -1794,7 +1800,7 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 
 		mutex_lock(&d->golden_lock);
 		if (!d->golden_ctx_done && !d->golden_quarantined &&
-		    d->golden_owner_vm_id == m->vm_id) {
+		    m->vm_id != 0u && d->golden_owner_vm_id == m->vm_id) {
 			/* Only capture bid 10 (GLOBAL_BUNDLE_CB) and bid 11 (GLOBAL_PAGEPOOL);
 			 * bid 9 (PRIV_ACCESS_MAP) is zero on GA102 570.144 and never replayed. */
 			for (gk = 1u; gk < 3u; gk++) {
@@ -1915,7 +1921,7 @@ static void mdev_rpc_sgl_finish_cb(void *vctx, uint32_t cmd, uint32_t transport_
 	struct vgpu_singleton_slot *slot = (cmd == 0x20800afeu) ? &d->sgl_0afe : &d->sgl_0a9f;
 
 	mutex_lock(&d->singleton_lock);
-	if (slot->owner_vm_id == m->vm_id && slot->state == VGPU_SGL_PENDING) {
+	if (m->vm_id != 0u && slot->owner_vm_id == m->vm_id && slot->state == VGPU_SGL_PENDING) {
 		if (!transport_ok) {
 			slot->state = VGPU_SGL_QUARANTINED;
 		} else if (ctrl_status == 0u) {
@@ -2233,7 +2239,7 @@ static int32_t mdev_rpc_golden_rec_cb(void *vctx, uint16_t bid, uint32_t is_sys,
 		rc = -EIO;
 		goto out_unlock;
 	}
-	if (!d->golden_ctx_done && d->golden_owner_vm_id == m->vm_id) {
+	if (!d->golden_ctx_done && m->vm_id != 0u && d->golden_owner_vm_id == m->vm_id) {
 		if (!sz || sz > (2ULL << 20)) {
 			rc = -EINVAL;
 			goto out_unlock;
@@ -2300,7 +2306,7 @@ static void mdev_rpc_golden_abort_cb(void *vctx, uint32_t firmware_visible)
 		mutex_unlock(&m->pin_lock);
 	}
 	mutex_lock(&d->golden_lock);
-	if (!d->golden_ctx_done && d->golden_owner_vm_id == m->vm_id) {
+	if (!d->golden_ctx_done && m->vm_id != 0u && d->golden_owner_vm_id == m->vm_id) {
 		if (firmware_visible != 0u) {
 			u32 gk;
 			/* Request was already sent to GSP-RM: mark all allocated capture slots
@@ -3779,18 +3785,36 @@ static void mdev_poll_phys_nonstall_irqs(struct vgpu_rs_dev *d)
 	spin_unlock_irqrestore(&d->nonstall_lock, flags);
 }
 
+/* Atomically maintain the 0-based active_mdevs[0..31] nonstall IRQ fanout
+ * registry across dynamic vm_id lease transitions (evict -> 0, resume -> new_vm_id,
+ * close/remove -> 0). Never registers vm_id == 0 and always scrubs any stale slot
+ * pointing to m (#101 Astra H1, Auditor H1). */
+void mdev_active_reg_update(struct vgpu_rs_dev *d, struct vgpu_rs_mdev *m, u32 new_vm_id)
+{
+	unsigned long ns_flags;
+	u32 i;
+
+	if (!d || !m)
+		return;
+	spin_lock_irqsave(&d->nonstall_lock, ns_flags);
+	for (i = 0; i < ARRAY_SIZE(d->active_mdevs); i++) {
+		if (d->active_mdevs[i] == m)
+			d->active_mdevs[i] = NULL;
+	}
+	if (new_vm_id >= 1u && new_vm_id <= ARRAY_SIZE(d->active_mdevs))
+		d->active_mdevs[new_vm_id - 1u] = m;
+	spin_unlock_irqrestore(&d->nonstall_lock, ns_flags);
+}
+
 int vgpu_rs_gsp_thread(void *data)
 {
 	struct vgpu_rs_mdev *m = data;
 	struct vgpu_rs_dev *d = m->parent;
-	unsigned long ns_flags;
 
-	spin_lock_irqsave(&d->nonstall_lock, ns_flags);
-	if (m->vm_id < ARRAY_SIZE(d->active_mdevs))
-		d->active_mdevs[m->vm_id] = m;
-	spin_unlock_irqrestore(&d->nonstall_lock, ns_flags);
-
-	pr_info("vgpu_rs[vm%u]: GSP proxy kthread started\n", m->vm_id);
+	/* active_mdevs registration is strictly serialized under m->evict_lock
+	 * in vgpu_vfio_open() and mdev_resume_vram_slice() so thread startup
+	 * can never clobber a concurrent resume (#101 Astra R2 H1). */
+	pr_info("vgpu_rs[vm%u]: GSP proxy kthread started\n", READ_ONCE(m->vm_id));
 	while (!kthread_should_stop()) {
 		unsigned long bflags;
 		bool do_reset = false;
@@ -3953,11 +3977,8 @@ int vgpu_rs_gsp_thread(void *data)
 			READ_ONCE(m->pending_rmargs_gpa) != 0,
 			msecs_to_jiffies(1));
 	}
-	spin_lock_irqsave(&d->nonstall_lock, ns_flags);
-	if (m->vm_id < ARRAY_SIZE(d->active_mdevs) && d->active_mdevs[m->vm_id] == m)
-		d->active_mdevs[m->vm_id] = NULL;
-	spin_unlock_irqrestore(&d->nonstall_lock, ns_flags);
-	pr_info("vgpu_rs[vm%u]: GSP proxy kthread stopped\n", m->vm_id);
+	mdev_active_reg_update(d, m, 0u);
+	pr_info("vgpu_rs[vm%u]: GSP proxy kthread stopped\n", READ_ONCE(m->vm_id));
 	return 0;
 }
 

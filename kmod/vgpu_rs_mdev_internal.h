@@ -82,7 +82,9 @@
 #define VGPU_GB202_BAR1_TRAP_SUFFIX     (8ULL << 20)
 #define VGPU_MDEV_BAR3_SIZE             (32ULL << 20)
 #define VGPU_MDEV_MAX_CHANS             256u
-#define VGPU_FBHEAP_MAX_SLICES          16u
+#define VGPU_FBHEAP_MAX_SLICES          32u
+#define VGPU_MDEV_MAX_PARKED_MDEVS      128u
+#define VGPU_VM_CHID_STRIDE             64u
 #define VGPU_MDEV_CFG_SIZE         4096u
 #define VGPU_MDEV_MAX_IRQS         32u
 #define VGPU_MDEV_MAX_IRQS_GB20B   9u
@@ -252,6 +254,13 @@ struct vgpu_rs_mdev {
 	u64 bar2_pd3e;
 	u32 bar1_slot;       /* disjoint hardware BAR1 EPT slot (0..d->bar1_max_slots-1) */
 	u64 bar1_hw_off;     /* ReBAR: 512 MiB + slot*256 MiB; legacy: 64 MiB + slot*64 MiB */
+	/* Dedicated leaf rwsem for BAR1 mmap/fault metadata ONLY — NEVER held across
+	 * vfio_dma_rw/mmap_lock/unmap_mapping_range (prevents mmap_lock <-> inst_wr_sem
+	 * inversion, #101 Astra H2). Lock order: mmap_lock -> bar1_mmap_sem and
+	 * evict_lock -> chan_lock -> bar1_mmap_sem. */
+	struct rw_semaphore bar1_mmap_sem;
+	bool bar1_mmap_active;
+	atomic_t bar1_mmap_cnt; /* live BAR1 VMA count via vm_ops open/close (#101 M9) */
 	u64 bar1_pd0_cache[VGPU_MDEV_BAR1_MAX_PD0_SLOTS * 2u];
 	u64 bar1_pt_hash[VGPU_MDEV_BAR1_MAX_PD0_SLOTS * 2u];
 	DECLARE_BITMAP(bar1_pt_bloom, 65536);
@@ -1030,6 +1039,7 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work);
 bool guest_free_all_root_clients(struct vgpu_rs_mdev *m);
 void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m, bool force_retry);
 int vgpu_rs_gsp_thread(void *data);
+void mdev_active_reg_update(struct vgpu_rs_dev *d, struct vgpu_rs_mdev *m, u32 new_vm_id);
 
 /* Defined in mdev_bar.c */
 void mdev_init_pci_cfg(struct vgpu_rs_mdev *m);

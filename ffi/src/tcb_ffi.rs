@@ -242,16 +242,19 @@ pub unsafe extern "C" fn vgpu_release_can_restart_same_owner(rel: *const VgpuRel
 
 /// Transitions a cleanly `Scrubbed` discrete-VRAM [`VgpuReleaseFsm`] back to
 /// `Active` on a newly allocated (possibly relocated) VRAM slice with a strictly
-/// greater `new_generation` (`#99`). Returns `VGPU_OK` on success,
-/// `VGPU_ERR_QUARANTINE` if permanently quarantined, or `VGPU_ERR_INVAL` if
-/// null/uninitialized, not `Scrubbed`, `0FB`, non-monotonic generation, or
-/// invalid/mismatched slice.
+/// Transition a cleanly `Scrubbed` discrete-VRAM [`VgpuReleaseFsm`] back to
+/// `Active` on a newly allocated (relocatable and/or resizable) VRAM slice with
+/// leased active `new_vm_id` (`>= 1`) and strictly greater `new_generation`
+/// (`#99`, `#101`). Returns `VGPU_OK` on success, `VGPU_ERR_QUARANTINE` if
+/// permanently quarantined, or `VGPU_ERR_INVAL` if null/uninitialized, not
+/// `Scrubbed`, `0FB`, `new_vm_id == 0`, non-monotonic generation, or invalid slice.
 ///
 /// # Safety
 /// `rel` must be initialized by [`vgpu_release_init`] or [`vgpu_release_init_zero_fb`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vgpu_release_reacquire_slice(
     rel: *mut VgpuReleaseFsm,
+    new_vm_id: u32,
     new_generation: u64,
     new_base: u64,
     new_size: u64,
@@ -262,7 +265,11 @@ pub unsafe extern "C" fn vgpu_release_reacquire_slice(
         Ok(s) => s,
         Err(rc) => return rc,
     };
-    match s.fsm.reacquire_slice(new_generation, VramSlice { base: new_base, size: new_size }) {
+    match s.fsm.reacquire_slice(
+        new_vm_id,
+        new_generation,
+        VramSlice { base: new_base, size: new_size },
+    ) {
         Ok(()) => VGPU_OK,
         Err(ReleaseError::Quarantined | ReleaseError::StepUnconfirmed) => VGPU_ERR_QUARANTINE,
         Err(ReleaseError::WrongState) => VGPU_ERR_INVAL,
