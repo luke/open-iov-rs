@@ -122,6 +122,11 @@ struct vgpu_rs_dev {
 	bool gsp_booted;
 	bool boot_in_progress;
 	bool boot_leaked;
+	char *saved_driver_override;
+	bool driver_override_changed;
+	bool pci_drv_bound;
+	bool hw_torn_down;
+	int probe_rc;
 
 	/* Cached physical GPU VBIOS PROM image (for guest PROM reads) */
 	u8 *vbios_rom;
@@ -341,6 +346,7 @@ bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_sibling
 /* VFIO-mdev lifecycle implemented in vgpu_rs_mdev.c */
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d);
+int vgpu_rs_set_pci_driver_override(struct pci_dev *pdev, const char *val);
 void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean);
 
 #endif /* VGPU_RS_KMOD_H */

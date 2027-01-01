@@ -54,6 +54,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -206,6 +207,12 @@ struct vgpu_hv_state {
 	bool disp_stopping;
 	atomic64_t disp_rpc_ok;
 	atomic64_t disp_rpc_denied;
+	/* Serializes disp/kprobe/PTE quiesce; NEVER held across pci_lock_rescan_remove(). */
+	struct mutex quiesce_lock;
+	/* Serializes virtual PCI root bridge creation/removal outside physical .probe()/.remove(). */
+	struct mutex vpci_lock;
+	struct work_struct vpci_remove_work;
+	bool hw_quiesced;
 };
 
 static DEFINE_MUTEX(g_hv_global_lock);
@@ -472,11 +479,11 @@ static void vgpu_hv_flush_disp_tlb_cb(void *info)
 }
 #endif
 
-static void vgpu_hv_hybrid_bar0_exit(struct vgpu_hv_state *hv)
+static void vgpu_hv_restore_disp_ptes(struct vgpu_hv_state *hv)
 {
+#ifdef CONFIG_X86_64
 	u32 i;
 
-#ifdef CONFIG_X86_64
 	if (hv->hybrid_bar0 && hv->remapped_disp_pages > 0) {
 		u32 restored = 0;
 
@@ -496,7 +503,16 @@ static void vgpu_hv_hybrid_bar0_exit(struct vgpu_hv_state *hv)
 		on_each_cpu(vgpu_hv_flush_disp_tlb_cb,
 			    (void *)((unsigned long)hv->hybrid_bar0 + 0x00610000UL), 1);
 	}
+#else
+	(void)hv;
 #endif
+}
+
+static void vgpu_hv_hybrid_bar0_exit(struct vgpu_hv_state *hv)
+{
+	u32 i;
+
+	vgpu_hv_restore_disp_ptes(hv);
 
 	if (hv->hybrid_bar0) {
 		vunmap(hv->hybrid_bar0);
@@ -1249,7 +1265,8 @@ static int vgpu_hv_vpci_init(struct vgpu_hv_state *hv)
 #endif
 
 	pci_lock_rescan_remove();
-	rc = pci_scan_root_bus_bridge(bridge);
+	rc = READ_ONCE(hv->hw_quiesced) ? -ENODEV :
+	     pci_scan_root_bus_bridge(bridge);
 	if (rc) {
 		pci_unlock_rescan_remove();
 		pr_err("vgpu_rs: HOST_VIDEO pci_scan_root_bus_bridge(%04x:00) failed rc=%d\n",
@@ -1267,13 +1284,7 @@ static int vgpu_hv_vpci_init(struct vgpu_hv_state *hv)
 			dev_set_msi_domain(&vdev->dev, hv->msi_domain);
 #endif
 		if (!host_video_autoprobe) {
-#ifdef VGPU_HAVE_DEVICE_SET_DRIVER_OVERRIDE
-			rc = device_set_driver_override(&vdev->dev, "vgpu_rs_hv_hold");
-#else
-			rc = driver_set_override(&vdev->dev, &vdev->driver_override,
-						 "vgpu_rs_hv_hold",
-						 strlen("vgpu_rs_hv_hold"));
-#endif
+			rc = vgpu_rs_set_pci_driver_override(vdev, "vgpu_rs_hv_hold");
 			if (rc) {
 				pr_err("vgpu_rs: HOST_VIDEO failed to lock driver_override rc=%d\n",
 				       rc);
@@ -1600,6 +1611,15 @@ int vgpu_hv_optin_preflight(const struct vgpu_rs_dev *d, bool boot_gsp)
 	return 0;
 }
 
+static void vgpu_hv_vpci_remove_work_fn(struct work_struct *work)
+{
+	struct vgpu_hv_state *hv = container_of(work, struct vgpu_hv_state, vpci_remove_work);
+
+	mutex_lock(&hv->vpci_lock);
+	vgpu_hv_vpci_exit(hv);
+	mutex_unlock(&hv->vpci_lock);
+}
+
 int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 {
 	struct vgpu_hv_state *hv;
@@ -1636,6 +1656,9 @@ int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 
 	hv->dev = d;
 	hv->hv_gen = (u64)atomic64_inc_return(&g_hv_gen_seq);
+	mutex_init(&hv->quiesce_lock);
+	mutex_init(&hv->vpci_lock);
+	INIT_WORK(&hv->vpci_remove_work, vgpu_hv_vpci_remove_work_fn);
 	spin_lock_init(&hv->cfg_lock);
 	spin_lock_init(&hv->disp_lock);
 	init_waitqueue_head(&hv->disp_wq);
@@ -1693,24 +1716,50 @@ int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 	if (rc)
 		goto err_cleanup;
 
-	/* Phase 2C + 2D: Create MSI parent IRQ domain + virtual PCI root bridge 8000:00:00.0. */
-	rc = vgpu_hv_vpci_init(hv);
-	if (rc)
-		goto err_cleanup;
-
-	/* Phase 3: Launch dedicated vgpu-disp kthread. */
+	/* Phase 3: Launch dedicated vgpu-disp kthread and run live self-check
+	 * while physical device_lock protects BAR0 from hot-remove (#105 Astra R2 #2).
+	 * Virtual PCI root bridge creation (vgpu_hv_optin_publish_vpci) is deferred
+	 * until after physical pci_driver probe releases device_lock to avoid
+	 * pci_rescan_remove_lock inversion (#105 Astra #3). */
 	rc = vgpu_hv_disp_init(hv);
 	if (rc)
 		goto err_cleanup;
 
 	d->hv = hv;
 
-	/* Run live self-check verifying Verus invariants, 4 KiB PTE guard, ioremap redirect, and vgpu-disp. */
 	rc = vgpu_hv_run_self_check(hv);
 	if (rc) {
 		vgpu_hv_optin_exit(d);
 		return rc;
 	}
+	return 0;
+
+err_cleanup:
+	d->hv = hv;
+	vgpu_hv_optin_exit(d);
+	return rc;
+}
+
+int vgpu_hv_optin_publish_vpci(struct vgpu_rs_dev *d)
+{
+	struct vgpu_hv_state *hv;
+	int rc;
+
+	if (!d || !d->hv)
+		return 0;
+	hv = d->hv;
+
+	/* Phase 2C + 2D: Create MSI parent IRQ domain + virtual PCI root bridge 8000:00:00.0
+	 * outside physical PCI device_lock. Serialize with deferred hot-remove teardown. */
+	mutex_lock(&hv->vpci_lock);
+	if (READ_ONCE(hv->hw_quiesced)) {
+		mutex_unlock(&hv->vpci_lock);
+		return -ENODEV;
+	}
+	rc = vgpu_hv_vpci_init(hv);
+	mutex_unlock(&hv->vpci_lock);
+	if (rc)
+		return rc;
 
 	pr_info("vgpu_rs: HOST_VIDEO Phase-2/3 ACTIVE: vpci=%04x:00:00.0 bar0=[0x%llx..0x%llx) bar1=[0x%llx..0x%llx) direct_disp=%u guard_4k=%u trapped_shadow=%u redir=%lld disp_ok=%lld autoprobe=%u host_slice=[0x%llx..0x%llx) (%llu MiB, owner=0x%x)\n",
 		hv->vpci_domain,
@@ -1728,57 +1777,51 @@ int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 		hv->slice.base, hv->slice.base + hv->slice.size,
 		hv->vram_bytes >> 20, VGPU_HV_VM_ID);
 	return 0;
-
-err_cleanup:
-	d->hv = hv;
-	vgpu_hv_optin_exit(d);
-	return rc;
 }
 
-u64 vgpu_hv_optin_reserved_bytes(const struct vgpu_rs_dev *d)
+void vgpu_hv_optin_unpublish_vpci(struct vgpu_rs_dev *d)
 {
-	if (!d || !d->hv || !d->hv->slice_live)
-		return 0ULL;
-	return d->hv->vram_bytes;
+	struct vgpu_hv_state *hv;
+
+	if (!d || !d->hv)
+		return;
+	hv = d->hv;
+
+	/* Stop vgpu-disp and new ioremap redirects before tearing down virtual
+	 * PCI root bridge (quiesce_lock is released BEFORE vpci_lock / pci_lock_rescan_remove). */
+	mutex_lock(&hv->quiesce_lock);
+	vgpu_hv_disp_exit(hv);
+	vgpu_hv_kprobes_stop_ioremap(hv);
+	mutex_unlock(&hv->quiesce_lock);
+
+	mutex_lock(&hv->vpci_lock);
+	vgpu_hv_vpci_exit(hv);
+	mutex_unlock(&hv->vpci_lock);
 }
 
-void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)
+void vgpu_hv_optin_quiesce(struct vgpu_rs_dev *d)
 {
 	struct vgpu_hv_state *hv;
 	bool scrub_ok = false;
 
 	if (!d || !d->hv)
 		return;
-
 	hv = d->hv;
-	d->hv = NULL;
 
-	/* Strict LIFO teardown:
-	 * 1. Stop vgpu-disp kthread before tearing down PCI / MSI / GSP paths.
-	 * 2. Stop new ioremap redirects FIRST while keeping kprobe(iounmap) and
-	 *    g_hv_active active so any driver unbinding during pci_remove_root_bus()
-	 *    still has its iounmap(hybrid_bar0) cleanly swapped to paired orig_va.
-	 * 3. Remove virtual PCI root bridge (8000:00:00.0).
-	 * 4. Unpublish g_hv_active + RCU sync, unregister kprobe(iounmap), and
-	 *    free any remaining unpaired original ioremap VAs.
-	 * 5. Quiesce MSI irq_work and remove MSI parent domain + fwnode.
-	 * 6. Restore display PTEs, vunmap(hybrid_bar0), free shadow pages, release
-	 *    iomem_resources.
-	 * 7. Release and physically CE-scrub Verus FbHeap host slice. */
+	/* Safe to invoke inside physical pci_driver.remove() (which holds
+	 * device_lock and on hot-remove pci_rescan_remove_lock): never acquires
+	 * pci_lock_rescan_remove(), stops disp/ioremap, restores physical BAR0
+	 * display PTEs back to shadow RAM, queues deferred virtual-bridge
+	 * removal for unexpected hot-remove, and releases/scrubs the FbHeap
+	 * slice while GSP-RM is still live. */
+	WRITE_ONCE(hv->hw_quiesced, true);
+	mutex_lock(&hv->quiesce_lock);
 	vgpu_hv_disp_exit(hv);
 	vgpu_hv_kprobes_stop_ioremap(hv);
-	vgpu_hv_vpci_exit(hv);
+	vgpu_hv_restore_disp_ptes(hv);
+	mutex_unlock(&hv->quiesce_lock);
 
-	mutex_lock(&g_hv_global_lock);
-	if (rcu_dereference_protected(g_hv_active, lockdep_is_held(&g_hv_global_lock)) == hv)
-		rcu_assign_pointer(g_hv_active, NULL);
-	mutex_unlock(&g_hv_global_lock);
-	synchronize_rcu();
-
-	vgpu_hv_kprobes_exit(hv);
-	vgpu_hv_msi_exit(hv);
-	vgpu_hv_hybrid_bar0_exit(hv);
-	vgpu_hv_free_resources(hv);
+	schedule_work(&hv->vpci_remove_work);
 
 	if (hv->slice_live && d->fbheap) {
 		bool can_scrub = !d->boot_leaked && d->gsp_booted &&
@@ -1789,6 +1832,7 @@ void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)
 		u32 count = (u32)(hv->slice.size >> 21);
 		bool scrub_started = false;
 
+		hv->slice_live = false;
 		mutex_lock(&d->scrub_tx_lock);
 		can_scrub = can_scrub &&
 			    !READ_ONCE(d->pf_fatal_reset) &&
@@ -1814,9 +1858,45 @@ void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)
 			mutex_unlock(&d->heap_lock);
 		}
 		mutex_unlock(&d->scrub_tx_lock);
-		pr_info("vgpu_rs: HOST_VIDEO opt-in torn down cleanly (vpci=%04x:00:00.0, slice=[0x%llx..0x%llx), clean=%u)\n",
+		pr_info("vgpu_rs: HOST_VIDEO opt-in quiesced cleanly (vpci=%04x:00:00.0, slice=[0x%llx..0x%llx), clean=%u)\n",
 			hv->vpci_domain, hv->slice.base,
 			hv->slice.base + hv->slice.size, scrub_ok ? 1u : 0u);
 	}
+}
+
+u64 vgpu_hv_optin_reserved_bytes(const struct vgpu_rs_dev *d)
+{
+	if (!d || !d->hv || !d->hv->slice_live)
+		return 0ULL;
+	return d->hv->vram_bytes;
+}
+
+void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)
+{
+	struct vgpu_hv_state *hv;
+
+	if (!d || !d->hv)
+		return;
+
+	/* Idempotently tear down virtual PCI root bridge (outside device_lock /
+	 * pci_rescan_remove_lock), quiesce slice, and drain any deferred
+	 * hot-remove virtual-bridge cleanup work before freeing hv. */
+	vgpu_hv_optin_unpublish_vpci(d);
+	vgpu_hv_optin_quiesce(d);
+
+	hv = d->hv;
+	flush_work(&hv->vpci_remove_work);
+	d->hv = NULL;
+
+	mutex_lock(&g_hv_global_lock);
+	if (rcu_dereference_protected(g_hv_active, lockdep_is_held(&g_hv_global_lock)) == hv)
+		rcu_assign_pointer(g_hv_active, NULL);
+	mutex_unlock(&g_hv_global_lock);
+	synchronize_rcu();
+
+	vgpu_hv_kprobes_exit(hv);
+	vgpu_hv_msi_exit(hv);
+	vgpu_hv_hybrid_bar0_exit(hv);
+	vgpu_hv_free_resources(hv);
 	kfree(hv);
 }

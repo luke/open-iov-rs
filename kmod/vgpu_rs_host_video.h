@@ -21,6 +21,9 @@ struct vgpu_hv_state;
 
 int vgpu_hv_optin_preflight(const struct vgpu_rs_dev *d, bool boot_gsp);
 int vgpu_hv_optin_init(struct vgpu_rs_dev *d);
+int vgpu_hv_optin_publish_vpci(struct vgpu_rs_dev *d);
+void vgpu_hv_optin_unpublish_vpci(struct vgpu_rs_dev *d);
+void vgpu_hv_optin_quiesce(struct vgpu_rs_dev *d);
 void vgpu_hv_optin_exit(struct vgpu_rs_dev *d);
 u64 vgpu_hv_optin_reserved_bytes(const struct vgpu_rs_dev *d);
 
@@ -37,6 +40,22 @@ static inline int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 {
 	(void)d;
 	return 0;
+}
+
+static inline int vgpu_hv_optin_publish_vpci(struct vgpu_rs_dev *d)
+{
+	(void)d;
+	return 0;
+}
+
+static inline void vgpu_hv_optin_unpublish_vpci(struct vgpu_rs_dev *d)
+{
+	(void)d;
+}
+
+static inline void vgpu_hv_optin_quiesce(struct vgpu_rs_dev *d)
+{
+	(void)d;
 }
 
 static inline void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)

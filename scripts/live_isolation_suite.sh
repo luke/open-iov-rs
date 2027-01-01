@@ -297,7 +297,8 @@ SCRUB_LOG=$(dmesg | grep -E 'scrub|removed mdev|quarantine' || true)
 echo "$SCRUB_LOG" | sed 's/^/    dmesg: /'
 
 echo "  Creating fresh mdev ($U5) on reassigned slice and booting vm1 to scan uninitialized VRAM for 0xDEADBEEF..."
-echo "$U5" > "/sys/bus/pci/devices/$BDF/mdev_supported_types/pci-4g/create"
+MDEV_PFX=$(basename "$(readlink -f "/sys/bus/pci/devices/$BDF/driver")" 2>/dev/null || echo pci)
+echo "$U5" > "/sys/bus/pci/devices/$BDF/mdev_supported_types/${MDEV_PFX}-4g/create"
 qemu-system-x86_64 \
   -enable-kvm -cpu host -smp 4 -m 6144 \
   -machine q35,accel=kvm \

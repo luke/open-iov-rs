@@ -27,5 +27,15 @@ ifeq ($(DEVICE_SET_DRIVER_OVERRIDE),1)
 ccflags-y += -DVGPU_HAVE_DEVICE_SET_DRIVER_OVERRIDE=1
 endif
 
+PCI_DEV_HAS_DRIVER_OVERRIDE := $(shell grep -qE '\*driver_override;' $(srctree)/include/linux/pci.h 2>/dev/null && echo 1 || echo 0)
+ifeq ($(PCI_DEV_HAS_DRIVER_OVERRIDE),1)
+ccflags-y += -DVGPU_PCI_DEV_HAS_DRIVER_OVERRIDE=1
+endif
+
+HAVE_DRIVER_SET_OVERRIDE := $(shell grep -qw 'driver_set_override' $(srctree)/include/linux/device/driver.h 2>/dev/null && echo 1 || echo 0)
+ifeq ($(HAVE_DRIVER_SET_OVERRIDE),1)
+ccflags-y += -DVGPU_HAVE_DRIVER_SET_OVERRIDE=1
+endif
+
 $(obj)/vgpu_rs_rust.o: $(src)/vgpu_rs_rust.o_shipped FORCE
 	$(call if_changed,copy)
