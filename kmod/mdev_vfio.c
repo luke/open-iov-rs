@@ -499,6 +499,22 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	m->run_rb = RB_ROOT;
 	m->run_count = 0;
 	m->var_run_count = 0;
+	list_for_each_entry_safe(re, re_tmp, &m->alias_run_list, lnode) {
+		u32 off = 0;
+		list_del(&re->lnode);
+		dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
+		sg_free_table(&re->sgt);
+		if (re->pages && re->npages > 0u)
+			mdev_release_drv_dma_pins(re->pages, re->npages);
+		while (off < re->npages) {
+			u32 step = min_t(u32, re->npages - off, 512u);
+			vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+			off += step;
+		}
+		kvfree(re->pages);
+		kfree(re);
+	}
+	m->alias_run_count = 0;
 	memset(m->run_fail, 0, sizeof(m->run_fail));
 	list_for_each_entry_safe(ce, ce_tmp, &m->contig_list, lnode) {
 		list_del(&ce->lnode);
@@ -852,6 +868,8 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 		if (re->iova == base2m && re->npages == 512u) {
 			if (record_alloc && m->rpc_alloc_inflight)
 				mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
+			else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+				mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 			*out_dma = (u64)re->dma + (gpa - base2m);
 			if (out_in_2m_run)
 				*out_in_2m_run = true;
@@ -866,6 +884,8 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 			u64 r_end = re->iova + ((u64)re->npages << 12);
 			if (record_alloc && m->rpc_alloc_inflight)
 				mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
+			else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+				mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 			*out_dma = (u64)re->dma + (gpa - re->iova);
 			if (out_in_2m_run)
 				*out_in_2m_run = (re->iova <= base2m &&
@@ -879,6 +899,8 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 		if (pe->iova == iova) {
 			if (record_alloc && m->rpc_alloc_inflight)
 				mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
+			else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+				mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 			*out_dma = (u64)pe->dma + pg_off;
 			if (out_in_2m_run)
 				*out_in_2m_run = false;
@@ -945,6 +967,8 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 									m->run_count++;
 									if (record_alloc && m->rpc_alloc_inflight)
 										mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
+									else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+										mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 									*out_dma = (u64)dma + (gpa - base2m);
 									if (out_in_2m_run)
 										*out_in_2m_run = true;
@@ -1009,6 +1033,8 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	m->pin_count++;
 	if (record_alloc && m->rpc_alloc_inflight)
 		mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
+	else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+		mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 	*out_dma = (u64)dma + pg_off;
 	if (out_in_2m_run)
 		*out_in_2m_run = false;
@@ -1150,9 +1176,49 @@ void mdev_restore_contig_list(struct vgpu_rs_mdev *m, struct list_head *list)
 	mutex_unlock(&m->pin_lock);
 }
 
+void mdev_free_alias_run_list(struct vgpu_rs_mdev *m, struct list_head *list)
+{
+	struct vgpu_rs_dev *d = m ? m->parent : NULL;
+	struct vgpu_run_entry *re, *tmp;
+
+	if (!d || !list)
+		return;
+	list_for_each_entry_safe(re, tmp, list, lnode) {
+		u32 off = 0;
+
+		list_del(&re->lnode);
+		dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
+		sg_free_table(&re->sgt);
+		if (re->pages && re->npages > 0u)
+			mdev_release_drv_dma_pins(re->pages, re->npages);
+		while (off < re->npages) {
+			u32 step = min_t(u32, re->npages - off, 512u);
+			vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+			off += step;
+		}
+		kvfree(re->pages);
+		kfree(re);
+	}
+}
+
+void mdev_restore_alias_run_list(struct vgpu_rs_mdev *m, struct list_head *list)
+{
+	struct vgpu_run_entry *re, *tmp;
+
+	if (!m || !list || list_empty(list))
+		return;
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry_safe(re, tmp, list, lnode) {
+		list_move_tail(&re->lnode, &m->alias_run_list);
+		m->alias_run_count++;
+	}
+	mutex_unlock(&m->pin_lock);
+}
+
 void mdev_mark_contig_dup_shared(struct vgpu_rs_mdev *m, u32 hc, u32 ho)
 {
 	struct vgpu_contig_entry *ce;
+	struct vgpu_run_entry *re;
 
 	if (!m || !hc || !ho)
 		return;
@@ -1162,12 +1228,21 @@ void mdev_mark_contig_dup_shared(struct vgpu_rs_mdev *m, u32 hc, u32 ho)
 		    (ce->owner_ho == ho || (ce->owner_hp != 0u && ce->owner_hp == ho)))
 			ce->pinned_until_teardown = true;
 	}
+	list_for_each_entry(re, &m->alias_run_list, lnode) {
+		if (re->owned_by_obj && re->owner_hc == hc &&
+		    (re->owner_ho == ho || (re->owner_hp != 0u && re->owner_hp == ho))) {
+			re->pinned_until_teardown = true;
+			re->owned_by_obj = false;
+			re->owner_is_chan = false;
+		}
+	}
 	mutex_unlock(&m->pin_lock);
 }
 
 void mdev_commit_rpc_bounces_locked(struct vgpu_rs_mdev *m, u64 tx_id)
 {
 	struct vgpu_contig_entry *ce;
+	struct vgpu_run_entry *re;
 
 	lockdep_assert_held(&m->pin_lock);
 	if (!m || !tx_id)
@@ -1176,13 +1251,19 @@ void mdev_commit_rpc_bounces_locked(struct vgpu_rs_mdev *m, u64 tx_id)
 		if (!ce->committed && ce->owner_tx_id == tx_id)
 			ce->committed = true;
 	}
+	list_for_each_entry(re, &m->alias_run_list, lnode) {
+		if (!re->committed && re->owner_tx_id == tx_id)
+			re->committed = true;
+	}
 }
 
 void mdev_finalize_rpc_bounces(struct vgpu_rs_mdev *m, u64 tx_id,
 			       bool rollback, bool ambiguous)
 {
 	struct vgpu_contig_entry *ce, *tmp;
+	struct vgpu_run_entry *re, *re_tmp;
 	LIST_HEAD(rb_list);
+	LIST_HEAD(rb_aliases);
 
 	if (!m || !tx_id)
 		return;
@@ -1200,9 +1281,73 @@ void mdev_finalize_rpc_bounces(struct vgpu_rs_mdev *m, u64 tx_id,
 				ce->pinned_until_teardown = true;
 		}
 	}
+	list_for_each_entry_safe(re, re_tmp, &m->alias_run_list, lnode) {
+		if (re->committed || re->owner_tx_id != tx_id)
+			continue;
+		if (rollback) {
+			list_move_tail(&re->lnode, &rb_aliases);
+			if (m->alias_run_count > 0u)
+				m->alias_run_count--;
+		} else {
+			re->committed = true;
+			if (ambiguous) {
+				re->pinned_until_teardown = true;
+				re->owned_by_obj = false;
+				re->owner_is_chan = false;
+			}
+		}
+	}
 	mutex_unlock(&m->pin_lock);
 	if (!list_empty(&rb_list))
 		mdev_free_contig_list(m, &rb_list);
+	if (!list_empty(&rb_aliases))
+		mdev_free_alias_run_list(m, &rb_aliases);
+}
+
+void mdev_collect_free_alias_runs_locked(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
+					 bool is_root_free,
+					 const u32 *cascade_hos, u32 cascade_cnt,
+					 struct list_head *out_list)
+{
+	struct vgpu_run_entry *re, *tmp;
+
+	lockdep_assert_held(&m->chan_lock);
+	if (!m || !hr || !out_list)
+		return;
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry_safe(re, tmp, &m->alias_run_list, lnode) {
+		bool match = false;
+
+		if (!re->owned_by_obj || !re->committed || re->pinned_until_teardown)
+			continue;
+		if (re->owner_hc != hr)
+			continue;
+		if (is_root_free) {
+			match = true;
+		} else if (ho != 0u) {
+			if (re->owner_ho == ho ||
+			    (re->owner_hp != 0u && re->owner_hp == ho)) {
+				match = true;
+			} else if (cascade_hos && cascade_cnt > 0u) {
+				u32 i;
+				for (i = 0; i < cascade_cnt; i++) {
+					u32 cho = cascade_hos[i];
+					if (cho != 0u &&
+					    (re->owner_ho == cho ||
+					     (re->owner_hp != 0u && re->owner_hp == cho))) {
+						match = true;
+						break;
+					}
+				}
+			}
+		}
+		if (match) {
+			list_move_tail(&re->lnode, out_list);
+			if (m->alias_run_count > 0u)
+				m->alias_run_count--;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
 }
 
 void mdev_collect_free_bounces_locked(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
@@ -1313,13 +1458,47 @@ static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev
 	return ce;
 }
 
+static bool mdev_sgt_dma_is_contig(const struct sg_table *sgt, u64 span_bytes,
+				   dma_addr_t *out_dma)
+{
+	struct scatterlist *sg;
+	int i;
+	u64 base = 0ULL, total = 0ULL;
+
+	if (!sgt || sgt->nents == 0u || span_bytes == 0ULL)
+		return false;
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 seg_dma = (u64)sg_dma_address(sg);
+		u64 seg_len = (u64)sg_dma_len(sg);
+
+		if (seg_len == 0ULL || (seg_dma & 0xfffULL) != 0ULL ||
+		    (seg_dma >> 56) != 0ULL || seg_len > span_bytes - total)
+			return false;
+		if (i == 0) {
+			base = seg_dma;
+		} else if (seg_dma != base + total) {
+			return false;
+		}
+		total += seg_len;
+	}
+	if (total != span_bytes || base > U64_MAX - (span_bytes - 1ULL) ||
+	    ((base + span_bytes - 1ULL) >> 56) != 0ULL)
+		return false;
+	*out_dma = (dma_addr_t)base;
+	return true;
+}
+
 /* Coalesce an arbitrary multi-page guest span [first_pg .. first_pg + npages*4K)
  * directly through the host IOMMU (SMMUv3 / AMD-Vi / VT-d) into ONE contiguous
  * host DMA address pointing at the exact guest RAM pages (zero bounce copy!).
+ * When allow_alias is true (for physical descriptors like PROMOTE_CTX / ALLOC_MEMORY),
+ * spans overlapping an existing pin_rb/run_rb entry still coalesce via a dedicated
+ * IOMMU alias mapping on alias_run_list pointing at the exact same host RAM pages
+ * instead of falling back to a disconnected coherent bounce buffer.
  * Returns 0 on contiguous IOMMU mapping, -EBUSY/-ENODEV on unmap/closed state,
  * or -EAGAIN when the host IOMMU does not coalesce scatter-gather segments. */
-int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
-			bool record_alloc, u64 *out_dma)
+static int mdev_pin_span_iommu_ex(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
+				  bool record_alloc, bool allow_alias, u64 *out_dma)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_run_entry *re;
@@ -1327,7 +1506,8 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 	u64 span_bytes = (u64)npages << 12;
 	u64 span_end = first_pg + span_bytes;
 	u32 pinned = 0u, drv_pinned = 0u, off;
-	dma_addr_t dma;
+	dma_addr_t dma = 0;
+	bool use_alias = false;
 	int rc;
 
 	if (npages <= 1u || npages > 16384u || span_end <= first_pg)
@@ -1349,20 +1529,73 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 		if (span_end <= r_end) {
 			if (record_alloc && m->rpc_alloc_inflight)
 				mdev_rpc_note_alloc_sys_range_locked(m, first_pg, span_bytes);
+			else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+				mdev_rpc_note_ctrl_sys_range_locked(m, first_pg, span_bytes);
 			if (out_dma)
 				*out_dma = (u64)re->dma + (first_pg - re->iova);
 			mutex_unlock(&m->pin_lock);
 			return 0;
 		}
-		mutex_unlock(&m->pin_lock);
-		return -EAGAIN;
+		if (!allow_alias) {
+			mutex_unlock(&m->pin_lock);
+			return -EAGAIN;
+		}
+		use_alias = true;
 	}
-	if (mdev_run_rb_overlaps_locked(m, first_pg, span_end) ||
-	    mdev_pin_rb_overlaps_locked(m, first_pg, span_end)) {
-		mutex_unlock(&m->pin_lock);
-		return -EAGAIN;
+	if (!use_alias &&
+	    (mdev_run_rb_overlaps_locked(m, first_pg, span_end) ||
+	     mdev_pin_rb_overlaps_locked(m, first_pg, span_end))) {
+		if (!allow_alias) {
+			mutex_unlock(&m->pin_lock);
+			return -EAGAIN;
+		}
+		use_alias = true;
 	}
-	if (m->var_run_count >= 65536u) {
+	if (use_alias) {
+		/* Only reuse an existing alias belonging to the exact same object so a
+		 * second transaction never mutates a committed alias's ownership before
+		 * commit; distinct owners get their own independent alias entry. */
+		list_for_each_entry(re, &m->alias_run_list, lnode) {
+			u64 r_end = re->iova + ((u64)re->npages << 12);
+			if (re->iova <= first_pg && span_end <= r_end) {
+				bool same_owner = false;
+
+				if (record_alloc && m->rpc_alloc_inflight) {
+					same_owner = (re->owned_by_obj &&
+						      re->owner_is_chan == m->rpc_alloc_is_chan &&
+						      !re->pinned_until_teardown &&
+						      !m->rpc_alloc_parent_dup_shared &&
+						      m->rpc_alloc_guest_hc != 0u &&
+						      m->rpc_alloc_guest_ho != 0u &&
+						      re->owner_hc == m->rpc_alloc_guest_hc &&
+						      re->owner_ho == m->rpc_alloc_guest_ho);
+				} else if (record_alloc && m->rpc_ctrl_bounce_inflight) {
+					same_owner = (re->owned_by_obj &&
+						      re->owner_is_chan == m->rpc_ctrl_bounce_owner_is_chan &&
+						      !re->pinned_until_teardown &&
+						      !m->rpc_ctrl_bounce_dup_shared &&
+						      m->rpc_ctrl_bounce_hc != 0u &&
+						      m->rpc_ctrl_bounce_ho != 0u &&
+						      re->owner_hc == m->rpc_ctrl_bounce_hc &&
+						      re->owner_ho == m->rpc_ctrl_bounce_ho);
+				}
+				if (same_owner) {
+					if (record_alloc && m->rpc_alloc_inflight)
+						mdev_rpc_note_alloc_sys_range_locked(m, first_pg, span_bytes);
+					else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+						re->active_ctrl_tx_id = m->rpc_ctrl_bounce_tx_id;
+					if (out_dma)
+						*out_dma = (u64)re->dma + (first_pg - re->iova);
+					mutex_unlock(&m->pin_lock);
+					return 0;
+				}
+			}
+		}
+		if (m->alias_run_count >= VGPU_MDEV_MAX_ALIAS_RUNS) {
+			mutex_unlock(&m->pin_lock);
+			return -EAGAIN;
+		}
+	} else if (m->var_run_count >= 65536u) {
 		mutex_unlock(&m->pin_lock);
 		return -EAGAIN;
 	}
@@ -1403,9 +1636,7 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 		kfree(re);
 		goto err_unpin;
 	}
-	dma = sg_dma_address(re->sgt.sgl);
-	if (re->sgt.nents != 1 || sg_dma_len(re->sgt.sgl) != span_bytes ||
-	    ((u64)dma & 0xfffULL) != 0ULL || ((u64)dma >> 56) != 0ULL) {
+	if (!mdev_sgt_dma_is_contig(&re->sgt, span_bytes, &dma)) {
 		dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
 		sg_free_table(&re->sgt);
 		kfree(re);
@@ -1417,15 +1648,49 @@ int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
 	re->npages = npages;
 	re->pages = pages;
 	re->dma = dma;
-	list_add_tail(&re->lnode, &m->run_list);
-	list_add_tail(&re->vnode, &m->var_run_list);
-	mdev_run_rb_insert_locked(m, re);
-	m->run_count++;
-	m->var_run_count++;
+	if (use_alias) {
+		re->is_alias_run = true;
+		if (record_alloc && m->rpc_alloc_inflight) {
+			re->owner_tx_id = m->rpc_alloc_tx_id;
+			if (m->rpc_alloc_guest_hc != 0u && m->rpc_alloc_guest_ho != 0u) {
+				re->owned_by_obj = !m->rpc_alloc_parent_dup_shared;
+				re->owner_is_chan = m->rpc_alloc_is_chan &&
+						    !m->rpc_alloc_parent_dup_shared;
+				re->pinned_until_teardown = m->rpc_alloc_parent_dup_shared;
+				re->owner_hc = m->rpc_alloc_guest_hc;
+				re->owner_hp = m->rpc_alloc_guest_hp;
+				re->owner_ho = m->rpc_alloc_guest_ho;
+			}
+		} else if (record_alloc && m->rpc_ctrl_bounce_inflight) {
+			re->owner_tx_id = m->rpc_ctrl_bounce_tx_id;
+			if (m->rpc_ctrl_bounce_hc != 0u && m->rpc_ctrl_bounce_ho != 0u) {
+				re->owned_by_obj = !m->rpc_ctrl_bounce_dup_shared;
+				re->owner_is_chan = m->rpc_ctrl_bounce_owner_is_chan &&
+						    !m->rpc_ctrl_bounce_dup_shared;
+				re->pinned_until_teardown = m->rpc_ctrl_bounce_dup_shared;
+				re->owner_hc = m->rpc_ctrl_bounce_hc;
+				re->owner_hp = 0u;
+				re->owner_ho = m->rpc_ctrl_bounce_ho;
+			}
+		} else {
+			re->committed = true;
+			re->pinned_until_teardown = true;
+		}
+		list_add_tail(&re->lnode, &m->alias_run_list);
+		m->alias_run_count++;
+	} else {
+		list_add_tail(&re->lnode, &m->run_list);
+		list_add_tail(&re->vnode, &m->var_run_list);
+		mdev_run_rb_insert_locked(m, re);
+		m->run_count++;
+		m->var_run_count++;
+	}
 	if (npages >= 16u)
 		atomic64_inc(&m->prof_large_sys_ok);
 	if (record_alloc && m->rpc_alloc_inflight)
 		mdev_rpc_note_alloc_sys_range_locked(m, first_pg, span_bytes);
+	else if (!use_alias && record_alloc && m->rpc_ctrl_bounce_inflight)
+		mdev_rpc_note_ctrl_sys_range_locked(m, first_pg, span_bytes);
 	if (out_dma)
 		*out_dma = (u64)dma;
 	mutex_unlock(&m->pin_lock);
@@ -1443,6 +1708,12 @@ err_unpin:
 	kvfree(pages);
 	mutex_unlock(&m->pin_lock);
 	return -EAGAIN;
+}
+
+int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
+			bool record_alloc, u64 *out_dma)
+{
+	return mdev_pin_span_iommu_ex(m, first_pg, npages, record_alloc, false, out_dma);
 }
 
 int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
@@ -1464,7 +1735,7 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 	 * physical descriptors (PROMOTE_CTX / ALLOC_MEMORY) and VAS PTEs hit the exact
 	 * same guest RAM pages with zero disconnected bounce buffer! */
 	if (npages > 1ULL && npages <= 16384ULL) {
-		rc = mdev_pin_span_iommu(m, first_pg, (u32)npages, record_alloc, &hpa0);
+		rc = mdev_pin_span_iommu_ex(m, first_pg, (u32)npages, record_alloc, true, &hpa0);
 		if (rc == 0) {
 			*out_dma = hpa0 + pg_off;
 			return 0;
@@ -1613,6 +1884,7 @@ bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m)
 	bool reopened;
 
 	mutex_lock(&m->chan_lock);
+	m->gb10b_carveout_seen = false;
 	if (!m->teardown_quarantined && !READ_ONCE(m->parent->pf_fatal_reset) &&
 	    m->rel_fsm && vgpu_release_can_restart_same_owner(m->rel_fsm) == 1u) {
 		(void)mdev_release_init_vm(m);
@@ -2259,6 +2531,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	has_residual = !list_empty(&m->pt_list) ||
 		       !list_empty(&m->pin_list) ||
 		       !list_empty(&m->run_list) ||
+		       !list_empty(&m->alias_run_list) ||
 		       !list_empty(&m->meta_pin_list) ||
 		       !list_empty(&m->contig_list) ||
 		       !list_empty(&m->alloc_mem_list) ||
@@ -2453,6 +2726,36 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	m->run_rb = RB_ROOT;
 	m->run_count = 0;
 	m->var_run_count = 0;
+	list_for_each_entry_safe(re, re_tmp, &m->alias_run_list, lnode) {
+		u32 off = 0;
+		list_del(&re->lnode);
+		if (allow_dma_release) {
+			dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
+			sg_free_table(&re->sgt);
+			if (re->pages && re->npages > 0u)
+				mdev_release_drv_dma_pins(re->pages, re->npages);
+			while (off < re->npages) {
+				u32 step = min_t(u32, re->npages - off, 512u);
+				vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+				discharged_pins += step;
+				off += step;
+			}
+			kvfree(re->pages);
+			kfree(re);
+		} else {
+			while (off < re->npages) {
+				u32 step = min_t(u32, re->npages - off, 512u);
+				vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+				discharged_pins += step;
+				off += step;
+			}
+			if (owner_ok)
+				mdev_quarantine_run_entry(re);
+		}
+		if (m->alias_run_count > 0u)
+			m->alias_run_count--;
+	}
+	m->alias_run_count = 0;
 	memset(m->run_fail, 0, sizeof(m->run_fail));
 
 	list_for_each_entry_safe(ce, ce_tmp, &m->contig_list, lnode) {
@@ -3208,12 +3511,15 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	struct vgpu_run_entry *re;
 	u64 end, rel_lo, rel_hi;
 	u64 alloc_wait_tx = 0ULL;
+	u64 ctrl_wait_tx = 0ULL;
+	u32 alias_ch_cnt = 0u;
 	bool has_overlap = false;
 	bool need_vm_escalate = false;
 	bool need_pf_halt = false;
 	u32 unmap_host_cnt = 0u;
 	bool free_unmap_dmas = false;
 	LIST_HEAD(unmap_reclaim_bounces);
+	LIST_HEAD(unmap_reclaim_aliases);
 
 	if (!length || iova + length < iova)
 		return;
@@ -3268,6 +3574,17 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		if (r_end > rel_hi)
 			rel_hi = r_end;
 		re = next ? rb_entry(next, struct vgpu_run_entry, rb) : NULL;
+	}
+	/* Do NOT widen [rel_lo .. rel_hi) for alias_run_list entries: VAS PTEs
+	 * never reference alias DMA addresses, so widening would needlessly tear
+	 * down unrelated channels/allocations backed by valid neighbor pages.
+	 * Instead, each overlapping alias's explicit owner is stopped below. */
+	list_for_each_entry(re, &m->alias_run_list, lnode) {
+		u64 r_end = re->iova + ((u64)re->npages << 12);
+
+		if (!mdev_interval_overlaps(re->iova, r_end, iova, end))
+			continue;
+		has_overlap = true;
 	}
 	/* Also check dedicated read-only SYS PT metadata pins and any guest_sys PT
 	 * nodes so removing a SYS-backed upper directory or PT page NEVER takes the
@@ -3330,14 +3647,22 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	}
 	m->unmap_inval_lo = rel_lo;
 	m->unmap_inval_hi = rel_hi;
+	m->unmap_raw_lo = iova;
+	m->unmap_raw_hi = end;
 	m->unmap_inval_active = true;
-	/* Cancel overlapping unsubmitted ALLOC; wait ONLY for an OVERLAPPING submitted
-	 * ALLOC transaction ID (disjoint ALLOCs do not block unmap, Astra R9 #10). */
+	/* Cancel overlapping unsubmitted ALLOC and wait until rollback/commit
+	 * finishes so no uncommitted alias lingers when alias_run_list is inspected.
+	 * Likewise cancel/wait ONLY for an overlapping RM_CONTROL transaction. */
 	if (m->rpc_alloc_inflight && mdev_rpc_alloc_overlaps_locked(m, rel_lo, rel_hi)) {
 		if (!m->rpc_alloc_submitted)
 			m->rpc_alloc_canceled = true;
-		else
-			alloc_wait_tx = m->rpc_alloc_tx_id;
+		alloc_wait_tx = m->rpc_alloc_tx_id;
+	}
+	if (m->rpc_ctrl_bounce_inflight &&
+	    mdev_rpc_ctrl_overlaps_locked(m, rel_lo, rel_hi, iova, end)) {
+		if (!m->rpc_ctrl_bounce_submitted)
+			m->rpc_ctrl_bounce_canceled = true;
+		ctrl_wait_tx = m->rpc_ctrl_bounce_tx_id;
 	}
 	{
 		bool free_wait = m->rpc_free_inflight;
@@ -3347,8 +3672,17 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		if (alloc_wait_tx != 0ULL) {
 			mutex_unlock(&m->chan_lock);
 			if (wait_event_timeout(m->alloc_wq,
-					       !READ_ONCE(m->rpc_alloc_submitted) ||
+					       !READ_ONCE(m->rpc_alloc_inflight) ||
 					       READ_ONCE(m->rpc_alloc_tx_id) != alloc_wait_tx,
+					       msecs_to_jiffies(32000)) == 0)
+				need_vm_escalate = true;
+			mutex_lock(&m->chan_lock);
+		}
+		if (ctrl_wait_tx != 0ULL) {
+			mutex_unlock(&m->chan_lock);
+			if (wait_event_timeout(m->alloc_wq,
+					       !READ_ONCE(m->rpc_ctrl_bounce_inflight) ||
+					       READ_ONCE(m->rpc_ctrl_bounce_tx_id) != ctrl_wait_tx,
 					       msecs_to_jiffies(32000)) == 0)
 				need_vm_escalate = true;
 			mutex_lock(&m->chan_lock);
@@ -3362,6 +3696,52 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			mutex_lock(&m->chan_lock);
 		}
 	}
+
+	/* Collect explicit owners of overlapping alias_run_list entries after any
+	 * in-flight ALLOC/CONTROL/FREE settled so ONLY those owners (never unrelated
+	 * objects sharing neighbor pages) are preempted/freed before DMA unmap;
+	 * unowned/multi-owner/ambiguous aliases fail closed to VM escalation. */
+	memset(m->unmap_alias_ch_matched, 0, sizeof(m->unmap_alias_ch_matched));
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry(re, &m->alias_run_list, lnode) {
+		u64 r_end = re->iova + ((u64)re->npages << 12);
+
+		if (!mdev_interval_overlaps(re->iova, r_end, iova, end))
+			continue;
+		if (!re->committed || !re->owned_by_obj || re->pinned_until_teardown) {
+			need_vm_escalate = true;
+			break;
+		}
+		if (re->owner_is_chan) {
+			u32 ak;
+			bool dup = false;
+			for (ak = 0; ak < alias_ch_cnt; ak++) {
+				if (m->unmap_alias_ch_hc[ak] == re->owner_hc &&
+				    m->unmap_alias_ch_ho[ak] == re->owner_ho) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) {
+				if (alias_ch_cnt < ARRAY_SIZE(m->unmap_alias_ch_hc)) {
+					m->unmap_alias_ch_hc[alias_ch_cnt] = re->owner_hc;
+					m->unmap_alias_ch_ho[alias_ch_cnt] = re->owner_ho;
+					alias_ch_cnt++;
+				} else {
+					need_vm_escalate = true;
+					break;
+				}
+			}
+		} else {
+			struct vgpu_alloc_mem_entry *ae =
+				mdev_alloc_mem_find_locked(m, re->owner_hc, re->owner_ho);
+			if (!ae || !mdev_interval_overlaps(ae->lo, ae->hi, rel_lo, rel_hi)) {
+				need_vm_escalate = true;
+				break;
+			}
+		}
+	}
+	mutex_unlock(&m->pin_lock);
 
 	/* Resolve any ambiguously completed ALLOC (transport err / malformed short reply)
 	 * whose pins overlap [rel_lo .. rel_hi) via explicit host FREE or VM escalation. */
@@ -3465,8 +3845,19 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 
 			if (!ch->active)
 				continue;
-			if (!mdev_chan_overlaps_unmap(ch, rel_lo, rel_hi))
-				continue;
+			{
+				bool match_alias = false;
+				u32 ak;
+				for (ak = 0; ak < alias_ch_cnt; ak++) {
+					if (m->unmap_alias_ch_hc[ak] == ch->hc &&
+					    m->unmap_alias_ch_ho[ak] == ch->ho) {
+						match_alias = true;
+						break;
+					}
+				}
+				if (!match_alias && !mdev_chan_overlaps_unmap(ch, rel_lo, rel_hi))
+					continue;
+			}
 			mutex_lock(&m->map_lock);
 			if (m->hmap &&
 			    vgpu_handlemap_lookup(m->hmap, m->vm_id, m->generation,
@@ -3529,6 +3920,28 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 										 NULL, 0u, &unmap_chan_bounces);
 						if (!list_empty(&unmap_chan_bounces))
 							list_splice_tail(&unmap_chan_bounces, &unmap_reclaim_bounces);
+						/* Reclaim non-overlapping aliases of this freed channel so stale
+						 * ownership never lingers; directly overlapping aliases stay on
+						 * m->alias_run_list so the unmap loop below always discharges
+						 * their VFIO pins even on quarantine. */
+						{
+							struct vgpu_run_entry *are, *are_tmp;
+							mutex_lock(&m->pin_lock);
+							list_for_each_entry_safe(are, are_tmp, &m->alias_run_list, lnode) {
+								u64 a_end = are->iova + ((u64)are->npages << 12);
+								if (!are->owned_by_obj || !are->committed ||
+								    are->pinned_until_teardown)
+									continue;
+								if (are->owner_hc != lost_hc || are->owner_ho != lost_ho)
+									continue;
+								if (mdev_interval_overlaps(are->iova, a_end, iova, end))
+									continue;
+								list_move_tail(&are->lnode, &unmap_reclaim_aliases);
+								if (m->alias_run_count > 0u)
+									m->alias_run_count--;
+							}
+							mutex_unlock(&m->pin_lock);
+						}
 
 						mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
 						mutex_lock(&m->pt_lock);
@@ -3594,6 +4007,14 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						pr_warn("vgpu_rs[vm%u]: dma_unmap [0x%llx..0x%llx) overlapped chan ho=0x%x — preempted and freed (rc_notified=%d)\n",
 							m->vm_id, rel_lo, rel_hi, lost_ho, rc_notified ? 1 : 0);
 						preempt_ok = true;
+						{
+							u32 ak;
+							for (ak = 0; ak < alias_ch_cnt; ak++) {
+								if (m->unmap_alias_ch_hc[ak] == lost_hc &&
+								    m->unmap_alias_ch_ho[ak] == lost_ho)
+									m->unmap_alias_ch_matched[ak] = true;
+							}
+						}
 					} else {
 						pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap chan ho=0x%x host free FAILED rc=%d — escalating\n",
 								    m->vm_id, ch->ho, frc);
@@ -3604,6 +4025,34 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap active chan ho=0x%x unpreempted (tsg=%d) — escalating\n",
 						    m->vm_id, ch->ho, is_tsg);
 				need_vm_escalate = true;
+			}
+		}
+		if (!need_vm_escalate && !m->teardown_quarantined) {
+			u32 ak, ti;
+			for (ak = 0; ak < alias_ch_cnt; ak++) {
+				if (!m->unmap_alias_ch_matched[ak]) {
+					need_vm_escalate = true;
+					break;
+				}
+			}
+			/* Also check surviving active TSGs holding promoted direct SYS ranges
+			 * (even when zero child channels are currently active). */
+			for (ti = 0; !need_vm_escalate && ti < ARRAY_SIZE(m->tsgs); ti++) {
+				u32 ri;
+				if (!m->tsgs[ti].active)
+					continue;
+				if (m->tsgs[ti].ctrl_sys_overflow) {
+					need_vm_escalate = true;
+					break;
+				}
+				for (ri = 0; ri < m->tsgs[ti].ctrl_sys_cnt; ri++) {
+					if (mdev_interval_overlaps(m->tsgs[ti].ctrl_sys_lo[ri],
+								   m->tsgs[ti].ctrl_sys_hi[ri],
+								   rel_lo, rel_hi)) {
+						need_vm_escalate = true;
+						break;
+					}
+				}
 			}
 		}
 
@@ -3655,6 +4104,23 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 
 				if (ae->host_hc && ae->ho &&
 				    vgpu_rs_host_free_object(d, ae->host_hc, ae->hp, ae->ho) == 0) {
+					struct vgpu_run_entry *are, *are_tmp;
+
+					mutex_lock(&m->pin_lock);
+					list_for_each_entry_safe(are, are_tmp, &m->alias_run_list, lnode) {
+						u64 a_end = are->iova + ((u64)are->npages << 12);
+						if (!are->owned_by_obj || !are->committed ||
+						    are->pinned_until_teardown)
+							continue;
+						if (are->owner_hc != ae->hc || are->owner_ho != ae->ho)
+							continue;
+						if (mdev_interval_overlaps(are->iova, a_end, iova, end))
+							continue;
+						list_move_tail(&are->lnode, &unmap_reclaim_aliases);
+						if (m->alias_run_count > 0u)
+							m->alias_run_count--;
+					}
+					mutex_unlock(&m->pin_lock);
 					mdev_alloc_mem_remove_locked(m, ae);
 					kfree(ae);
 				} else {
@@ -3836,6 +4302,40 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				m->run_count--;
 			re = next ? rb_entry(next, struct vgpu_run_entry, rb) : NULL;
 		}
+		{
+			struct vgpu_run_entry *re_tmp;
+			list_for_each_entry_safe(re, re_tmp, &m->alias_run_list, lnode) {
+				u64 r_end = re->iova + ((u64)re->npages << 12);
+				u32 off = 0;
+
+				if (!mdev_interval_overlaps(re->iova, r_end, iova, end))
+					continue;
+				list_del(&re->lnode);
+				if (allow_dma_unmap) {
+					dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
+					sg_free_table(&re->sgt);
+					if (re->pages && re->npages > 0u)
+						mdev_release_drv_dma_pins(re->pages, re->npages);
+					while (off < re->npages) {
+						u32 step = min_t(u32, re->npages - off, 512u);
+						vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+						off += step;
+					}
+					kvfree(re->pages);
+					kfree(re);
+				} else {
+					while (off < re->npages) {
+						u32 step = min_t(u32, re->npages - off, 512u);
+						vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+						off += step;
+					}
+					if (owner_ok)
+						mdev_quarantine_run_entry(re);
+				}
+				if (m->alias_run_count > 0u)
+					m->alias_run_count--;
+			}
+		}
 		/* Detach & discharge read-only 4 KiB SYS PT metadata pins overlapping
 		 * [iova..end) cleanly under chan_lock -> pt_lock -> pin_lock (zero GPU
 		 * DMA mapping exists on metadata pins, Astra PR #4 Round-5 #2/#3).
@@ -3879,8 +4379,10 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		for (dk = 0; dk < unmap_host_cnt; dk++)
 			mdev_free_contig_by_dma(m, m->rpc_free_host_dmas[dk]);
 		mdev_free_contig_list(m, &unmap_reclaim_bounces);
+		mdev_free_alias_run_list(m, &unmap_reclaim_aliases);
 	} else {
 		mdev_restore_contig_list(m, &unmap_reclaim_bounces);
+		mdev_restore_alias_run_list(m, &unmap_reclaim_aliases);
 	}
 	mutex_unlock(&m->chan_lock);
 	mutex_unlock(&m->unmap_lock);
@@ -4087,6 +4589,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->pin_rb = RB_ROOT;
 	INIT_LIST_HEAD(&m->run_list);
 	INIT_LIST_HEAD(&m->var_run_list);
+	INIT_LIST_HEAD(&m->alias_run_list);
 	m->run_rb = RB_ROOT;
 	INIT_LIST_HEAD(&m->contig_list);
 	INIT_LIST_HEAD(&m->shadow_confirmed_free);
@@ -4442,6 +4945,7 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	mutex_lock(&m->pin_lock);
 	WARN_ON_ONCE(!list_empty(&m->pin_list) ||
 		     !list_empty(&m->run_list) ||
+		     !list_empty(&m->alias_run_list) ||
 		     !list_empty(&m->meta_pin_list) ||
 		     !list_empty(&m->contig_list));
 	mutex_unlock(&m->pin_lock);

@@ -42,6 +42,8 @@ pub struct VgpuRpcVmCfgC {
     pub rusd_dma: u64,
     pub has_rusd: u32,
     pub profile_id: u32,
+    pub gb10b_carveout_seen: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -852,6 +854,7 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v2(
         guest_bar1_bytes: c_cfg.guest_bar1_bytes,
         has_rusd: c_cfg.has_rusd != 0,
         rusd_dma: c_cfg.rusd_dma,
+        gb10b_carveout_seen: c_cfg.gb10b_carveout_seen != 0,
     };
 
     let mut rust_ops = CRpcOps {

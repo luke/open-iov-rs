@@ -215,6 +215,8 @@ struct vgpu_rs_mdev {
 	u64 pending_rmargs_gpa;
 	bool pending_gb202_cot;
 	bool queue_linked;
+	bool gb10b_carveout_seen;
+	bool last_post_reply_ok;
 	u64 *q_ptes;
 	u32 q_pte_count;
 	u64 q_cmd_off;
@@ -263,8 +265,10 @@ struct vgpu_rs_mdev {
 	struct hlist_head run_ht[256];
 	struct list_head run_list;
 	struct list_head var_run_list;
+	struct list_head alias_run_list;
 	struct rb_root run_rb;
 	u32 run_count;
+	u32 alias_run_count;
 	/* Direct-mapped negative cache of 2 MiB blocks that did not coalesce into a
 	 * single contiguous DMA run (`base2m | 1`), protected by pin_lock. */
 	u64 run_fail[1024];
@@ -307,9 +311,12 @@ struct vgpu_rs_mdev {
 	u64 rpc_alloc_min_gpa;     /* pin_lock-protected: conservative span for RPC_FN_ALLOC_MEMORY */
 	u64 rpc_alloc_max_gpa;
 	bool rpc_alloc_is_mem;     /* pin_lock-protected: active tx is RPC_FN_ALLOC_MEMORY (0x81) */
+	bool rpc_alloc_is_chan;    /* pin_lock-protected: active tx is channel GSP_RM_ALLOC */
 	bool rpc_free_inflight;    /* pin_lock-protected: active RPC_FN_FREE (wakes alloc_wq) */
 	u64 unmap_inval_lo;        /* pin_lock-protected: active VFIO unmap invalidation window (Astra R8 #10) */
 	u64 unmap_inval_hi;
+	u64 unmap_raw_lo;          /* pin_lock-protected: raw VFIO unmap [iova, end) before run_rb widening */
+	u64 unmap_raw_hi;
 	bool unmap_inval_active;
 	wait_queue_head_t alloc_wq;
 	wait_queue_head_t reconcile_wq;
@@ -503,9 +510,16 @@ struct vgpu_rs_mdev {
 		u32 hp;
 		u32 ho;
 		u32 eng_type;
+		u64 ctrl_sys_lo[16];
+		u64 ctrl_sys_hi[16];
+		u32 ctrl_sys_cnt;
+		bool ctrl_sys_overflow;
 	} tsgs[128];
 	u32 tu102_preempt_hc[128]; /* chan_lock scratch for mdev_sync_all_vas Turing TSG preempts */
 	u32 tu102_preempt_hp[128];
+	u32 unmap_alias_ch_hc[32]; /* unmap_lock scratch for vgpu_vfio_dma_unmap alias owners */
+	u32 unmap_alias_ch_ho[32];
+	bool unmap_alias_ch_matched[32];
 	u32 emul_golden_hc;
 	u32 emul_golden_ho;
 	struct work_struct shadow_rescan_work;
@@ -605,12 +619,19 @@ struct vgpu_rs_mdev {
 	bool rpc_alloc_parent_dup_shared;        /* protected by pin_lock: parent TSG is dup-shared */
 	bool rpc_ctrl_bounce_inflight;           /* protected by pin_lock: active CONTROL that may alloc bounce DMA */
 	bool rpc_ctrl_bounce_dup_shared;         /* protected by pin_lock: target TSG is dup-shared */
+	bool rpc_ctrl_bounce_owner_is_chan;      /* protected by pin_lock: target object is a guest channel */
+	bool rpc_ctrl_bounce_canceled;           /* protected by pin_lock: canceled by overlapping unmap before submit */
+	bool rpc_ctrl_bounce_pre_submit_canceled;/* protected by pin_lock: host_raw_rpc returned pre-submit cancel */
 	bool rpc_ctrl_bounce_submitted;          /* protected by pin_lock */
 	bool rpc_ctrl_bounce_rejected;           /* protected by pin_lock */
 	bool rpc_ctrl_bounce_ambiguous;          /* protected by pin_lock */
 	u64 rpc_ctrl_bounce_tx_id;               /* protected by pin_lock */
 	u32 rpc_ctrl_bounce_hc;                  /* protected by pin_lock: guest client of active bounce CONTROL */
 	u32 rpc_ctrl_bounce_ho;                  /* protected by pin_lock: guest target object of active bounce CONTROL */
+	u64 rpc_ctrl_pin_lo[16];                 /* protected by pin_lock: direct run_rb/pin_rb spans for active CONTROL */
+	u64 rpc_ctrl_pin_hi[16];
+	u32 rpc_ctrl_pin_cnt;
+	bool rpc_ctrl_pin_ovf;
 	u64 rpc_alloc_host_inst_dma[2];          /* protected by pin_lock: 0FB coherent inst/ramfc buffers of active ALLOC */
 	u32 rpc_alloc_host_inst_cnt;
 	u64 rpc_free_host_dmas[VGPU_MDEV_MAX_CHANS * 2]; /* protected by chan_lock: scratch for channel FREE reclaim */
@@ -679,6 +700,16 @@ struct vgpu_run_entry {
 	struct list_head vnode;
 	struct rb_node rb;
 	bool is_var_run;
+	bool is_alias_run;
+	bool owned_by_obj;
+	bool owner_is_chan;
+	bool committed;
+	bool pinned_until_teardown;
+	u64 owner_tx_id;
+	u64 active_ctrl_tx_id;
+	u32 owner_hc;
+	u32 owner_hp;
+	u32 owner_ho;
 	u64 iova;
 	u32 npages;
 	struct page **pages;
@@ -701,6 +732,7 @@ struct vgpu_contig_entry {
 	bool committed;
 	bool pinned_until_teardown;
 	u64 owner_tx_id;
+	u64 active_ctrl_tx_id;
 	u32 owner_hc;
 	u32 owner_hp;
 	u32 owner_ho;
@@ -832,6 +864,12 @@ void mdev_collect_free_bounces_locked(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
 				      bool is_root_free,
 				      const u32 *cascade_hos, u32 cascade_cnt,
 				      struct list_head *out_list);
+void mdev_free_alias_run_list(struct vgpu_rs_mdev *m, struct list_head *list);
+void mdev_restore_alias_run_list(struct vgpu_rs_mdev *m, struct list_head *list);
+void mdev_collect_free_alias_runs_locked(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
+					 bool is_root_free,
+					 const u32 *cascade_hos, u32 cascade_cnt,
+					 struct list_head *out_list);
 void mdev_msix_flush_pending(struct vgpu_rs_mdev *m);
 bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session);
 bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m);
@@ -933,6 +971,15 @@ void mdev_detach_ce_pre_overlays(struct vgpu_rs_mdev *m, u64 owner_seq);
 void mdev_detach_ce_pre_overlays_chan(struct vgpu_rs_mdev *m, u32 chan_idx,
 					     u64 chan_incarnation);
 void mdev_rpc_note_alloc_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 len);
+void mdev_rpc_note_ctrl_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 len);
+bool mdev_rpc_ctrl_overlaps_locked(const struct vgpu_rs_mdev *m, u64 rel_lo, u64 rel_hi,
+				   u64 iova, u64 end);
+void mdev_chan_append_ctrl_sys_ranges_locked(struct vgpu_guest_chan *ch,
+					     const u64 *lo, const u64 *hi,
+					     u32 cnt, bool ovf);
+void mdev_tsg_append_ctrl_sys_ranges_locked(struct vgpu_rs_mdev *m, u32 tsg_idx,
+					    const u64 *lo, const u64 *hi,
+					    u32 cnt, bool ovf);
 bool mdev_interval_overlaps(u64 lo, u64 hi, u64 u_lo, u64 u_hi);
 bool mdev_rpc_alloc_overlaps_locked(const struct vgpu_rs_mdev *m, u64 u_lo, u64 u_hi);
 bool mdev_page_range_overlaps(u64 base, u64 len, u64 u_lo, u64 u_hi);
@@ -1141,6 +1188,7 @@ static inline u32 mdev_pcfg_off(const struct vgpu_rs_mdev *m)
 }
 
 #define VGPU_MDEV_MAX_CONTIG_BUFS 1024u
+#define VGPU_MDEV_MAX_ALIAS_RUNS 4096u
 
 static inline u32 mdev_msix_cap_off(const struct vgpu_rs_mdev *m)
 {
