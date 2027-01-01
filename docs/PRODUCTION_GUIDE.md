@@ -120,7 +120,7 @@ KDIR=/lib/modules/$(uname -r)/build ./scripts/vgpu-rs-ctl.sh build --kmod-only
 Once `kmod/vgpu_rs_rust.o_shipped` has been built, register the module with DKMS so future kernel upgrades rebuild `vgpu_rs.ko` automatically without needing a nightly Rust toolchain on the host:
 
 ```bash
-VER=0.8.0-alpha.2
+VER=0.8.1
 sudo mkdir -p "/usr/src/vgpu_rs-${VER}"
 sudo cp kmod/dkms.conf kmod/Kbuild kmod/*.h kmod/mdev_*.c \
         kmod/vgpu_rs_kmod.c kmod/vgpu_rs_ce_scrub.c kmod/vgpu_rs_ce_shadow.c \
