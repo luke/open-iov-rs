@@ -12,7 +12,7 @@ Built as part of the **[User & Agents](https://userandagents.org)** community �
 
 ---
 
-## Help Us Test Your GPU ([`v0.8.1`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.1))
+## Help Us Test Your GPU ([`v0.8.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.2))
 
 > [!TIP]
 > **Have an NVIDIA RTX 20xx / GTX 16xx, RTX 30xx, RTX 40xx, or RTX 50xx GPU and a Linux host (`kernel >= 6.13`)? We would love your help testing!**
@@ -30,7 +30,7 @@ So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU
 
 **How to try it & report back:**
 0. *(Optional read-only preflight)* Run `bash scripts/probe-gpu.sh` as a normal user (see [`docs/GPU_PREFLIGHT.md`](docs/GPU_PREFLIGHT.md)) to verify your kernel floor, PCI IDs, IOMMU group count, and BAR sizes without unbinding drivers.
-1. Grab the prebuilt DKMS bundle from **[Release `v0.8.1`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.1)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
+1. Grab the prebuilt DKMS bundle from **[Release `v0.8.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.2)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
 2. Load, create a slice, boot a guest (`570.144` / `621.47` Linux or `572.83` Windows — on Windows 11 24H2/26H2 disable HAGS via `HwSchMode=1` and reboot before installing `572.83`; see [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md)), and unload using `./scripts/vgpu-rs-ctl.sh`.
 3. **[Open a GitHub Issue](https://github.com/luke/open-iov-rs/issues)** (whether it worked or hit an error!) with:
    - `lspci -nn | grep -i nvidia` and `uname -r`
@@ -46,7 +46,7 @@ So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU
 | **GeForce RTX 2080 SUPER Max-Q** (TU104, 8 GiB, `x86_64`) | `570.144` | Legacy 256 MiB BAR1 (`3 × 64 MiB` EPT slots) | `570.144`: CUDA `sm_75` (15/15 BAT + 50× stress + concurrent + 16 MiB DMA) | Untested | Single-VM verified (up to 3 slices) |
 | **GeForce RTX 3090** (GA102, 24 GiB, `x86_64`) | `570.144` | 8 GiB native ReBAR EPT (`24 × 256 MiB` slots) | `570.144`: CUDA `sm_86`, Vulkan 1.4, OpenGL 4.6, NVENC 13.0 | `572.83` WDDM (Win Server 2022 + Win11 26H2 `HwSchMode=1`): D3D11 + CUDA `sm_86` + HDA audio | Verified (up to 4–16 VMs, dual-OS) |
 | **GeForce RTX 5090** (GB202, 32 GiB, `x86_64`) | `570.144` | 8 GiB native ReBAR EPT (`[8..248 MiB)` mmap/slot) | `570.144`: CUDA `sm_120`, Vulkan 1.4, OpenGL 4.6 | `572.83` WDDM: `nvidia-smi` + D3D/compute | Verified (Linux + Windows dual-OS) |
-| **DGX Spark** (GB10 / GB20B, `0FB`, `aarch64`) | `580.178.04` | Unified `0FB` sysmem (`virtio-iommu-pci` + SMMUv3) | `580.178.04`: CUDA `sm_121`, Vulkan `1.4.312`, OpenGL `4.6.0` | Blocked on ABI mismatch (see below) | Verified (9 concurrent ARM64 VMs) |
+| **DGX Spark** (GB10 / GB20B, `0FB`, `aarch64`) | `580.178.04` | Unified `0FB` sysmem (`virtio-iommu-pci` + SMMUv3) | `580.178.04`: CUDA `sm_121`, Headless Xorg, Vulkan `1.4.312`, OpenGL `4.6.0` | Blocked on ABI mismatch (see below) | Verified (9 concurrent ARM64 VMs) |
 
 > **Full GPU Compatibility Matrix:** See [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the complete list of **verified GPUs** and all **231 admitted / experimental `TU10x`/`TU11x` (RTX 20xx / GTX 16xx), `GA10x` (RTX 30xx / A-series), `AD10x` (RTX 40xx / Ada), and `GB20x` (RTX 50xx / PRO 6000) desktop, workstation, and mobile PCI IDs** supported by the `570.144` firmware family.
 
@@ -198,7 +198,7 @@ See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/VERIFICATION_
 Releases ship multi-arch `vgpu_rs-<version>-<arch>-dkms.tar.gz`, `.deb`, and `.rpm` bundles (`x86_64` & `aarch64`) containing the Kbuild C sources plus the prebuilt, `panic-never`-verified `vgpu_rs_rust.o_shipped` object so Proxmox VE and Ubuntu (`>= 6.13`) rebuild `vgpu_rs.ko` automatically across kernel upgrades:
 
 ```bash
-VER="0.8.1"
+VER="0.8.2"
 ARCH="$(uname -m)"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/SHA256SUMS"
@@ -253,7 +253,7 @@ Attach a created mdev behind a PCIe Root Port (required for `nvidia-uvm` / CUDA 
 
 ### Option C: DGX Spark (GB10, `aarch64`) Quickstart
 
-On DGX Spark (`000f:01:00.0`, Linux `aarch64`, R580 `580.178.04`), build natively with `make -C kmod rust-obj-check modules elf-audit`, stop `dgx-dashboard.service` / `dgx-dashboard-admin.service` and unload host `nvidia*` modules while testing, load `vgpu_rs.ko bdf=000f:01:00.0 boot_gsp=1 hazard_ack=1`, create `pci-1g` mdevs, and boot ARM64 KVM guests with `-device virtio-iommu-pci -device vfio-pci,sysfsdev=/sys/bus/mdev/devices/<uuid>`. Inside ARM64 guests running OpenRM `580.178.04`, use VirtualGL (`vglrun -d egl`) for headless OpenGL 4.6 desktops/3D apps; if a guest userspace library probes Tegra SoC device-tree paths, preload a `dladdr`-scoped `libopeniov_gb10_nosoc.so` shim so only NVIDIA user-mode libraries see PCIe non-SoC mode.
+On DGX Spark (`000f:01:00.0`, Linux `aarch64`, R580 `580.178.04`), build natively with `make -C kmod rust-obj-check modules elf-audit`, stop `dgx-dashboard.service` / `dgx-dashboard-admin.service` and unload host `nvidia*` modules while testing, load `vgpu_rs.ko bdf=000f:01:00.0 boot_gsp=1 hazard_ack=1`, create `pci-1g` mdevs, and boot ARM64 KVM guests with `-device virtio-iommu-pci -device vfio-pci,sysfsdev=/sys/bus/mdev/devices/<uuid>`. Inside ARM64 guests running OpenRM `580.178.04`, native headless `Xorg` (`AllowEmptyInitialConfiguration`, with or without `UseDisplayDevice "none"`) and VirtualGL (`vglrun -d egl`) both work out of the box for OpenGL 4.6 and Vulkan 1.4; if a guest userspace library probes Tegra SoC device-tree paths, preload a `dladdr`-scoped `libopeniov_gb10_nosoc.so` shim so only NVIDIA user-mode libraries see PCIe non-SoC mode.
 
 Reproducible host verification suites:
 - [`scripts/live_isolation_suite.sh`](scripts/live_isolation_suite.sh) — 5-test live multi-VM VRAM isolation, BAR0 allowlist, `kill -9` crash containment, and `0xDEADBEEF` physical scrub audit.
