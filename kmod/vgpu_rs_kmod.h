@@ -21,6 +21,8 @@ struct clk;
 struct icc_path;
 
 #define VGPU_GB10_MAX_CLKS 6u
+#define VGPU_MAX_PFS       8u
+#define VGPU_MDEV_TYPE_COUNT 5u
 
 #define VGPU_PAGE_SIZE          0x1000u
 #define VGPU_QUEUE_PTE_COUNT    129u
@@ -69,7 +71,15 @@ enum vgpu_pf_stop_state {
 };
 
 struct vgpu_host_ce_scrub;
+struct vgpu_rs_dev;
 struct vgpu_rs_mdev;
+
+struct vgpu_mdev_type_desc {
+	struct mdev_type mtype;
+	struct vgpu_rs_dev *parent;
+	u64 vram_bytes;
+	u32 max_instances;
+};
 
 enum vgpu_singleton_state {
 	VGPU_SGL_UNCLAIMED = 0,
@@ -232,10 +242,11 @@ struct vgpu_rs_dev {
 	u64 usable_base;
 	u64 usable_size;
 
-	/* M6 VFIO-mdev parent state */
+	/* M6 VFIO-mdev parent state (per-PF types so Multi-PF scales cleanly) */
 	struct mdev_parent mdev_parent;
 	bool mdev_parent_registered;
-	bool mdev_driver_registered;
+	struct vgpu_mdev_type_desc mdev_types[VGPU_MDEV_TYPE_COUNT];
+	struct mdev_type *mdev_type_ptrs[VGPU_MDEV_TYPE_COUNT];
 	struct mutex mdev_lock;
 	struct list_head mdev_list;
 	u32 mdev_total_count; /* atomic reservation cap <= VGPU_MDEV_MAX_PARKED_MDEVS (#101 M1) */
@@ -246,6 +257,16 @@ struct vgpu_rs_dev {
 	/* Pre-allocated PF-stop drain snapshot (avoids GFP_KERNEL OOM during emergency
 	 * reset so all <= 128 siblings have BAR1 VMAs revoked cleanly, #101 H3). */
 	struct vgpu_rs_mdev *pf_stop_snap[128];
+
+	/* Per-PF CE shadow channel quota & persistent DMA quarantine state */
+	atomic_t pf_shadow_chans;
+	spinlock_t dma_quarantine_lock;
+	struct list_head dma_quarantined_pins;
+	struct list_head dma_quarantined_runs;
+	struct list_head dma_quarantined_pts;
+	struct list_head dma_quarantined_contigs;
+	struct pci_dev *dma_quarantine_pdev;
+	bool dma_quarantine_mod_pinned;
 
 	/* Phase C: Partitioned physical BAR1 hardware aperture:
 	 * - Native PF ReBAR mode (bar1_phys_len >= 4 GiB): up to 24 x 256 MiB full-BAR1 EPT
@@ -343,9 +364,12 @@ int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 			     u32 h_parent, u32 h_object);
 bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_siblings_drained);
 
-/* VFIO-mdev lifecycle implemented in vgpu_rs_mdev.c */
+/* VFIO-mdev lifecycle implemented in mdev_vfio.c */
+int vgpu_rs_mdev_driver_init(void);
+void vgpu_rs_mdev_driver_exit(void);
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d);
+bool vgpu_rs_init_ready(void);
 int vgpu_rs_set_pci_driver_override(struct pci_dev *pdev, const char *val);
 void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean);
 

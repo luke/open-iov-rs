@@ -13,6 +13,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/atomic.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -51,7 +52,7 @@
 
 static char *bdf = "";
 module_param(bdf, charp, 0444);
-MODULE_PARM_DESC(bdf, "Target NVIDIA PCI BDF (e.g. 0000:81:00.0)");
+MODULE_PARM_DESC(bdf, "Target NVIDIA PCI BDF or comma-separated list of up to 8 BDFs (e.g. 0000:41:00.0,0000:42:00.0)");
 
 static bool hazard_ack;
 module_param(hazard_ack, bool, 0444);
@@ -89,9 +90,17 @@ MODULE_PARM_DESC(mem_clk_offset_mhz, "Underclock-only memory clock offset in MHz
 #define REG_PMC_BOOT_42_PROBE   0x00000a00u
 #define VGPU_BAR0_ID_PROBE_LEN  0x00001000u
 
-static struct vgpu_rs_dev *g_dev;
+static struct vgpu_rs_dev *g_devs[VGPU_MAX_PFS];
+static u32 g_dev_cnt;
 static struct vgpu_rs_dev *g_binding_dev;
 static bool g_pci_drv_registered;
+static atomic_t g_init_ready = ATOMIC_INIT(0);
+static DEFINE_MUTEX(g_pf_lifecycle_lock);
+
+bool vgpu_rs_init_ready(void)
+{
+	return atomic_read(&g_init_ready) != 0;
+}
 
 /* -------------------------------------------------------------------------
  * Coherent DMA chunk helpers
@@ -2114,14 +2123,14 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		if (rc != VGPU_OK || rv == 0xffffffffu ||
 		    (rv & 0xffff0000u) == 0xbadf0000u ||
 		    !(rv & BIT(4)) || (rv & BIT(7))) {
-			pr_err("vgpu_rs: M3.1 GB20B teardown FAILED rc=%d RISCV_CPUCTL=0x%08x; clearing master & leaking DMA\n",
-			       rc, rv);
+			pr_err("vgpu_rs: M3.1 GB20B teardown FAILED on %s rc=%d RISCV_CPUCTL=0x%08x; clearing master & leaking DMA\n",
+			       pci_name(d->pdev), rc, rv);
 			pci_clear_master(d->pdev);
 			d->boot_leaked = true;
 			return rc ? rc : -EIO;
 		}
-		pr_info("vgpu_rs: M3.1 GB20B teardown CLEAN (RISCV_CPUCTL=0x%08x state=%u)\n",
-			rv, vgpu_boot_state(&d->boot));
+		pr_info("vgpu_rs: M3.1 GB20B teardown CLEAN on %s (RISCV_CPUCTL=0x%08x state=%u)\n",
+			pci_name(d->pdev), rv, vgpu_boot_state(&d->boot));
 		d->gsp_booted = false;
 		return 0;
 	}
@@ -2144,14 +2153,14 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		rv = kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl);
 		if (rc != VGPU_OK || ((wpr2_hi >> 4) & 0x0fffffffu) != 0 ||
 		    (rv & BIT(7))) {
-			pr_err("vgpu_rs: M3.1 GB202 teardown FAILED rc=%d WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x; clearing master & leaking DMA\n",
-			       rc, wpr2_hi, rv);
+			pr_err("vgpu_rs: M3.1 GB202 teardown FAILED on %s rc=%d WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x; clearing master & leaking DMA\n",
+			       pci_name(d->pdev), rc, wpr2_hi, rv);
 			pci_clear_master(d->pdev);
 			d->boot_leaked = true;
 			return rc ? rc : -EIO;
 		}
-		pr_info("vgpu_rs: M3.1 GB202 teardown CLEAN (WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x state=%u)\n",
-			wpr2_hi, rv, vgpu_boot_state(&d->boot));
+		pr_info("vgpu_rs: M3.1 GB202 teardown CLEAN on %s (WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x state=%u)\n",
+			pci_name(d->pdev), wpr2_hi, rv, vgpu_boot_state(&d->boot));
 		d->gsp_booted = false;
 		return 0;
 	}
@@ -2164,14 +2173,14 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		wpr2_hi = kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi);
 		rv = kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl);
 		if (rc != VGPU_OK || ((wpr2_hi >> 4) & 0x0fffffffu) != 0 || (rv & BIT(0))) {
-			pr_err("vgpu_rs: M3.1 TU10x teardown FAILED rc=%d WPR2_HI=0x%08x RISCV_STATUS=0x%08x; clearing master & leaking DMA to prevent UAF\n",
-			       rc, wpr2_hi, rv);
+			pr_err("vgpu_rs: M3.1 TU10x teardown FAILED on %s rc=%d WPR2_HI=0x%08x RISCV_STATUS=0x%08x; clearing master & leaking DMA to prevent UAF\n",
+			       pci_name(d->pdev), rc, wpr2_hi, rv);
 			pci_clear_master(d->pdev);
 			d->boot_leaked = true;
 			return rc ? rc : -EIO;
 		}
-		pr_info("vgpu_rs: M3.1 TU10x teardown CLEAN (WPR2_HI=0x%08x RISCV_STATUS=0x%08x state=%u)\n",
-			wpr2_hi, rv, vgpu_boot_state(&d->boot));
+		pr_info("vgpu_rs: M3.1 TU10x teardown CLEAN on %s (WPR2_HI=0x%08x RISCV_STATUS=0x%08x state=%u)\n",
+			pci_name(d->pdev), wpr2_hi, rv, vgpu_boot_state(&d->boot));
 		d->gsp_booted = false;
 		return 0;
 	}
@@ -2184,15 +2193,15 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 	wpr2_hi = kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi);
 	rv = kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl);
 	if (rc != VGPU_OK || ((wpr2_hi >> 4) & 0x0fffffffu) != 0 || (rv & BIT(7))) {
-		pr_err("vgpu_rs: M3.1 teardown FAILED rc=%d WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x; clearing master & leaking DMA to prevent UAF\n",
-		       rc, wpr2_hi, rv);
+		pr_err("vgpu_rs: M3.1 teardown FAILED on %s rc=%d WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x; clearing master & leaking DMA to prevent UAF\n",
+		       pci_name(d->pdev), rc, wpr2_hi, rv);
 		pci_clear_master(d->pdev);
 		d->boot_leaked = true;
 		return rc ? rc : -EIO;
 	}
 
-	pr_info("vgpu_rs: M3.1 teardown CLEAN (WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x state=%u)\n",
-		wpr2_hi, rv, vgpu_boot_state(&d->boot));
+	pr_info("vgpu_rs: M3.1 teardown CLEAN on %s (WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x state=%u)\n",
+		pci_name(d->pdev), wpr2_hi, rv, vgpu_boot_state(&d->boot));
 	d->gsp_booted = false;
 	return 0;
 }
@@ -3654,17 +3663,133 @@ static void power_unlock_dev(struct pci_dev *p, bool restore_auto)
 	}
 }
 
+struct vgpu_bdf_spec {
+	int dom;
+	unsigned int bus;
+	unsigned int dev;
+	unsigned int fn;
+};
+
+static int parse_hex_field(const char *s, size_t len, size_t min_len,
+			   size_t max_len, unsigned int max_val,
+			   unsigned int *out)
+{
+	char buf[8];
+	size_t i;
+	unsigned int val = 0;
+
+	if (len < min_len || len > max_len || len >= sizeof(buf))
+		return -EINVAL;
+	for (i = 0; i < len; i++) {
+		if (!isxdigit((unsigned char)s[i]))
+			return -EINVAL;
+		buf[i] = s[i];
+	}
+	buf[len] = '\0';
+	if (kstrtouint(buf, 16, &val) || val > max_val)
+		return -EINVAL;
+	*out = val;
+	return 0;
+}
+
 static int parse_bdf(const char *s, int *dom, unsigned int *bus,
 		     unsigned int *dev, unsigned int *fn)
 {
+	const char *c1, *c2, *dot;
+	unsigned int dval = 0, bval = 0, devval = 0, fval = 0;
+	int rc;
+
 	if (!s || !s[0])
 		return -EINVAL;
-	if (sscanf(s, "%x:%x:%x.%x", dom, bus, dev, fn) == 4)
-		return 0;
-	*dom = 0;
-	if (sscanf(s, "%x:%x.%x", bus, dev, fn) == 3)
-		return 0;
-	return -EINVAL;
+	dot = strchr(s, '.');
+	if (!dot || strchr(dot + 1, '.'))
+		return -EINVAL;
+	c1 = strchr(s, ':');
+	if (!c1 || c1 >= dot)
+		return -EINVAL;
+	c2 = strchr(c1 + 1, ':');
+	if (c2 && c2 < dot) {
+		if (strchr(c2 + 1, ':'))
+			return -EINVAL;
+		rc = parse_hex_field(s, (size_t)(c1 - s), 4, 4, 0xffffu, &dval);
+		if (rc)
+			return rc;
+		rc = parse_hex_field(c1 + 1, (size_t)(c2 - (c1 + 1)), 2, 2, 0xffu, &bval);
+		if (rc)
+			return rc;
+		rc = parse_hex_field(c2 + 1, (size_t)(dot - (c2 + 1)), 2, 2, 0x1fu, &devval);
+		if (rc)
+			return rc;
+	} else {
+		if (c2)
+			return -EINVAL;
+		dval = 0;
+		rc = parse_hex_field(s, (size_t)(c1 - s), 2, 2, 0xffu, &bval);
+		if (rc)
+			return rc;
+		rc = parse_hex_field(c1 + 1, (size_t)(dot - (c1 + 1)), 2, 2, 0x1fu, &devval);
+		if (rc)
+			return rc;
+	}
+	rc = parse_hex_field(dot + 1, strlen(dot + 1), 1, 1, 7u, &fval);
+	if (rc)
+		return rc;
+	*dom = (int)dval;
+	*bus = bval;
+	*dev = devval;
+	*fn = fval;
+	return 0;
+}
+
+static int parse_bdf_list(const char *s, struct vgpu_bdf_spec *out,
+			  u32 max_n, u32 *out_n)
+{
+	const char *p = s;
+	u32 n = 0;
+
+	if (!s || !s[0] || !out || !out_n || max_n == 0u)
+		return -EINVAL;
+
+	for (;;) {
+		char tok[32];
+		const char *comma;
+		const char *start = p;
+		const char *end;
+		size_t len;
+		struct vgpu_bdf_spec sp;
+		u32 j;
+		int rc;
+
+		comma = strchr(p, ',');
+		end = comma ? comma : p + strlen(p);
+		while (start < end && (*start == ' ' || *start == '\t'))
+			start++;
+		while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+			end--;
+		len = (size_t)(end - start);
+		if (len == 0u || len >= sizeof(tok))
+			return -EINVAL;
+		if (n >= max_n)
+			return -E2BIG;
+		memcpy(tok, start, len);
+		tok[len] = '\0';
+
+		rc = parse_bdf(tok, &sp.dom, &sp.bus, &sp.dev, &sp.fn);
+		if (rc)
+			return rc;
+		for (j = 0; j < n; j++) {
+			if (out[j].dom == sp.dom && out[j].bus == sp.bus &&
+			    out[j].dev == sp.dev && out[j].fn == sp.fn)
+				return -EEXIST;
+		}
+		out[n++] = sp;
+		if (!comma)
+			break;
+		p = comma + 1;
+	}
+
+	*out_n = n;
+	return 0;
 }
 
 /* Attempt native Linux PCIe Resizable BAR expansion of PF BAR1 from 256 MiB
@@ -4249,11 +4374,16 @@ static void vgpu_rs_pci_remove(struct pci_dev *pdev)
 
 	if (!d)
 		return;
+	/* Mark unavailable under g_pf_lifecycle_lock at .remove() entry so
+	 * multi-PF vgpu_rs_init() cannot commit ready state if an earlier PF
+	 * is hot-removed while a later PF is initializing (PR #109 Astra #2). */
+	mutex_lock(&g_pf_lifecycle_lock);
+	d->pci_drv_bound = false;
+	mutex_unlock(&g_pf_lifecycle_lock);
 	/* Runs while vgpu_rs_pci_driver is still bound and PCI DMA configuration
 	 * is active, on both normal unload (pci_unregister_driver) and unexpected
 	 * PCI hot-remove. */
 	teardown_dev_hw(d);
-	d->pci_drv_bound = false;
 	pci_set_drvdata(pdev, NULL);
 }
 
@@ -4301,47 +4431,15 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 	kfree(d);
 }
 
-static int __init vgpu_rs_init(void)
+static int __init claim_one_pf(const struct vgpu_bdf_spec *sp,
+			       struct vgpu_rs_dev **out_dev)
 {
 	struct vgpu_rs_dev *d;
-	int dom = 0, rc;
-	unsigned int bus = 0, dev = 0, fn = 0;
-
-	if (PAGE_SIZE != 4096) {
-		pr_err("vgpu_rs: host PAGE_SIZE=%lu is unsupported (requires 4096-byte pages)\n",
-		       (unsigned long)PAGE_SIZE);
-		return -EOPNOTSUPP;
-	}
-
-	if (!hazard_ack) {
-		pr_err("vgpu_rs: refusing load without hazard_ack=1 (pass bdf=0000:xx:xx.0 hazard_ack=1 boot_gsp=1 or use scripts/vgpu-rs-ctl.sh load <BDF>)\n");
-		return -EPERM;
-	}
-	if (mem_clk_offset_mhz < -1000 || mem_clk_offset_mhz > 0) {
-		pr_err("vgpu_rs: mem_clk_offset_mhz=%d out of allowed underclock range -1000..0\n",
-		       mem_clk_offset_mhz);
-		return -EINVAL;
-	}
-	if (mem_clk_offset_mhz != 0 && !boot_gsp) {
-		pr_err("vgpu_rs: mem_clk_offset_mhz=%d requires boot_gsp=1\n",
-		       mem_clk_offset_mhz);
-		return -EINVAL;
-	}
-	rc = parse_bdf(bdf, &dom, &bus, &dev, &fn);
-	if (rc) {
-		pr_err("vgpu_rs: invalid bdf='%s'\n", bdf);
-		return rc;
-	}
-
-	rc = vgpu_rs_mdev_compat_init();
-	if (rc)
-		return rc;
+	int rc;
 
 	d = kzalloc(sizeof(*d), GFP_KERNEL);
-	if (!d) {
-		vgpu_rs_mdev_compat_exit();
+	if (!d)
 		return -ENOMEM;
-	}
 
 	mutex_init(&d->rpc_lock);
 	spin_lock_init(&d->pf_stop_lock);
@@ -4356,12 +4454,18 @@ static int __init vgpu_rs_init(void)
 	mutex_init(&d->golden_lock);
 	spin_lock_init(&d->nonstall_lock);
 	spin_lock_init(&d->pramin_lock);
+	atomic_set(&d->pf_shadow_chans, 0);
+	spin_lock_init(&d->dma_quarantine_lock);
+	INIT_LIST_HEAD(&d->dma_quarantined_pins);
+	INIT_LIST_HEAD(&d->dma_quarantined_runs);
+	INIT_LIST_HEAD(&d->dma_quarantined_pts);
+	INIT_LIST_HEAD(&d->dma_quarantined_contigs);
 	get_random_bytes(d->pt_hash_key, sizeof(d->pt_hash_key));
 
-	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));
+	d->pdev = pci_get_domain_bus_and_slot(sp->dom, sp->bus,
+					      PCI_DEVFN(sp->dev, sp->fn));
 	if (!d->pdev) {
 		kfree(d);
-		vgpu_rs_mdev_compat_exit();
 		return -ENODEV;
 	}
 	/* PR #5: Pure PCI prefilter BEFORE power management, driver unbind, or
@@ -4372,10 +4476,10 @@ static int __init vgpu_rs_init(void)
 		       pci_name(d->pdev), d->pdev->vendor, d->pdev->device, rc);
 		pci_dev_put(d->pdev);
 		kfree(d);
-		vgpu_rs_mdev_compat_exit();
 		return rc;
 	}
-	d->sibling = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, 1));
+	d->sibling = pci_get_domain_bus_and_slot(sp->dom, sp->bus,
+						 PCI_DEVFN(sp->dev, 1));
 	if (d->pdev->bus && d->pdev->bus->self)
 		d->bridge = pci_dev_get(d->pdev->bus->self);
 
@@ -4386,7 +4490,6 @@ static int __init vgpu_rs_init(void)
 		pci_dev_put(d->bridge);
 		pci_dev_put(d->pdev);
 		kfree(d);
-		vgpu_rs_mdev_compat_exit();
 		return -EOPNOTSUPP;
 	}
 	/* On GB20B (DGX Spark 0x2e12), resuming an already RPM_SUSPENDED Tegra
@@ -4400,21 +4503,8 @@ static int __init vgpu_rs_init(void)
 		pci_dev_put(d->bridge);
 		pci_dev_put(d->pdev);
 		kfree(d);
-		vgpu_rs_mdev_compat_exit();
 		return -EBUSY;
 	}
-
-	rc = pci_register_driver(&vgpu_rs_pci_driver);
-	if (rc) {
-		pr_err("vgpu_rs: pci_register_driver failed rc=%d\n", rc);
-		pci_dev_put(d->sibling);
-		pci_dev_put(d->bridge);
-		pci_dev_put(d->pdev);
-		kfree(d);
-		vgpu_rs_mdev_compat_exit();
-		return rc;
-	}
-	g_pci_drv_registered = true;
 
 	/* Rule #1: power-lock root port + sibling + GPU BEFORE unbinding driver. */
 	power_lock_dev(d->bridge, &d->bridge_rpm_was_auto);
@@ -4426,15 +4516,18 @@ static int __init vgpu_rs_init(void)
 	/* Issue #105: Save prior driver_override, set driver_override=KBUILD_MODNAME
 	 * BEFORE releasing the prior driver (preventing udev/autoprobe rebind in
 	 * the gap), then attach vgpu_rs_pci_driver so Linux runs normal
-	 * pci_dma_configure() before hardware bring-up. */
+	 * pci_dma_configure() before hardware bring-up. Once driver_override or
+	 * pci_driver attachment is attempted, return d via *out_dev even on error
+	 * so vgpu_rs_init() unregisters vgpu_rs_pci_driver BEFORE cleanup_dev(d). */
+	*out_dev = d;
 	rc = vgpu_save_pci_driver_override(d);
 	if (rc)
-		goto err_cleanup;
+		return rc;
 	rc = vgpu_rs_set_pci_driver_override(d->pdev, KBUILD_MODNAME);
 	if (rc) {
 		pr_err("vgpu_rs: failed to set driver_override on %s rc=%d\n",
 		       pci_name(d->pdev), rc);
-		goto err_cleanup;
+		return rc;
 	}
 	d->driver_override_changed = true;
 
@@ -4457,51 +4550,165 @@ static int __init vgpu_rs_init(void)
 	}
 	device_unlock(&d->pdev->dev);
 	if (rc)
-		goto err_cleanup;
+		return rc;
 
 	/* Publish opt-in Host Video virtual PCI root bridge OUTSIDE physical
 	 * device_lock() to avoid pci_rescan_remove_lock inversion (#105 Astra #3). */
 	rc = vgpu_hv_optin_publish_vpci(d);
 	if (rc)
-		goto err_cleanup;
+		return rc;
 
 	device_lock(&d->pdev->dev);
 	if (d->pdev->dev.driver == &vgpu_rs_pci_driver.driver &&
 	    pci_get_drvdata(d->pdev) == d &&
 	    d->pci_drv_bound && !d->hw_torn_down) {
-		g_dev = d;
 		rc = 0;
 	} else {
 		rc = -ENODEV;
 	}
 	device_unlock(&d->pdev->dev);
-	if (rc)
-		goto err_cleanup;
+	return rc;
+}
 
+static int __init vgpu_rs_init(void)
+{
+	struct vgpu_bdf_spec specs[VGPU_MAX_PFS];
+	u32 nbdfs = 0, i;
+	int rc;
+
+	if (PAGE_SIZE != 4096) {
+		pr_err("vgpu_rs: host PAGE_SIZE=%lu is unsupported (requires 4096-byte pages)\n",
+		       (unsigned long)PAGE_SIZE);
+		return -EOPNOTSUPP;
+	}
+
+	if (!hazard_ack) {
+		pr_err("vgpu_rs: refusing load without hazard_ack=1 (pass bdf=0000:xx:xx.0 hazard_ack=1 boot_gsp=1 or use scripts/vgpu-rs-ctl.sh load <BDF>)\n");
+		return -EPERM;
+	}
+	if (mem_clk_offset_mhz < -1000 || mem_clk_offset_mhz > 0) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz=%d out of allowed underclock range -1000..0\n",
+		       mem_clk_offset_mhz);
+		return -EINVAL;
+	}
+	if (mem_clk_offset_mhz != 0 && !boot_gsp) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz=%d requires boot_gsp=1\n",
+		       mem_clk_offset_mhz);
+		return -EINVAL;
+	}
+	rc = parse_bdf_list(bdf, specs, VGPU_MAX_PFS, &nbdfs);
+	if (rc) {
+		pr_err("vgpu_rs: invalid bdf='%s' (rc=%d; expected 1..%u comma-separated unique BDFs)\n",
+		       bdf, rc, VGPU_MAX_PFS);
+		return rc;
+	}
+	if (nbdfs > 1u && vgpu_hv_optin_enabled()) {
+		pr_err("vgpu_rs: host_video=1 is single-PF only (got %u BDFs); pass a single bdf or host_video=0\n",
+		       nbdfs);
+		return -EINVAL;
+	}
+#ifdef VGPU_FAULT_TEST
+	if (nbdfs > 1u) {
+		pr_err("vgpu_rs_fault_test: fault injection build supports a single PF (got %u BDFs)\n",
+		       nbdfs);
+		return -EOPNOTSUPP;
+	}
+#endif
+
+	atomic_set(&g_init_ready, 0);
+	rc = vgpu_rs_mdev_compat_init();
+	if (rc)
+		return rc;
+
+	rc = vgpu_rs_mdev_driver_init();
+	if (rc) {
+		vgpu_rs_mdev_compat_exit();
+		return rc;
+	}
+
+	rc = pci_register_driver(&vgpu_rs_pci_driver);
+	if (rc) {
+		pr_err("vgpu_rs: pci_register_driver failed rc=%d\n", rc);
+		vgpu_rs_mdev_driver_exit();
+		vgpu_rs_mdev_compat_exit();
+		return rc;
+	}
+	g_pci_drv_registered = true;
+
+	for (i = 0; i < nbdfs; i++) {
+		struct vgpu_rs_dev *d = NULL;
+
+		rc = claim_one_pf(&specs[i], &d);
+		if (rc) {
+			pr_err("vgpu_rs: failed to claim PF %04x:%02x:%02x.%x (rc=%d); unwinding %u previously initialized PF(s)\n",
+			       specs[i].dom, specs[i].bus, specs[i].dev, specs[i].fn,
+			       rc, g_dev_cnt);
+			if (d)
+				g_devs[g_dev_cnt++] = d;
+			goto err_rollback;
+		}
+		g_devs[g_dev_cnt++] = d;
+	}
+
+	/* Serialize final multi-PF commit against .remove() entry so hot-remove
+	 * of an earlier PF during later PF bring-up triggers full rollback
+	 * rather than false multi-PF success (PR #109 Astra #2). */
+	mutex_lock(&g_pf_lifecycle_lock);
+	for (i = 0; i < g_dev_cnt; i++) {
+		if (!g_devs[i]->pci_drv_bound || READ_ONCE(g_devs[i]->hw_torn_down)) {
+			pr_err("vgpu_rs: PF %s disappeared during multi-PF init; rolling back\n",
+			       pci_name(g_devs[i]->pdev));
+			rc = -ENODEV;
+			break;
+		}
+	}
+	if (!rc)
+		atomic_set(&g_init_ready, 1);
+	mutex_unlock(&g_pf_lifecycle_lock);
+	if (rc)
+		goto err_rollback;
+
+	if (g_dev_cnt > 1u)
+		pr_info("vgpu_rs: Multi-PF READY (%u physical GPUs active)\n", g_dev_cnt);
 	(void)vgpu_fault_test_init();
 	return 0;
 
-err_cleanup:
-	vgpu_hv_optin_unpublish_vpci(d);
+err_rollback:
+	atomic_set(&g_init_ready, 0);
+	for (i = g_dev_cnt; i > 0u; i--)
+		vgpu_hv_optin_unpublish_vpci(g_devs[i - 1u]);
 	if (g_pci_drv_registered) {
 		pci_unregister_driver(&vgpu_rs_pci_driver);
 		g_pci_drv_registered = false;
 	}
-	cleanup_dev(d);
+	while (g_dev_cnt > 0u) {
+		--g_dev_cnt;
+		cleanup_dev(g_devs[g_dev_cnt]);
+		g_devs[g_dev_cnt] = NULL;
+	}
+	vgpu_rs_mdev_driver_exit();
 	vgpu_rs_mdev_compat_exit();
 	return rc;
 }
 
 static void __exit vgpu_rs_exit(void)
 {
+	u32 i;
+
+	atomic_set(&g_init_ready, 0);
 	vgpu_fault_test_exit();
-	vgpu_hv_optin_unpublish_vpci(g_dev);
+	for (i = g_dev_cnt; i > 0u; i--)
+		vgpu_hv_optin_unpublish_vpci(g_devs[i - 1u]);
 	if (g_pci_drv_registered) {
 		pci_unregister_driver(&vgpu_rs_pci_driver);
 		g_pci_drv_registered = false;
 	}
-	cleanup_dev(g_dev);
-	g_dev = NULL;
+	while (g_dev_cnt > 0u) {
+		--g_dev_cnt;
+		cleanup_dev(g_devs[g_dev_cnt]);
+		g_devs[g_dev_cnt] = NULL;
+	}
+	vgpu_rs_mdev_driver_exit();
 	vgpu_rs_mdev_compat_exit();
 	pr_info("vgpu_rs: unloaded cleanly\n");
 }

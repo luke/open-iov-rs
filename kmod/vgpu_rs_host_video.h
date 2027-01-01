@@ -19,6 +19,7 @@ struct vgpu_rs_dev;
 
 struct vgpu_hv_state;
 
+bool vgpu_hv_optin_enabled(void);
 int vgpu_hv_optin_preflight(const struct vgpu_rs_dev *d, bool boot_gsp);
 int vgpu_hv_optin_init(struct vgpu_rs_dev *d);
 int vgpu_hv_optin_publish_vpci(struct vgpu_rs_dev *d);
@@ -28,6 +29,11 @@ void vgpu_hv_optin_exit(struct vgpu_rs_dev *d);
 u64 vgpu_hv_optin_reserved_bytes(const struct vgpu_rs_dev *d);
 
 #else /* Default Option A production build: ZERO host-video code or symbols */
+
+static inline bool vgpu_hv_optin_enabled(void)
+{
+	return false;
+}
 
 static inline int vgpu_hv_optin_preflight(const struct vgpu_rs_dev *d, bool boot_gsp)
 {
