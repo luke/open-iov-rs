@@ -6,13 +6,13 @@
 
 **Experimental Rust vGPU with a Verus-verified isolation core (`core/`, ~22% of the codebase) for NVIDIA Turing (`TU10x`/`TU11x`, verified on RTX 2080 SUPER Max-Q `TU104`), Ampere (`GA10x`, verified on RTX 3090 `GA102`), Ada Lovelace (`AD10x`), Blackwell (`GB20x`, verified on RTX 5090 `GB202`), and GB10 / GB20B (NVIDIA DGX Spark `aarch64` `0FB`) on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
 
-`open-iov-rs` partitions discrete RTX 20xx/30xx/40xx/50xx GPUs into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`) with native 8 GiB PF ReBAR EPT BAR1 (or legacy 256 MiB BAR1 EPT), and partitions unified-memory DGX Spark GB10 (`aarch64`, `0FB`) GPUs across up to 16 isolated KVM guests over IOMMU-pinned guest sysmem — combining a Verus-verified `#![no_std]` `#![forbid(unsafe_code)]` Rust isolation core (`core/`, 18/18 modules live-wired), Kani bounded model checking on the `unsafe` C ABI (`ffi/`, `49` harnesses covering `131/131` (`100%`) `TCB_SYMS` and `140/186` exports), an unverified `hw/` Rust hardware/driver-protocol layer, and an unverified Linux VFIO-mdev C kernel module (`kmod/`). See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact proved properties, assumptions, and verification boundaries.
+`open-iov-rs` partitions discrete RTX 20xx/30xx/40xx/50xx GPUs into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-512m`, `pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`) with up to **32 simultaneous active / 128 parked VMs**, elastic **evict & resize-on-resume without VM reboot** (`vram_evict`, `vram_resume_mb`), and native 8 GiB PF ReBAR EPT BAR1 (or legacy 256 MiB BAR1 EPT + trapped fallback), and partitions unified-memory DGX Spark GB10 (`aarch64`, `0FB`) GPUs across isolated KVM guests over IOMMU-pinned guest sysmem — combining a Verus-verified `#![no_std]` `#![forbid(unsafe_code)]` Rust isolation core (`core/`, 18/18 modules live-wired), Kani bounded model checking on the `unsafe` C ABI (`ffi/`, `49` harnesses covering `132/132` (`100%`) `TCB_SYMS` and `141/187` exports), an unverified `hw/` Rust hardware/driver-protocol layer, a zero-dependency single-host Rust coordinator (`coord/`, `vgpu-rs-coord`), and an unverified Linux VFIO-mdev C kernel module (`kmod/`). See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact proved properties, assumptions, and verification boundaries.
 
 Built as part of the **[User & Agents](https://userandagents.org)** community — an open, non-profit community shaping the future of user-agent systems and building software that gives people agency, control, and choice in their digital lives across **Web Platform Change**, **End-User Programming**, and **User-Centered AI** (private, local AI infrastructure and cognitive augmentations).
 
 ---
 
-## Help Us Test Your GPU ([`v0.8.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.2))
+## Help Us Test Your GPU ([`v0.9.0`](https://github.com/luke/open-iov-rs/releases/tag/v0.9.0))
 
 > [!TIP]
 > **Have an NVIDIA RTX 20xx / GTX 16xx, RTX 30xx, RTX 40xx, or RTX 50xx GPU and a Linux host (`kernel >= 6.13`)? We would love your help testing!**
@@ -30,7 +30,7 @@ So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU
 
 **How to try it & report back:**
 0. *(Optional read-only preflight)* Run `bash scripts/probe-gpu.sh` as a normal user (see [`docs/GPU_PREFLIGHT.md`](docs/GPU_PREFLIGHT.md)) to verify your kernel floor, PCI IDs, IOMMU group count, and BAR sizes without unbinding drivers.
-1. Grab the prebuilt DKMS bundle from **[Release `v0.8.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.2)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
+1. Grab the prebuilt DKMS bundle from **[Release `v0.9.0`](https://github.com/luke/open-iov-rs/releases/tag/v0.9.0)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
 2. Load, create a slice, boot a guest (`570.144` / `621.47` Linux or `572.83` Windows — on Windows 11 24H2/26H2 disable HAGS via `HwSchMode=1` and reboot before installing `572.83`; see [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md)), and unload using `./scripts/vgpu-rs-ctl.sh`.
 3. **[Open a GitHub Issue](https://github.com/luke/open-iov-rs/issues)** (whether it worked or hit an error!) with:
    - `lspci -nn | grep -i nvidia` and `uname -r`
@@ -143,7 +143,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 **What the results do and do not show**
 
 - Every benchmark and isolation result here is the author's own, from the author's own machines. Nobody has independently reproduced them yet.
-- Formal verification covers `core/` (~20% of LoC, Verus, 100% live-wired) and `ffi/` (`49` Kani harnesses across `131 / 131` (`100%`) `TCB_SYMS` and `140 / 186` exports). It does **not** cover `hw/` (`24.0k` LoC Rust), `kmod/` (`22.5k` LoC concurrent Linux C), the remaining non-TCB boot/RM FFI wrappers, the hardware, or NVIDIA's firmware — see [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact trust boundary.
+- Formal verification covers `core/` (~20% of LoC, Verus, 100% live-wired) and `ffi/` (`49` Kani harnesses across `132 / 132` (`100%`) `TCB_SYMS` and `141 / 187` exports). It does **not** cover `hw/` (`24.0k` LoC Rust), `kmod/` (`23.0k` LoC concurrent Linux C), `coord/` (`1.7k` LoC userspace Rust), the remaining non-TCB boot/RM FFI wrappers, the hardware, or NVIDIA's firmware — see [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact trust boundary.
 - Security review so far has been AI-assisted. There has been no independent human audit.
 
 **Known limits**
@@ -152,7 +152,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 - Host Linux kernel `>= 6.13` is required (`folio_add_pins()`).
 - Hosts with UEFI Secure Boot enabled require either disabling Secure Boot or signing `vgpu_rs.ko` with an enrolled MOK key.
 - No display output from guests (render and compute only; on GB10 headless desktops/games use VirtualGL `vglrun -d egl`).
-- On discrete GPUs (GA102/GB202), VRAM is split into fixed slices, not shared dynamically. On integrated GB10 (`000f:01:00.0`), never write `1` to `pci/.../remove` (no PCIe hotplug rescan).
+- On discrete GPUs (GA102/GB202), VRAM is split into contiguous 2 MiB-aligned slices that can be evicted, relocated, and resized between guest driver unbind/bind (`vram_evict` / `vram_resume_mb`, `#99`/`#101`) without rebooting the VM; live shrinking of an actively running CUDA context requires checkpointing/unbinding the guest driver first. On integrated GB10 (`000f:01:00.0`), never write `1` to `pci/.../remove` (no PCIe hotplug rescan).
 - The host cannot use the card while this module owns it.
 - Other GPU generations (pre-Turing Pascal/Volta, Hopper/datacenter, and post-`570.144` `GB206`/`GB207`) fail closed; sibling `TU10x`/`TU11x`, `GA10x`, `AD10x`, and `GB20x` SKUs beyond the 4 verified GPUs are experimental (see [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md)).
 
@@ -172,11 +172,11 @@ See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the full modu
 
 | Check | Result | Target & Scope |
 | :--- | :--- | :--- |
-| **Verus** (CI-enforced) | **817 verified, 0 errors** (`0` `assume`/`admit`/`external_body`) | `core/src/` (18/18 modules live-wired; sequential invariants only) |
-| **Kani** (CI-enforced) | **49 / 49 harnesses verified** | `ffi/src/` (**`131 / 131` (`100%`) `TCB_SYMS`**, `140 / 186` (`75.3%`) total `extern "C"` exports) |
-| **Unit & E2E tests** (CI-enforced) | **96 / 96 passing** (`cargo test --locked`) | Workspace (`core/`, `hw/`, `ffi/`) |
+| **Verus** (CI-enforced) | **822 verified, 0 errors** (`0` `assume`/`admit`/`external_body`) | `core/src/` (18/18 modules live-wired; sequential invariants only) |
+| **Kani** (CI-enforced) | **49 / 49 harnesses verified** | `ffi/src/` (**`132 / 132` (`100%`) `TCB_SYMS`**, `141 / 187` (`75.4%`) total `extern "C"` exports) |
+| **Unit & E2E tests** (CI-enforced) | **102 / 102 passing** (`cargo test --locked`) | Workspace (`core/`, `hw/`, `ffi/`, `coord/`) |
 | **Clippy** (CI-enforced) | **0 warnings** (`--all-targets -- -D warnings`) | Workspace |
-| **TCB_SYMS & ELF audit** (CI-enforced) | **131 / 131 exports verified** (`panic-never` + 3/3 negatives, both `x86_64` & `aarch64`), `ELF AUDIT PASS` | `ffi/` + `kmod/vgpu_rs.ko` |
+| **TCB_SYMS & ELF audit** (CI-enforced) | **132 / 132 exports verified** (`panic-never` + 3/3 negatives, both `x86_64` & `aarch64`), `ELF AUDIT PASS` | `ffi/` + `kmod/vgpu_rs.ko` |
 
 ---
 
@@ -184,8 +184,9 @@ See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the full modu
 
 - **`core/` (`vgpu-core`, Verus-verified, 18/18 live-wired):** `#![no_std]`, `#![forbid(unsafe_code)]` isolation primitives and state machines — `ArchProfile` (Turing, Ampere, Ada, Blackwell, GB10 `0FB`), `FbHeap` (disjoint VRAM slices past reserved regions, scrub & poison state machine, O(1) `in_slice_range_with_blocks`), GMMU v2/v3 leaf relocation & sanitization helpers, keyed SipHash-2-4, ReBAR/legacy BAR1 partitioning, host-owned CE shadow ring & precopy validator, `HandleMap` & `TokenMap`, RPC allowlist & mediation, opt-in host-video isolation (`host_video`), and release/submission state machines.
 - **`hw/` (`vgpu-hw`, unverified Rust):** `#![no_std]`, `#![forbid(unsafe_code)]` — Turing direct Falcon PIO, GA102/AD102 Booter-Load, GB202 FSP-COT (`570.144`), and GB10/GB20B SEC2-COT-v2 (`580.178.04`) GSP-RM bring-up/teardown FSMs, WPR2/sysmem layout & ELF/FMC staging, R570/R580 RPC codec & mediator (`vgpu_mdev_handle_rpc_v2`), unified `GmmuFmt` V2/V3 VAS & BAR1 mirror engine, CE shadow scanner, and guest emulated BAR0/GSP model.
-- **`ffi/` (`vgpu-ffi`, incl. Kani harnesses) + `staticlib/`:** `unsafe` C ABI (`include/vgpu_rs.h`, `186` `extern "C"` exports, `49` Kani harnesses), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`131` `TCB_SYMS` verified panic-free on `x86_64` and `aarch64`).
-- **`kmod/` (`vgpu_rs.ko`, `22.3k` LoC, unverified Linux C):** Linux VFIO-mdev kernel module (`vgpu_rs_kmod.c`, `mdev_vfio.c`, `mdev_mmu.c`, `mdev_ce.c`, `mdev_rpc.c`, `mdev_bar.c`, `vgpu_rs_ce_shadow.c`, `mdev_compat.c`) handling locking, VFIO pinning/unmap, DMA, PRAMIN, VAS fast-verify, and DKMS packaging (`kmod/Kbuild`, `kmod/dkms.conf`).
+- **`ffi/` (`vgpu-ffi`, incl. Kani harnesses) + `staticlib/`:** `unsafe` C ABI (`include/vgpu_rs.h`, `187` `extern "C"` exports, `49` Kani harnesses), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`132` `TCB_SYMS` verified panic-free on `x86_64` and `aarch64`).
+- **`coord/` (`vgpu-rs-coord`, zero external dependencies):** Single-host userspace Rust elastic VRAM coordinator & CLI implementing per-mdev priority/quota, guest-requested grow/shrink/release, `-ENOSPC` priority preemption + auto-resume, idle auto-evict, CID-authenticated Linux `AF_VSOCK` guest RPC, and a `0600` admin Unix socket.
+- **`kmod/` (`vgpu_rs.ko`, `23.0k` LoC, unverified Linux C):** Linux VFIO-mdev kernel module (`vgpu_rs_kmod.c`, `mdev_vfio.c`, `mdev_mmu.c`, `mdev_ce.c`, `mdev_rpc.c`, `mdev_bar.c`, `vgpu_rs_ce_scrub.c`, `vgpu_rs_ce_shadow.c`, `mdev_compat.c`) handling locking, VFIO pinning/unmap, DMA, PRAMIN, demand-fault BAR1 mmap, elastic `vram_evict`/`vram_resume_mb`, VAS fast-verify, and DKMS packaging (`kmod/Kbuild`, `kmod/dkms.conf`).
 
 See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the formal verification scope and trust boundary, [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the full verified & experimental GPU list, [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md) for deployment, DKMS packaging, QEMU/Proxmox attachment, and troubleshooting, and [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md) for Windows guest setup.
 
@@ -198,7 +199,7 @@ See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/VERIFICATION_
 Releases ship multi-arch `vgpu_rs-<version>-<arch>-dkms.tar.gz`, `.deb`, and `.rpm` bundles (`x86_64` & `aarch64`) containing the Kbuild C sources plus the prebuilt, `panic-never`-verified `vgpu_rs_rust.o_shipped` object so Proxmox VE and Ubuntu (`>= 6.13`) rebuild `vgpu_rs.ko` automatically across kernel upgrades:
 
 ```bash
-VER="0.8.2"
+VER="0.9.0"
 ARCH="$(uname -m)"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/SHA256SUMS"
@@ -228,21 +229,33 @@ Use [`scripts/vgpu-rs-ctl.sh`](scripts/vgpu-rs-ctl.sh) to build and manage eithe
 # 2. Build vgpu_rs_rust.o_shipped and vgpu_rs.ko
 ./scripts/vgpu-rs-ctl.sh build
 
-# 3. Reset the GPU, load vgpu_rs.ko (boot_gsp=1), and verify pci-1g/2g/4g/8g types
+# 3. Reset the GPU, load vgpu_rs.ko (boot_gsp=1), and verify pci-512m/1g/2g/4g/8g types
 sudo ./scripts/vgpu-rs-ctl.sh load 0000:81:00.0
 
-# 4. Create an 8 GiB (or 4 GiB) mdev slice and print its sysfsdev path + Verus FbHeap slice
-sudo ./scripts/vgpu-rs-ctl.sh create 0000:81:00.0 8g
+# 4. Create an active slice (or create-parked for 0-VRAM booted standby VMs) with optional --json
+sudo ./scripts/vgpu-rs-ctl.sh create 0000:81:00.0 1g --json
+sudo ./scripts/vgpu-rs-ctl.sh create-parked 0000:81:00.0 512m --json
 
-# 5. Check module state, active mdevs, available instances, and dmesg warnings
-./scripts/vgpu-rs-ctl.sh status 0000:81:00.0
+# 5. Elastic VRAM evict & resize-on-resume without rebooting the VM (after guest PCI unbind/bind)
+sudo ./scripts/vgpu-rs-ctl.sh evict <uuid> --json
+sudo ./scripts/vgpu-rs-ctl.sh resume <uuid> --size 8g --json
 
-# 6. Remove an mdev cleanly (triggers physical WC VRAM scrub + readback verification)
+# 6. Check module state, active/parked mdevs, available instances, and dmesg warnings
+./scripts/vgpu-rs-ctl.sh status 0000:81:00.0 --json
+
+# 7. Optional: build & run the zero-dep Rust elastic VRAM coordinator (priority/quota/preemption/vsock)
+cargo build --locked --release -p vgpu-coord
+sudo ./target/release/vgpu-rs-coord register <uuid> --name agent1 --priority 50 --max-vram 8g
+sudo ./target/release/vgpu-rs-coord request <uuid> 8g
+
+# 8. Remove an mdev cleanly (triggers physical GPU CE MEMSET VRAM scrub + readback verification)
 sudo ./scripts/vgpu-rs-ctl.sh remove <uuid>
 
-# 7. Unload vgpu_rs and verify clean WPR2_HI=0x00000000 teardown in dmesg
+# 9. Unload vgpu_rs and verify clean WPR2_HI=0x00000000 teardown in dmesg
 sudo ./scripts/vgpu-rs-ctl.sh unload 0000:81:00.0
 ```
+
+*(Elastic VRAM evict/relocatable resume & oversubscription design inspired by BinBin (`@binsquares` / `smolvm`) and EJ Campbell (`@ejc3` / `fcvm`).)*
 
 Attach a created mdev behind a PCIe Root Port (required for `nvidia-uvm` / CUDA PCIe link-speed detection on `x86_64`) via:
 
