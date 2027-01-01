@@ -86,10 +86,10 @@ Commands:
       Build vgpu_rs_rust.o_shipped and/or vgpu_rs.ko.
       Respects KDIR if set in the environment.
 
-  load <bdf> [--unbind]
+  load <bdf[,bdf2,...]> [--unbind]
       Verify GPU driver binding (vfio-pci or unbound; pass --unbind to release
       another driver), perform PCI function reset, load vgpu_rs.ko with
-      hazard_ack=1 boot_gsp=1, and verify mdev_supported_types appear.
+      hazard_ack=1 boot_gsp=1, and verify mdev_supported_types appear on each PF.
 
   create <bdf> <512m|1g|2g|4g|8g> [uuid] [--json]
       Create a pci-512m, pci-1g, pci-2g, pci-4g, or pci-8g mdev instance. Generates
@@ -111,15 +111,15 @@ Commands:
       Remove an active mdev instance cleanly, triggering real physical WC
       PRAMIN VRAM scrubbing and readback verification.
 
-  status [bdf] [--json]
+  status [bdf[,bdf2,...]] [--json]
       Show vgpu_rs module status, active mdev UUIDs/types, available instances
       (pci-512m..pci-8g), and recent vgpu_rs dmesg warnings/errors (pass --json
       for machine-readable output consumed by companion orchestrators).
 
-  unload <bdf> [--force]
+  unload [bdf[,bdf2,...]] [--force]
       Refuse if active mdevs remain unless --force is passed (which removes
       them cleanly first), unload vgpu_rs, and verify
-      "M3.1 teardown CLEAN (WPR2_HI=0x00000000" in dmesg.
+      "M3.1 [...] teardown CLEAN on <bdf> (WPR2_HI=0x00000000" for every PF in dmesg.
 
 Examples:
   ./scripts/vgpu-rs-ctl.sh build
@@ -153,6 +153,32 @@ normalize_bdf() {
     fi
 }
 
+normalize_bdf_list() {
+    local raw="$1"
+    [[ -n "${raw}" ]] || die "Empty BDF list."
+    [[ "${raw}" != *$'\n'* && "${raw}" != *$'\r'* ]] || die "Invalid BDF list (contains newline)."
+    [[ "${raw}" != *, && "${raw}" != ,* && "${raw}" != *,,* ]] || die "Invalid BDF list '${raw}' (empty entry)."
+    local parts=()
+    IFS=',' read -r -a parts <<< "${raw}"
+    [[ "${#parts[@]}" -ge 1 && "${#parts[@]}" -le 8 ]] || die "Invalid BDF list '${raw}' (expected 1..8 BDFs)."
+    local part norm seen=""
+    local out=()
+    for part in "${parts[@]}"; do
+        part="${part#"${part%%[![:space:]]*}"}"
+        part="${part%"${part##*[![:space:]]}"}"
+        [[ -n "${part}" ]] || die "Invalid BDF list '${raw}' (empty entry)."
+        norm="$(normalize_bdf "${part}")" || exit 1
+        if [[ ",${seen}," == *",${norm},"* ]]; then
+            die "Duplicate PCI BDF '${norm}' in list '${raw}'."
+        fi
+        seen="${seen:+${seen},}${norm}"
+        out+=("${norm}")
+    done
+    local joined
+    joined="$(IFS=,; printf '%s' "${out[*]}")"
+    printf '%s\n' "${joined}"
+}
+
 validate_uuid() {
     local u="$1"
     if [[ ! "${u}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
@@ -170,7 +196,7 @@ detect_loaded_bdf() {
         local val
         val="$(tr -d '\n\r ' < "${param_file}")"
         if [[ -n "${val}" ]]; then
-            normalize_bdf "${val}"
+            normalize_bdf_list "${val}"
             return 0
         fi
     fi
@@ -430,98 +456,113 @@ cmd_load() {
         shift
     done
 
-    [[ -n "${raw_bdf}" ]] || die "Usage: vgpu-rs-ctl.sh load <bdf> [--unbind]"
-    local bdf
-    bdf="$(normalize_bdf "${raw_bdf}")"
-    local pci_dev="/sys/bus/pci/devices/${bdf}"
-    [[ -d "${pci_dev}" ]] || die "PCI device ${pci_dev} does not exist."
+    [[ -n "${raw_bdf}" ]] || die "Usage: vgpu-rs-ctl.sh load <bdf[,bdf2,...]> [--unbind]"
+    local bdf_list
+    bdf_list="$(normalize_bdf_list "${raw_bdf}")"
+    local bdfs=()
+    local b
+    IFS=',' read -r -a bdfs <<< "${bdf_list}"
 
     if is_module_loaded; then
         die "Module ${MOD_NAME} is already loaded. Run 'unload' first."
     fi
 
-    # Validate supported PCI ID and required firmware BEFORE detaching any driver.
-    check_firmware_files "${bdf}"
+    # Validate every PCI device, firmware, and driver binding BEFORE modifying any GPU.
+    for b in "${bdfs[@]}"; do
+        local pci_dev="/sys/bus/pci/devices/${b}"
+        [[ -d "${pci_dev}" ]] || die "PCI device ${pci_dev} does not exist."
+        check_firmware_files "${b}"
+    done
 
-    # Check current PCI driver binding before resetting the GPU.
-    if [[ -L "${pci_dev}/driver" ]]; then
-        local drv
-        drv="$(basename "$(readlink -f "${pci_dev}/driver")")"
-        if [[ "${drv}" == "vfio-pci" ]]; then
-            info "PCI device ${bdf} is bound to vfio-pci (safe for vgpu_rs takeover)."
-        elif [[ "${do_unbind}" -eq 1 ]]; then
-            warn "Unbinding ${bdf} from driver '${drv}' as requested by --unbind..."
-            echo "${bdf}" > "${pci_dev}/driver/unbind"
+    for b in "${bdfs[@]}"; do
+        local pci_dev="/sys/bus/pci/devices/${b}"
+        if [[ -L "${pci_dev}/driver" ]]; then
+            local drv
+            drv="$(basename "$(readlink -f "${pci_dev}/driver")")"
+            if [[ "${drv}" == "vfio-pci" ]]; then
+                info "PCI device ${b} is bound to vfio-pci (safe for vgpu_rs takeover)."
+            elif [[ "${do_unbind}" -eq 1 ]]; then
+                warn "Unbinding ${b} from driver '${drv}' as requested by --unbind..."
+                echo "${b}" > "${pci_dev}/driver/unbind"
+            else
+                die "PCI device ${b} is bound to '${drv}' (expected vfio-pci or unbound). Unbind it first or pass --unbind."
+            fi
         else
-            die "PCI device ${bdf} is bound to '${drv}' (expected vfio-pci or unbound). Unbind it first or pass --unbind."
+            info "PCI device ${b} is unbound (ready for vgpu_rs)."
         fi
-    else
-        info "PCI device ${bdf} is unbound (ready for vgpu_rs)."
-    fi
+    done
 
     # Ensure VFIO / mdev core modules are available if built as modules.
     modprobe mdev 2>/dev/null || true
     modprobe vfio_iommu_type1 2>/dev/null || true
 
-    # Perform PCI function reset so GPU enters a clean pre-WPR2 state.
-    # GB20x FSP secure boot can take ~3-4 s after PCI reset before BAR0 unlocks.
-    if [[ -w "${pci_dev}/reset" ]]; then
-        local reset_wait=2
-        if [[ -r "${pci_dev}/device" ]]; then
-            case "$(to_lower "$(tr -d '\n\r ' < "${pci_dev}/device")")" in
-                0x2b*|0x2c*|0x2f*) reset_wait=4 ;;
-            esac
+    # Perform PCI function reset on every requested GPU so each enters a clean pre-WPR2 state.
+    local max_wait=0
+    for b in "${bdfs[@]}"; do
+        local pci_dev="/sys/bus/pci/devices/${b}"
+        if [[ -w "${pci_dev}/reset" ]]; then
+            local reset_wait=2
+            if [[ -r "${pci_dev}/device" ]]; then
+                case "$(to_lower "$(tr -d '\n\r ' < "${pci_dev}/device")")" in
+                    0x2b*|0x2c*|0x2f*) reset_wait=4 ;;
+                esac
+            fi
+            info "Performing PCI function reset on ${b}..."
+            echo 1 > "${pci_dev}/reset"
+            (( reset_wait > max_wait )) && max_wait="${reset_wait}"
+        else
+            warn "${pci_dev}/reset is not writable; proceeding without explicit sysfs PCI reset."
         fi
-        info "Performing PCI function reset on ${bdf}..."
-        echo 1 > "${pci_dev}/reset"
-        sleep "${reset_wait}"
-    else
-        warn "${pci_dev}/reset is not writable; proceeding without explicit sysfs PCI reset."
+    done
+    if (( max_wait > 0 )); then
+        sleep "${max_wait}"
     fi
 
     local mark
     mark="$(dmesg_line_count)"
 
     if [[ -f "${KO_FILE}" ]]; then
-        info "Loading ${KO_FILE} (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
-        insmod "${KO_FILE}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1
+        info "Loading ${KO_FILE} (bdf=${bdf_list} hazard_ack=1 boot_gsp=1)..."
+        insmod "${KO_FILE}" "bdf=${bdf_list}" hazard_ack=1 boot_gsp=1
     else
-        info "Loading installed module ${MOD_NAME} via modprobe (bdf=${bdf} hazard_ack=1 boot_gsp=1)..."
-        modprobe "${MOD_NAME}" "bdf=${bdf}" hazard_ack=1 boot_gsp=1
+        info "Loading installed module ${MOD_NAME} via modprobe (bdf=${bdf_list} hazard_ack=1 boot_gsp=1)..."
+        modprobe "${MOD_NAME}" "bdf=${bdf_list}" hazard_ack=1 boot_gsp=1
     fi
 
-    # Verify mdev_supported_types appear.
-    local types_dir="${pci_dev}/mdev_supported_types"
-    local waited=0
-    while [[ ! -d "${types_dir}" && "${waited}" -lt 20 ]]; do
-        sleep 0.25
-        waited=$((waited + 1))
-    done
+    # Verify mdev_supported_types appear on every claimed PF.
+    for b in "${bdfs[@]}"; do
+        local types_dir="/sys/bus/pci/devices/${b}/mdev_supported_types"
+        local waited=0
+        while [[ ! -d "${types_dir}" && "${waited}" -lt 20 ]]; do
+            sleep 0.25
+            waited=$((waited + 1))
+        done
 
-    if [[ ! -d "${types_dir}" ]]; then
-        dmesg_since_line "${mark}" | grep -E 'vgpu_rs' | tail -n 20 >&2 || true
-        die "Module loaded, but ${types_dir} did not appear."
-    fi
-
-    local pfx missing_types=() t
-    pfx="$(mdev_type_prefix "${bdf}")"
-    for t in "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
-        if [[ ! -d "${types_dir}/${t}" ]]; then
-            missing_types+=("${t}")
+        if [[ ! -d "${types_dir}" ]]; then
+            dmesg_since_line "${mark}" | grep -E 'vgpu_rs' | tail -n 20 >&2 || true
+            die "Module loaded, but ${types_dir} did not appear."
         fi
-    done
-    if [[ "${#missing_types[@]}" -gt 0 ]]; then
-        die "Missing expected mdev type(s) under ${types_dir}: ${missing_types[*]}"
-    fi
 
-    info "Loaded ${MOD_NAME} on ${bdf}; available mdev types:"
-    for t in "${pfx}-512m" "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
-        if [[ -d "${types_dir}/${t}" ]]; then
-            local avail desc
-            avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
-            desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
-            printf '  %-14s available=%s  %s\n' "${t}" "${avail}" "${desc}"
+        local pfx missing_types=() t
+        pfx="$(mdev_type_prefix "${b}")"
+        for t in "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
+            if [[ ! -d "${types_dir}/${t}" ]]; then
+                missing_types+=("${t}")
+            fi
+        done
+        if [[ "${#missing_types[@]}" -gt 0 ]]; then
+            die "Missing expected mdev type(s) under ${types_dir}: ${missing_types[*]}"
         fi
+
+        info "Loaded ${MOD_NAME} on ${b}; available mdev types:"
+        for t in "${pfx}-512m" "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
+            if [[ -d "${types_dir}/${t}" ]]; then
+                local avail desc
+                avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
+                desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
+                printf '  %-14s available=%s  %s\n' "${t}" "${avail}" "${desc}"
+            fi
+        done
     done
 }
 
@@ -634,8 +675,8 @@ cmd_remove() {
     uuid="$(to_lower "$1")"
     validate_uuid "${uuid}"
 
-    local mdev_path="/sys/bus/mdev/devices/${uuid}"
-    [[ -w "${mdev_path}/remove" ]] || die "mdev ${uuid} not found at ${mdev_path}."
+    local mdev_path="/sys/bus/mdev/drivers/vgpu_rs_mdev/${uuid}"
+    [[ -w "${mdev_path}/remove" ]] || die "vgpu_rs mdev ${uuid} not found at ${mdev_path}."
 
     local mark
     mark="$(dmesg_line_count)"
@@ -643,7 +684,7 @@ cmd_remove() {
     info "Removing mdev ${uuid} (triggers physical WC VRAM scrub + readback verify)..."
     echo 1 > "${mdev_path}/remove"
 
-    if [[ -e "${mdev_path}" ]]; then
+    if [[ -e "/sys/bus/mdev/devices/${uuid}" ]]; then
         die "mdev ${uuid} still exists after remove."
     fi
 
@@ -660,12 +701,16 @@ cmd_status() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --json) json_out=1 ;;
-            *) bdf="$(normalize_bdf "$1")" ;;
+            *) bdf="$(normalize_bdf_list "$1")" ;;
         esac
         shift
     done
     if [[ -z "${bdf}" ]] && is_module_loaded; then
         bdf="$(detect_loaded_bdf || true)"
+    fi
+    local bdfs=()
+    if [[ -n "${bdf}" ]]; then
+        IFS=',' read -r -a bdfs <<< "${bdf}"
     fi
 
     if [[ "${json_out}" -eq 1 ]]; then
@@ -679,25 +724,27 @@ cmd_status() {
         fi
         printf '{"module":{"state":"%s","refcnt":%d,"bdf":"%s","boot_gsp":"%s","hazard_ack":"%s"},"types":[' \
             "${mod_state}" "$((10#${refcnt}))" "${p_bdf}" "${p_gsp}" "${p_ack}"
-        local first_t=1 t
-        if [[ -n "${bdf}" && -d "/sys/bus/pci/devices/${bdf}/mdev_supported_types" ]]; then
-            local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
-            local pfx
-            pfx="$(mdev_type_prefix "${bdf}")"
-            for t in "${pfx}-512m" "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
-                if [[ -d "${types_dir}/${t}" ]]; then
-                    local avail
-                    avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '0')"
-                    [[ "${first_t}" -eq 0 ]] && printf ','
-                    first_t=0
-                    printf '{"type":"%s","parent":"%s","available":%d}' "${t}" "${bdf}" "$((10#${avail}))"
-                fi
-            done
-        fi
+        local first_t=1 t b
+        for b in "${bdfs[@]}"; do
+            if [[ -d "/sys/bus/pci/devices/${b}/mdev_supported_types" ]]; then
+                local types_dir="/sys/bus/pci/devices/${b}/mdev_supported_types"
+                local pfx
+                pfx="$(mdev_type_prefix "${b}")"
+                for t in "${pfx}-512m" "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
+                    if [[ -d "${types_dir}/${t}" ]]; then
+                        local avail
+                        avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '0')"
+                        [[ "${first_t}" -eq 0 ]] && printf ','
+                        first_t=0
+                        printf '{"type":"%s","parent":"%s","available":%d}' "${t}" "${b}" "$((10#${avail}))"
+                    fi
+                done
+            fi
+        done
         printf '],"mdevs":['
         local mdevs=() u
-        if [[ -n "${bdf}" ]]; then
-            while IFS= read -r u; do [[ -n "${u}" ]] && mdevs+=("${u}"); done < <(list_mdevs_for_bdf "${bdf}")
+        if [[ "${#bdfs[@]}" -gt 0 ]]; then
+            while IFS= read -r u; do [[ -n "${u}" ]] && mdevs+=("${u}"); done < <(for b in "${bdfs[@]}"; do list_mdevs_for_bdf "${b}"; done | sort -u)
         else
             while IFS= read -r u; do [[ -n "${u}" ]] && mdevs+=("${u}"); done < <(list_vgpu_rs_mdevs)
         fi
@@ -727,29 +774,34 @@ cmd_status() {
     fi
 
     printf '\n=== Supported mdev Types ===\n'
-    if [[ -n "${bdf}" && -d "/sys/bus/pci/devices/${bdf}/mdev_supported_types" ]]; then
-        local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
-        local pfx t
-        pfx="$(mdev_type_prefix "${bdf}")"
-        for t in "${pfx}-512m" "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
-            if [[ -d "${types_dir}/${t}" ]]; then
-                local avail desc
-                avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
-                desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
-                printf '%-14s parent=%s available=%s  %s\n' "${t}" "${bdf}" "${avail}" "${desc}"
-            fi
-        done
-    else
+    local printed_types=0 b
+    for b in "${bdfs[@]}"; do
+        if [[ -d "/sys/bus/pci/devices/${b}/mdev_supported_types" ]]; then
+            local types_dir="/sys/bus/pci/devices/${b}/mdev_supported_types"
+            local pfx t
+            pfx="$(mdev_type_prefix "${b}")"
+            for t in "${pfx}-512m" "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
+                if [[ -d "${types_dir}/${t}" ]]; then
+                    local avail desc
+                    avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
+                    desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
+                    printf '%-14s parent=%s available=%s  %s\n' "${t}" "${b}" "${avail}" "${desc}"
+                    printed_types=1
+                fi
+            done
+        fi
+    done
+    if [[ "${printed_types}" -eq 0 ]]; then
         printf '(none — vgpu_rs not loaded or BDF not specified)\n'
     fi
 
     printf '\n=== Active mdevs ===\n'
     local mdevs=()
     local u
-    if [[ -n "${bdf}" ]]; then
+    if [[ "${#bdfs[@]}" -gt 0 ]]; then
         while IFS= read -r u; do
             [[ -n "${u}" ]] && mdevs+=("${u}")
-        done < <(list_mdevs_for_bdf "${bdf}")
+        done < <(for b in "${bdfs[@]}"; do list_mdevs_for_bdf "${b}"; done | sort -u)
     else
         while IFS= read -r u; do
             [[ -n "${u}" ]] && mdevs+=("${u}")
@@ -820,24 +872,35 @@ cmd_unload() {
         shift
     done
 
-    local bdf=""
-    if [[ -n "${raw_bdf}" ]]; then
-        bdf="$(normalize_bdf "${raw_bdf}")"
-    else
-        bdf="$(detect_loaded_bdf || true)"
-    fi
-    [[ -n "${bdf}" ]] || die "Usage: vgpu-rs-ctl.sh unload <bdf> [--force]"
-
     if ! is_module_loaded; then
         die "Module ${MOD_NAME} is not loaded."
     fi
 
-    # Collect active mdevs on this BDF and any registered under vgpu_rs_mdev.
+    local bdf="" loaded_bdf=""
+    loaded_bdf="$(detect_loaded_bdf)" || die "Could not determine loaded ${MOD_NAME} BDF(s) from /sys/module/${MOD_NAME}/parameters/bdf."
+    if [[ -n "${raw_bdf}" ]]; then
+        bdf="$(normalize_bdf_list "${raw_bdf}")"
+        local req_sorted loaded_sorted
+        req_sorted="$(printf '%s\n' "${bdf//,/$'\n'}" | sort -u | paste -sd, -)"
+        loaded_sorted="$(printf '%s\n' "${loaded_bdf//,/$'\n'}" | sort -u | paste -sd, -)"
+        if [[ "${req_sorted}" != "${loaded_sorted}" ]]; then
+            die "Requested unload BDF(s) '${bdf}' do not match loaded module BDF(s) '${loaded_bdf}'. Unloading ${MOD_NAME} affects all loaded GPUs; pass '${loaded_bdf}' or omit BDF."
+        fi
+    else
+        bdf="${loaded_bdf}"
+    fi
+
+    local bdfs=()
+    local b
+    IFS=',' read -r -a bdfs <<< "${bdf}"
+
+    # Collect active mdevs exclusively from vgpu_rs_mdev so hot-remove + BDF reuse
+    # can never cause --force unload to remove another driver's mdev (PR #109 Astra #3).
     local active=()
     local u
     while IFS= read -r u; do
         [[ -n "${u}" ]] && active+=("${u}")
-    done < <({ list_mdevs_for_bdf "${bdf}"; list_vgpu_rs_mdevs; } | sort -u)
+    done < <(list_vgpu_rs_mdevs | sort -u)
 
     if [[ "${#active[@]}" -gt 0 ]]; then
         if [[ "${force}" -ne 1 ]]; then
@@ -857,18 +920,29 @@ cmd_unload() {
     info "Unloading ${MOD_NAME}..."
     rmmod "${MOD_NAME}"
 
-    local teardown_ok teardown_fail
-    teardown_ok="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 ((GB202|TU10x) )?teardown CLEAN \(WPR2_HI=0x00000000|M3\.1 GB20B teardown CLEAN \(RISCV_CPUCTL=' | tail -n 1 || true)"
-    teardown_fail="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 ((GB202|TU10x|GB20B) )?teardown FAILED' | tail -n 1 || true)"
+    local teardown_ok teardown_fail ok_cnt=0 missing_clean=()
+    teardown_fail="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 ((GB202|TU10x|GB20B) )?teardown FAILED' || true)"
+    teardown_ok="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 ((GB202|TU10x) )?teardown CLEAN (on [^ ]+ )?\(WPR2_HI=0x00000000|M3\.1 GB20B teardown CLEAN (on [^ ]+ )?\(RISCV_CPUCTL=' || true)"
 
-    if [[ -n "${teardown_ok}" ]]; then
-        info "Verified clean GSP-RM teardown:"
-        printf '  %s\n' "${teardown_ok}"
-    elif [[ -n "${teardown_fail}" ]]; then
-        printf '  %s\n' "${teardown_fail}" >&2
-        die "GSP-RM teardown FAILED; check dmesg and reset/reboot host before reloading."
+    if [[ -n "${teardown_fail}" ]]; then
+        printf '%s\n' "${teardown_fail}" >&2
+        die "GSP-RM teardown FAILED on one or more GPUs; check dmesg and reset/reboot host before reloading."
+    fi
+    for b in "${bdfs[@]}"; do
+        if printf '%s\n' "${teardown_ok}" | grep -Fq "on ${b} "; then
+            ok_cnt=$((ok_cnt + 1))
+        elif (( ${#bdfs[@]} == 1 )) && printf '%s\n' "${teardown_ok}" | grep -Eq 'teardown CLEAN \('; then
+            ok_cnt=$((ok_cnt + 1))
+        else
+            missing_clean+=("${b}")
+        fi
+    done
+    if (( "${#missing_clean[@]}" == 0 )); then
+        info "Verified clean GSP-RM teardown (${ok_cnt}/${#bdfs[@]} PF(s)):"
+        printf '%s\n' "${teardown_ok}" | sed 's/^/  /'
     else
-        die "Module unloaded, but expected 'M3.1 [...] teardown CLEAN' was NOT found in dmesg."
+        [[ -n "${teardown_ok}" ]] && printf '%s\n' "${teardown_ok}" >&2
+        die "Module unloaded, but missing expected 'M3.1 [...] teardown CLEAN' line(s) for PF(s): ${missing_clean[*]}"
     fi
 }
 

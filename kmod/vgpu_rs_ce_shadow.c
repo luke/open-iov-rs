@@ -102,7 +102,8 @@ static void shadow_free_dma_resources(struct vgpu_ce_shadow_chan *sc)
 	kfree(sc->ring);
 	if (sc->vm_quota_cnt)
 		atomic_dec(sc->vm_quota_cnt);
-	atomic_dec(&g_pf_shadow_chans);
+	if (sc->pf_quota_cnt)
+		atomic_dec(sc->pf_quota_cnt);
 	kfree(sc);
 }
 
@@ -126,13 +127,15 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_ex(struct pci_dev *pdev,
 						    const void *init_inst_4k,
 						    bool is_v3)
 {
-	return vgpu_ce_shadow_alloc_slot(pdev, vm_quota_cnt, guest_gp_entries,
+	return vgpu_ce_shadow_alloc_slot(pdev, vm_quota_cnt, NULL,
+					 guest_gp_entries,
 					 guest_mthdbuf_sz, alloc_hw_inst,
 					 init_inst_4k, is_v3, 0u, NULL, 0);
 }
 
 struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_slot(struct pci_dev *pdev,
 						      atomic_t *vm_quota_cnt,
+						      atomic_t *pf_quota_cnt,
 						      u32 guest_gp_entries,
 						      size_t guest_mthdbuf_sz,
 						      bool alloc_hw_inst,
@@ -144,30 +147,32 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_slot(struct pci_dev *pdev,
 {
 	struct vgpu_ce_shadow_chan *sc;
 	struct device *dev;
+	atomic_t *pf_cnt = pf_quota_cnt ? pf_quota_cnt : &g_pf_shadow_chans;
 	size_t ring_sz;
 	u32 i, gpe_guest;
 
 	if (!pdev || !vm_quota_cnt || slot >= VGPU_CE_SHADOW_SLOT_COUNT)
 		return NULL;
-	if (atomic_inc_return(&g_pf_shadow_chans) > (int)VGPU_CE_SHADOW_MAX_PER_PF) {
-		atomic_dec(&g_pf_shadow_chans);
+	if (atomic_inc_return(pf_cnt) > (int)VGPU_CE_SHADOW_MAX_PER_PF) {
+		atomic_dec(pf_cnt);
 		return NULL;
 	}
 	if (atomic_inc_return(vm_quota_cnt) > (int)VGPU_CE_SHADOW_MAX_PER_VM) {
 		atomic_dec(vm_quota_cnt);
-		atomic_dec(&g_pf_shadow_chans);
+		atomic_dec(pf_cnt);
 		return NULL;
 	}
 
 	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
 	if (!sc) {
 		atomic_dec(vm_quota_cnt);
-		atomic_dec(&g_pf_shadow_chans);
+		atomic_dec(pf_cnt);
 		return NULL;
 	}
 	INIT_LIST_HEAD(&sc->lnode);
 	sc->pdev = pdev;
 	sc->vm_quota_cnt = vm_quota_cnt;
+	sc->pf_quota_cnt = pf_cnt;
 	sc->is_v3 = is_v3;
 	sc->slot = slot;
 	sc->shared_pd0_cpu = shared_pd0_cpu;
@@ -360,15 +365,22 @@ void vgpu_ce_shadow_quarantine_handoff(struct vgpu_ce_shadow_chan *sc)
 }
 
 #ifdef VGPU_FAULT_TEST
-void vgpu_ce_shadow_test_reclaim_quarantined(void)
+void vgpu_ce_shadow_test_reclaim_quarantined(struct pci_dev *pdev)
 {
 	LIST_HEAD(tmp);
 	struct vgpu_ce_shadow_chan *sc, *sc_tmp;
 	unsigned long flags;
 
 	spin_lock_irqsave(&g_shadow_quarantine_lock, flags);
-	list_splice_init(&g_shadow_quarantined_list, &tmp);
-	g_shadow_quarantined_bytes = 0;
+	list_for_each_entry_safe(sc, sc_tmp, &g_shadow_quarantined_list, lnode) {
+		if (pdev && sc->pdev != pdev)
+			continue;
+		list_move_tail(&sc->lnode, &tmp);
+		if (g_shadow_quarantined_bytes >= sc->total_dma_bytes)
+			g_shadow_quarantined_bytes -= sc->total_dma_bytes;
+		else
+			g_shadow_quarantined_bytes = 0;
+	}
 	spin_unlock_irqrestore(&g_shadow_quarantine_lock, flags);
 
 	list_for_each_entry_safe(sc, sc_tmp, &tmp, lnode) {

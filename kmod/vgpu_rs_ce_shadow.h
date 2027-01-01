@@ -51,6 +51,7 @@ struct vgpu_ce_shadow_chan {
 	struct list_head lnode;
 	struct pci_dev *pdev;
 	atomic_t *vm_quota_cnt;
+	atomic_t *pf_quota_cnt;
 
 	/* Verus-verified CeShadowRing opaque state (aligned kmalloc). */
 	void *ring;
@@ -165,6 +166,7 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_ex(struct pci_dev *pdev,
 						    bool is_v3);
 struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_slot(struct pci_dev *pdev,
 						      atomic_t *vm_quota_cnt,
+						      atomic_t *pf_quota_cnt,
 						      u32 guest_gp_entries,
 						      size_t guest_mthdbuf_sz,
 						      bool alloc_hw_inst,
@@ -198,7 +200,7 @@ void vgpu_ce_shadow_free_isolated(struct vgpu_ce_shadow_chan *sc);
 /* Transfer to persistent module-lifetime quarantine owner on failed PF stop. */
 void vgpu_ce_shadow_quarantine_handoff(struct vgpu_ce_shadow_chan *sc);
 #ifdef VGPU_FAULT_TEST
-void vgpu_ce_shadow_test_reclaim_quarantined(void);
+void vgpu_ce_shadow_test_reclaim_quarantined(struct pci_dev *pdev);
 #endif
 
 /* Read/write helpers for non-contiguous 4 KiB coherent PB and GPFIFO pages. */

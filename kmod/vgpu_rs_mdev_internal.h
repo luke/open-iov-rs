@@ -160,12 +160,6 @@ struct gsprm_tx_hdr {
 	u32 entry_off;
 };
 
-struct vgpu_mdev_type_desc {
-	struct mdev_type mtype;
-	u64 vram_bytes;
-	u32 max_instances;
-};
-
 struct vgpu_rs_mdev {
 	struct vfio_device vdev;
 	struct mdev_device *mdev;

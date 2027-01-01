@@ -80,6 +80,11 @@ static bool host_video;
 module_param(host_video, bool, 0444);
 MODULE_PARM_DESC(host_video, "Opt-in Host Video Output (Option D, experimental; default 0 = headless Option A)");
 
+bool vgpu_hv_optin_enabled(void)
+{
+	return host_video;
+}
+
 static unsigned int host_vram_mb = 256;
 module_param(host_vram_mb, uint, 0444);
 MODULE_PARM_DESC(host_vram_mb, "Host display VRAM slice size in MiB when host_video=1 (2 MiB aligned, >= 64, default 256)");

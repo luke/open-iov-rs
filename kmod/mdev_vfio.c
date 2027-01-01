@@ -20,62 +20,16 @@ static bool vgpu_bar0_ioeventfd = true;
 module_param_named(bar0_ioeventfd, vgpu_bar0_ioeventfd, bool, 0644);
 MODULE_PARM_DESC(bar0_ioeventfd, "Handle 32-bit BAR0 VFIO_DEVICE_IOEVENTFD writes in-kernel (default 1; 0 disables)");
 
-static struct vgpu_rs_dev *g_mdev_parent_dev;
+static bool g_mdev_driver_registered;
+
 /* -------------------------------------------------------------------------
  * mdev type definitions (512 MiB / 1 / 2 / 4 / 8 GiB real VRAM slices, #101)
  * ------------------------------------------------------------------------- */
 
 #define VGPU_MDEV_MAX_VMS VGPU_FBHEAP_MAX_SLICES
 
-static struct vgpu_mdev_type_desc g_mdev_types[5] = {
-	{
-		.mtype = {
-			.sysfs_name = "512m",
-			.pretty_name = "RTX 3090 512MiB VRAM Slice (Verus-verified)",
-		},
-		.vram_bytes = 512ULL << 20,
-		.max_instances = VGPU_FBHEAP_MAX_SLICES,
-	},
-	{
-		.mtype = {
-			.sysfs_name = "1g",
-			.pretty_name = "RTX 3090 1GiB VRAM Slice (Verus-verified)",
-		},
-		.vram_bytes = 1ULL << 30,
-		.max_instances = VGPU_FBHEAP_MAX_SLICES,
-	},
-	{
-		.mtype = {
-			.sysfs_name = "2g",
-			.pretty_name = "RTX 3090 2GiB VRAM Slice (Verus-verified)",
-		},
-		.vram_bytes = 2ULL << 30,
-		.max_instances = 10,
-	},
-	{
-		.mtype = {
-			.sysfs_name = "4g",
-			.pretty_name = "RTX 3090 4GiB VRAM Slice (Verus-verified)",
-		},
-		.vram_bytes = 4ULL << 30,
-		.max_instances = 5,
-	},
-	{
-		.mtype = {
-			.sysfs_name = "8g",
-			.pretty_name = "RTX 3090 8GiB VRAM Slice (Verus-verified)",
-		},
-		.vram_bytes = 8ULL << 30,
-		.max_instances = 2,
-	},
-};
-
-static struct mdev_type *g_mdev_type_ptrs[5] = {
-	&g_mdev_types[0].mtype,
-	&g_mdev_types[1].mtype,
-	&g_mdev_types[2].mtype,
-	&g_mdev_types[3].mtype,
-	&g_mdev_types[4].mtype,
+static const char *const g_mdev_sysfs_names[VGPU_MDEV_TYPE_COUNT] = {
+	"512m", "1g", "2g", "4g", "8g",
 };
 
 /* -------------------------------------------------------------------------
@@ -175,27 +129,22 @@ static void mdev_clear_irqs(struct vgpu_rs_mdev *m)
 	}
 }
 
-static DEFINE_SPINLOCK(g_dma_quarantine_lock);
-static LIST_HEAD(g_dma_quarantined_pins);
-static LIST_HEAD(g_dma_quarantined_runs);
-static LIST_HEAD(g_dma_quarantined_pts);
-static LIST_HEAD(g_dma_quarantined_contigs);
-static struct pci_dev *g_dma_quarantine_pdev;
-static bool g_dma_quarantine_mod_pinned;
-
-/* Acquire and verify the single persistent module + pci_dev reference BEFORE
- * publishing any entry to the global quarantine lists (called from VFIO close
+/* Acquire and verify the per-PF persistent module + pci_dev reference BEFORE
+ * publishing any entry to that PF's quarantine lists (called from VFIO close
  * or dma_unmap while VFIO holds a live module reference, Astra R12 #10). */
 static bool mdev_quarantine_ensure_owner(struct vgpu_rs_dev *d)
 {
 	unsigned long flags;
 	bool have_pin;
 
-	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
-	have_pin = g_dma_quarantine_mod_pinned;
-	if (!g_dma_quarantine_pdev && d && d->pdev)
-		g_dma_quarantine_pdev = pci_dev_get(d->pdev);
-	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	if (!d)
+		return false;
+
+	spin_lock_irqsave(&d->dma_quarantine_lock, flags);
+	have_pin = d->dma_quarantine_mod_pinned;
+	if (!d->dma_quarantine_pdev && d->pdev)
+		d->dma_quarantine_pdev = pci_dev_get(d->pdev);
+	spin_unlock_irqrestore(&d->dma_quarantine_lock, flags);
 	if (have_pin)
 		return true;
 
@@ -203,14 +152,14 @@ static bool mdev_quarantine_ensure_owner(struct vgpu_rs_dev *d)
 		pr_err("vgpu_rs: failed to acquire module reference for DMA quarantine\n");
 		return false;
 	}
-	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
-	if (g_dma_quarantine_mod_pinned) {
-		spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	spin_lock_irqsave(&d->dma_quarantine_lock, flags);
+	if (d->dma_quarantine_mod_pinned) {
+		spin_unlock_irqrestore(&d->dma_quarantine_lock, flags);
 		module_put(THIS_MODULE);
 		return true;
 	}
-	g_dma_quarantine_mod_pinned = true;
-	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	d->dma_quarantine_mod_pinned = true;
+	spin_unlock_irqrestore(&d->dma_quarantine_lock, flags);
 	return true;
 }
 
@@ -267,40 +216,40 @@ static void mdev_release_drv_dma_pins(struct page **pages, unsigned long npages)
 	unpin_user_pages(pages, npages);
 }
 
-static void mdev_quarantine_pin_entry(struct vgpu_pin_entry *pe)
+static void mdev_quarantine_pin_entry(struct vgpu_rs_dev *d, struct vgpu_pin_entry *pe)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
-	list_add_tail(&pe->lnode, &g_dma_quarantined_pins);
-	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	spin_lock_irqsave(&d->dma_quarantine_lock, flags);
+	list_add_tail(&pe->lnode, &d->dma_quarantined_pins);
+	spin_unlock_irqrestore(&d->dma_quarantine_lock, flags);
 }
 
-static void mdev_quarantine_run_entry(struct vgpu_run_entry *re)
+static void mdev_quarantine_run_entry(struct vgpu_rs_dev *d, struct vgpu_run_entry *re)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
-	list_add_tail(&re->lnode, &g_dma_quarantined_runs);
-	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	spin_lock_irqsave(&d->dma_quarantine_lock, flags);
+	list_add_tail(&re->lnode, &d->dma_quarantined_runs);
+	spin_unlock_irqrestore(&d->dma_quarantine_lock, flags);
 }
 
-static void mdev_quarantine_pt_entry(struct vgpu_pt_node *pt)
+static void mdev_quarantine_pt_entry(struct vgpu_rs_dev *d, struct vgpu_pt_node *pt)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
-	list_add_tail(&pt->lnode, &g_dma_quarantined_pts);
-	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	spin_lock_irqsave(&d->dma_quarantine_lock, flags);
+	list_add_tail(&pt->lnode, &d->dma_quarantined_pts);
+	spin_unlock_irqrestore(&d->dma_quarantine_lock, flags);
 }
 
-static void mdev_quarantine_contig_entry(struct vgpu_contig_entry *ce)
+static void mdev_quarantine_contig_entry(struct vgpu_rs_dev *d, struct vgpu_contig_entry *ce)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
-	list_add_tail(&ce->lnode, &g_dma_quarantined_contigs);
-	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	spin_lock_irqsave(&d->dma_quarantine_lock, flags);
+	list_add_tail(&ce->lnode, &d->dma_quarantined_contigs);
+	spin_unlock_irqrestore(&d->dma_quarantine_lock, flags);
 }
 
 static void mdev_alloc_mem_clear_all_locked(struct vgpu_rs_mdev *m);
@@ -2654,7 +2603,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 				pt->vas_node_cap = 0;
 				pt->vas_clean = false;
 			}
-			mdev_quarantine_pt_entry(pt);
+			mdev_quarantine_pt_entry(d, pt);
 		}
 	}
 	m->vas_fast_epoch++;
@@ -2679,7 +2628,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 				qce->cpu = m->shadow_pd0_cpu;
 				qce->dma = m->shadow_pd0_dma;
 				qce->size = PAGE_SIZE;
-				mdev_quarantine_contig_entry(qce);
+				mdev_quarantine_contig_entry(d, qce);
 			} else {
 				kfree(qce);
 			}
@@ -2727,7 +2676,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 			vfio_unpin_pages(&m->vdev, pe->iova, 1);
 			discharged_pins++;
 			if (owner_ok)
-				mdev_quarantine_pin_entry(pe);
+				mdev_quarantine_pin_entry(d, pe);
 		}
 		if (m->pin_count > 0)
 			m->pin_count--;
@@ -2764,7 +2713,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 				off += step;
 			}
 			if (owner_ok)
-				mdev_quarantine_run_entry(re);
+				mdev_quarantine_run_entry(d, re);
 		}
 		if (m->run_count > 0)
 			m->run_count--;
@@ -2796,7 +2745,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 				off += step;
 			}
 			if (owner_ok)
-				mdev_quarantine_run_entry(re);
+				mdev_quarantine_run_entry(d, re);
 		}
 		if (m->alias_run_count > 0u)
 			m->alias_run_count--;
@@ -2811,7 +2760,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 				dma_free_coherent(&d->pdev->dev, ce->size, ce->cpu, ce->dma);
 			kfree(ce);
 		} else if (owner_ok) {
-			mdev_quarantine_contig_entry(ce);
+			mdev_quarantine_contig_entry(d, ce);
 		}
 	}
 	m->contig_buf_count = 0;
@@ -4365,7 +4314,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			} else {
 				vfio_unpin_pages(&m->vdev, pe->iova, 1);
 				if (owner_ok)
-					mdev_quarantine_pin_entry(pe);
+					mdev_quarantine_pin_entry(d, pe);
 			}
 			if (m->pin_count > 0)
 				m->pin_count--;
@@ -4404,7 +4353,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					off += step;
 				}
 				if (owner_ok)
-					mdev_quarantine_run_entry(re);
+					mdev_quarantine_run_entry(d, re);
 			}
 			if (m->run_count > 0)
 				m->run_count--;
@@ -4438,7 +4387,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						off += step;
 					}
 					if (owner_ok)
-						mdev_quarantine_run_entry(re);
+						mdev_quarantine_run_entry(d, re);
 				}
 				if (m->alias_run_count > 0u)
 					m->alias_run_count--;
@@ -4630,10 +4579,10 @@ static struct vgpu_mdev_type_desc *find_type_desc(struct mdev_type *mt)
 static unsigned int vgpu_mdev_get_available(struct mdev_type *mtype)
 {
 	struct vgpu_mdev_type_desc *td = find_type_desc(mtype);
-	struct vgpu_rs_dev *d = g_mdev_parent_dev;
+	struct vgpu_rs_dev *d = td ? td->parent : NULL;
 	u32 total_mdevs = 0, used_vm_ids, parked_rem, slot_rem_vm, heap_avail = 0u;
 
-	if (!d || (!dev_is_zero_fb(d) && !td->vram_bytes))
+	if (!vgpu_rs_init_ready() || !d || (!dev_is_zero_fb(d) && !td->vram_bytes))
 		return 0;
 	mutex_lock(&d->mdev_lock);
 	total_mdevs = d->mdev_total_count;
@@ -4684,7 +4633,7 @@ static const char *vgpu_chip_die_name(u32 chip_id)
 static ssize_t vgpu_mdev_show_description(struct mdev_type *mtype, char *buf)
 {
 	struct vgpu_mdev_type_desc *td = find_type_desc(mtype);
-	struct vgpu_rs_dev *d = g_mdev_parent_dev;
+	struct vgpu_rs_dev *d = td ? td->parent : NULL;
 	const char *chip = (d && d->chip_detected) ? vgpu_chip_die_name(d->chip.chip_id) : "GA102";
 
 	return sysfs_emit(buf, "framebuffer=%lluM, max_instance=%u, chip=%s\n",
@@ -4693,14 +4642,16 @@ static ssize_t vgpu_mdev_show_description(struct mdev_type *mtype, char *buf)
 
 static int vgpu_mdev_probe(struct mdev_device *mdev)
 {
-	struct vgpu_rs_dev *d = g_mdev_parent_dev;
 	struct vgpu_mdev_type_desc *td = find_type_desc(mdev->type);
+	struct vgpu_rs_dev *d = td ? td->parent : NULL;
 	struct vgpu_rs_mdev *m;
 	u32 ad10x_gsp_fuses[16];
 	u32 ad10x_sec2_fuses[16];
 	bool has_ad10x_fuses = false;
 	int rc;
 
+	if (!vgpu_rs_init_ready())
+		return -EAGAIN;
 	if (!d || !d->gsp_booted || (!dev_is_zero_fb(d) && !d->fbheap) ||
 	    READ_ONCE(d->pf_fatal_reset) ||
 	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
@@ -5894,18 +5845,18 @@ static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
 	if (!d || READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_CONFIRMED)
 		return -EBUSY;
 
-	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
-	list_splice_init(&g_dma_quarantined_pins, &pins);
-	list_splice_init(&g_dma_quarantined_runs, &runs);
-	list_splice_init(&g_dma_quarantined_pts, &pts);
-	list_splice_init(&g_dma_quarantined_contigs, &contigs);
-	qpdev = g_dma_quarantine_pdev;
-	g_dma_quarantine_pdev = NULL;
-	put_mod = g_dma_quarantine_mod_pinned;
-	g_dma_quarantine_mod_pinned = false;
-	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	spin_lock_irqsave(&d->dma_quarantine_lock, flags);
+	list_splice_init(&d->dma_quarantined_pins, &pins);
+	list_splice_init(&d->dma_quarantined_runs, &runs);
+	list_splice_init(&d->dma_quarantined_pts, &pts);
+	list_splice_init(&d->dma_quarantined_contigs, &contigs);
+	qpdev = d->dma_quarantine_pdev;
+	d->dma_quarantine_pdev = NULL;
+	put_mod = d->dma_quarantine_mod_pinned;
+	d->dma_quarantine_mod_pinned = false;
+	spin_unlock_irqrestore(&d->dma_quarantine_lock, flags);
 
-	vgpu_ce_shadow_test_reclaim_quarantined();
+	vgpu_ce_shadow_test_reclaim_quarantined(d->pdev);
 
 	list_for_each_entry_safe(pt, pt_tmp, &pts, lnode) {
 		list_del(&pt->lnode);
@@ -5945,11 +5896,35 @@ static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
 }
 #endif
 
-int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
+int vgpu_rs_mdev_driver_init(void)
 {
 	int rc;
 
-	/* Fail closed unless a single PF with a validated profile is active. */
+	if (g_mdev_driver_registered)
+		return 0;
+	rc = mdev_register_driver(&vgpu_rs_mdev_driver);
+	if (rc) {
+		pr_err("vgpu_rs: mdev_register_driver FAILED rc=%d\n", rc);
+		return rc;
+	}
+	g_mdev_driver_registered = true;
+	return 0;
+}
+
+void vgpu_rs_mdev_driver_exit(void)
+{
+	if (!g_mdev_driver_registered)
+		return;
+	mdev_unregister_driver(&vgpu_rs_mdev_driver);
+	g_mdev_driver_registered = false;
+}
+
+int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
+{
+	int rc;
+	int i;
+
+	/* Fail closed unless a PF with a validated profile is active and driver is registered. */
 	if (!d || !d->chip_detected ||
 	    (d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
 	     d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
@@ -5957,81 +5932,86 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	     d->chip.profile_id != VGPU_PROFILE_GB202_RTX5090 &&
 	     d->chip.profile_id != VGPU_PROFILE_GB10_DGX_SPARK))
 		return -EOPNOTSUPP;
-	if (g_mdev_parent_dev != NULL)
+	if (!g_mdev_driver_registered)
+		return -ENODEV;
+	if (d->mdev_parent_registered)
 		return -EBUSY;
 
-	g_mdev_parent_dev = d;
 	BUILD_BUG_ON(VGPU_MDEV_MAX_VMS > BITS_PER_LONG);
+	memset(d->mdev_types, 0, sizeof(d->mdev_types));
+	for (i = 0; i < (int)VGPU_MDEV_TYPE_COUNT; i++) {
+		d->mdev_types[i].mtype.sysfs_name = g_mdev_sysfs_names[i];
+		d->mdev_types[i].parent = d;
+		d->mdev_type_ptrs[i] = &d->mdev_types[i].mtype;
+	}
 	if (d->chip.profile_id == VGPU_PROFILE_GB10_DGX_SPARK) {
-		int i;
-
-		for (i = 0; i < (int)ARRAY_SIZE(g_mdev_types); i++) {
-			g_mdev_types[i].mtype.pretty_name =
+		for (i = 0; i < (int)VGPU_MDEV_TYPE_COUNT; i++) {
+			d->mdev_types[i].mtype.pretty_name =
 				"DGX Spark GB10 Unified vGPU 0FB (Verus-verified)";
-			g_mdev_types[i].vram_bytes = 0ULL;
-			g_mdev_types[i].max_instances = VGPU_MDEV_MAX_VMS;
+			d->mdev_types[i].vram_bytes = 0ULL;
+			d->mdev_types[i].max_instances = VGPU_MDEV_MAX_VMS;
 		}
 	} else {
-		static const u64 slice_sizes[5] = {
+		static const u64 slice_sizes[VGPU_MDEV_TYPE_COUNT] = {
 			512ULL << 20, 1ULL << 30, 2ULL << 30, 4ULL << 30, 8ULL << 30
 		};
-		static const char *const names_rtx5090[5] = {
+		static const char *const names_rtx5090[VGPU_MDEV_TYPE_COUNT] = {
 			"RTX 5090 512MiB VRAM Slice (Verus-verified)",
 			"RTX 5090 1GiB VRAM Slice (Verus-verified)",
 			"RTX 5090 2GiB VRAM Slice (Verus-verified)",
 			"RTX 5090 4GiB VRAM Slice (Verus-verified)",
 			"RTX 5090 8GiB VRAM Slice (Verus-verified)",
 		};
-		static const char *const names_gb20x[5] = {
+		static const char *const names_gb20x[VGPU_MDEV_TYPE_COUNT] = {
 			"NVIDIA GB20x 512MiB VRAM Slice (Verus-verified)",
 			"NVIDIA GB20x 1GiB VRAM Slice (Verus-verified)",
 			"NVIDIA GB20x 2GiB VRAM Slice (Verus-verified)",
 			"NVIDIA GB20x 4GiB VRAM Slice (Verus-verified)",
 			"NVIDIA GB20x 8GiB VRAM Slice (Verus-verified)",
 		};
-		static const char *const names_rtx3090[5] = {
+		static const char *const names_rtx3090[VGPU_MDEV_TYPE_COUNT] = {
 			"RTX 3090 512MiB VRAM Slice (Verus-verified)",
 			"RTX 3090 1GiB VRAM Slice (Verus-verified)",
 			"RTX 3090 2GiB VRAM Slice (Verus-verified)",
 			"RTX 3090 4GiB VRAM Slice (Verus-verified)",
 			"RTX 3090 8GiB VRAM Slice (Verus-verified)",
 		};
-		static const char *const names_ga10x[5] = {
+		static const char *const names_ga10x[VGPU_MDEV_TYPE_COUNT] = {
 			"NVIDIA GA10x 512MiB VRAM Slice (Verus-verified)",
 			"NVIDIA GA10x 1GiB VRAM Slice (Verus-verified)",
 			"NVIDIA GA10x 2GiB VRAM Slice (Verus-verified)",
 			"NVIDIA GA10x 4GiB VRAM Slice (Verus-verified)",
 			"NVIDIA GA10x 8GiB VRAM Slice (Verus-verified)",
 		};
-		static const char *const names_rtx4090[5] = {
+		static const char *const names_rtx4090[VGPU_MDEV_TYPE_COUNT] = {
 			"RTX 4090 512MiB VRAM Slice (Verus-verified)",
 			"RTX 4090 1GiB VRAM Slice (Verus-verified)",
 			"RTX 4090 2GiB VRAM Slice (Verus-verified)",
 			"RTX 4090 4GiB VRAM Slice (Verus-verified)",
 			"RTX 4090 8GiB VRAM Slice (Verus-verified)",
 		};
-		static const char *const names_ad10x[5] = {
+		static const char *const names_ad10x[VGPU_MDEV_TYPE_COUNT] = {
 			"NVIDIA AD10x 512MiB VRAM Slice (Verus-verified)",
 			"NVIDIA AD10x 1GiB VRAM Slice (Verus-verified)",
 			"NVIDIA AD10x 2GiB VRAM Slice (Verus-verified)",
 			"NVIDIA AD10x 4GiB VRAM Slice (Verus-verified)",
 			"NVIDIA AD10x 8GiB VRAM Slice (Verus-verified)",
 		};
-		static const char *const names_rtx2080ti[5] = {
+		static const char *const names_rtx2080ti[VGPU_MDEV_TYPE_COUNT] = {
 			"RTX 2080 Ti 512MiB VRAM Slice (Verus-verified)",
 			"RTX 2080 Ti 1GiB VRAM Slice (Verus-verified)",
 			"RTX 2080 Ti 2GiB VRAM Slice (Verus-verified)",
 			"RTX 2080 Ti 4GiB VRAM Slice (Verus-verified)",
 			"RTX 2080 Ti 8GiB VRAM Slice (Verus-verified)",
 		};
-		static const char *const names_tu10x[5] = {
+		static const char *const names_tu10x[VGPU_MDEV_TYPE_COUNT] = {
 			"NVIDIA TU10x 512MiB VRAM Slice (Verus-verified)",
 			"NVIDIA TU10x 1GiB VRAM Slice (Verus-verified)",
 			"NVIDIA TU10x 2GiB VRAM Slice (Verus-verified)",
 			"NVIDIA TU10x 4GiB VRAM Slice (Verus-verified)",
 			"NVIDIA TU10x 8GiB VRAM Slice (Verus-verified)",
 		};
-		static const char *const names_tu11x[5] = {
+		static const char *const names_tu11x[VGPU_MDEV_TYPE_COUNT] = {
 			"NVIDIA TU11x 512MiB VRAM Slice (Verus-verified)",
 			"NVIDIA TU11x 1GiB VRAM Slice (Verus-verified)",
 			"NVIDIA TU11x 2GiB VRAM Slice (Verus-verified)",
@@ -6042,7 +6022,6 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 		u64 hv_reserved = vgpu_hv_optin_reserved_bytes(d);
 		u64 usable = (d->usable_size > hv_reserved) ? (d->usable_size - hv_reserved) : 0ULL;
 		u32 max_slots = hv_reserved ? (VGPU_FBHEAP_MAX_SLICES - 1u) : VGPU_FBHEAP_MAX_SLICES;
-		int i;
 
 		if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
 			names = (d->chip.guest_pci_device == 0x2b85u) ? names_rtx5090 : names_gb20x;
@@ -6055,12 +6034,12 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 		else
 			names = (d->chip.guest_pci_device == 0x2204u) ? names_rtx3090 : names_ga10x;
 
-		for (i = 0; i < (int)ARRAY_SIZE(g_mdev_types); i++) {
+		for (i = 0; i < (int)VGPU_MDEV_TYPE_COUNT; i++) {
 			u64 cnt = usable / slice_sizes[i];
 
-			g_mdev_types[i].mtype.pretty_name = names[i];
-			g_mdev_types[i].vram_bytes = slice_sizes[i];
-			g_mdev_types[i].max_instances =
+			d->mdev_types[i].mtype.pretty_name = names[i];
+			d->mdev_types[i].vram_bytes = slice_sizes[i];
+			d->mdev_types[i].max_instances =
 				(u32)min_t(u64, max_slots, cnt);
 		}
 	}
@@ -6083,21 +6062,12 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	if (!dev_is_zero_fb(d))
 		vgpu_hw_bar1_init(d);
 
-	rc = mdev_register_driver(&vgpu_rs_mdev_driver);
-	if (rc) {
-		pr_err("vgpu_rs: mdev_register_driver FAILED rc=%d\n", rc);
-		vgpu_hw_bar1_fini(d);
-		return rc;
-	}
-	d->mdev_driver_registered = true;
-
 	rc = mdev_register_parent(&d->mdev_parent, &d->pdev->dev,
 				  &vgpu_rs_mdev_driver,
-				  g_mdev_type_ptrs, ARRAY_SIZE(g_mdev_type_ptrs));
+				  d->mdev_type_ptrs, ARRAY_SIZE(d->mdev_type_ptrs));
 	if (rc) {
-		pr_err("vgpu_rs: mdev_register_parent FAILED rc=%d\n", rc);
-		mdev_unregister_driver(&vgpu_rs_mdev_driver);
-		d->mdev_driver_registered = false;
+		pr_err("vgpu_rs: mdev_register_parent FAILED on %s rc=%d\n",
+		       pci_name(d->pdev), rc);
 		vgpu_hw_bar1_fini(d);
 		return rc;
 	}
@@ -6107,9 +6077,9 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 #endif
 	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (chip=%s types: 512m x%u, 1g x%u, 2g x%u, 4g x%u, 8g x%u; max %u active / %u parked VMs)\n",
 		pci_name(d->pdev), vgpu_chip_die_name(d->chip.chip_id),
-		g_mdev_types[0].max_instances, g_mdev_types[1].max_instances,
-		g_mdev_types[2].max_instances, g_mdev_types[3].max_instances,
-		g_mdev_types[4].max_instances,
+		d->mdev_types[0].max_instances, d->mdev_types[1].max_instances,
+		d->mdev_types[2].max_instances, d->mdev_types[3].max_instances,
+		d->mdev_types[4].max_instances,
 		VGPU_MDEV_MAX_VMS, VGPU_MDEV_MAX_PARKED_MDEVS);
 	return 0;
 }
@@ -6119,17 +6089,14 @@ void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d)
 	if (!d)
 		return;
 	vgpu_fault_test_set_reclaim_cb(NULL, NULL);
-	/* Unregister mdev parent & driver FIRST so all mdev users drain.
-	 * Golden DMA disposal is deferred to vgpu_rs_mdev_release_golden() AFTER
-	 * run_teardown_if_needed() confirms WPR2_HI==0 & GSP halt (Astra R4 #11). */
+	/* Unregister this PF's mdev parent FIRST so all mdev users on this PF drain.
+	 * Module-wide vgpu_rs_mdev_driver is unregistered once in vgpu_rs_exit() after
+	 * all PFs are torn down. Golden DMA disposal is deferred to
+	 * vgpu_rs_mdev_release_golden() AFTER run_teardown_if_needed() confirms
+	 * WPR2_HI==0 & GSP halt (Astra R4 #11). */
 	if (d->mdev_parent_registered) {
 		mdev_unregister_parent(&d->mdev_parent);
 		d->mdev_parent_registered = false;
 	}
-	if (d->mdev_driver_registered) {
-		mdev_unregister_driver(&vgpu_rs_mdev_driver);
-		d->mdev_driver_registered = false;
-	}
 	vgpu_hw_bar1_fini(d);
-	g_mdev_parent_dev = NULL;
 }

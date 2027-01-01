@@ -1351,15 +1351,16 @@ static int32_t mdev_rpc_alloc_chan_prep_shadow_cb(void *vctx,
 		mutex_unlock(&m->pt_lock);
 
 		sc = vgpu_ce_shadow_alloc_slot(d->pdev, &m->shadow_chan_cnt,
+					       &d->pf_shadow_chans,
 					       guest_gp_entries, (size_t)guest_mthdbuf_sz,
 					       true, init_inst, mdev_is_v3(m),
 					       (u32)slot_ul, pd0_cpu, pd0_dma);
 		kfree(init_inst);
 		if (!sc) {
 			clear_bit(slot_ul, m->shadow_slot_bm);
-			pr_warn_ratelimited("vgpu_rs[vm%u]: failed to allocate physical-CE shadow channel (vm_cnt=%d pf_cnt=%u)\n",
+			pr_warn_ratelimited("vgpu_rs[vm%u]: failed to allocate physical-CE shadow channel (vm_cnt=%d pf_cnt=%d)\n",
 					    m->vm_id, atomic_read(&m->shadow_chan_cnt),
-					    vgpu_ce_shadow_pf_active_count());
+					    atomic_read(&d->pf_shadow_chans));
 			return VGPU_ERR_BUF_TOO_SMALL;
 		}
 	}
