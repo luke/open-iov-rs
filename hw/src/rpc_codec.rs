@@ -463,7 +463,14 @@ pub fn encode_record(
     };
     elem_hdr.encode(record_buf)?;
 
-    let checksum = compute_elem_checksum32(record_buf);
+    let aligned_end = payload_end
+        .checked_add(7)
+        .ok_or(HwError::BufferTooSmall)?
+        & !7usize;
+    let csum_slice = record_buf
+        .get(..aligned_end.min(total_bytes))
+        .ok_or(HwError::BufferTooSmall)?;
+    let checksum = compute_elem_checksum32(csum_slice);
     write_le_u32(record_buf, ELEM_OFF_CHECKSUM, checksum)?;
 
     Ok(total_bytes)
