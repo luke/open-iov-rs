@@ -366,6 +366,42 @@ cmd_build() {
     fi
 }
 
+mdev_type_prefix() {
+    local bdf="$1"
+    local pci_dev="/sys/bus/pci/devices/${bdf}"
+    if [[ -L "${pci_dev}/driver" ]]; then
+        basename "$(readlink -f "${pci_dev}/driver")"
+        return 0
+    fi
+    printf 'pci'
+}
+
+resolve_mdev_type() {
+    local bdf="$1"
+    local raw="$2"
+    local size=""
+    case "${raw}" in
+        512m|pci-512m|*-512m) size="512m" ;;
+        1g|pci-1g|*-1g)       size="1g" ;;
+        2g|pci-2g|*-2g)       size="2g" ;;
+        4g|pci-4g|*-4g)       size="4g" ;;
+        8g|pci-8g|*-8g)       size="8g" ;;
+        *) return 1 ;;
+    esac
+    local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
+    local pfx
+    pfx="$(mdev_type_prefix "${bdf}")"
+    if [[ -d "${types_dir}/${pfx}-${size}" ]]; then
+        printf '%s-%s' "${pfx}" "${size}"
+        return 0
+    fi
+    if [[ -d "${types_dir}/pci-${size}" ]]; then
+        printf 'pci-%s' "${size}"
+        return 0
+    fi
+    printf '%s-%s' "${pfx}" "${size}"
+}
+
 cmd_load() {
     require_root
     local raw_bdf=""
@@ -467,9 +503,9 @@ cmd_load() {
         die "Module loaded, but ${types_dir} did not appear."
     fi
 
-    local missing_types=()
-    local t
-    for t in pci-1g pci-2g pci-4g pci-8g; do
+    local pfx missing_types=() t
+    pfx="$(mdev_type_prefix "${bdf}")"
+    for t in "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
         if [[ ! -d "${types_dir}/${t}" ]]; then
             missing_types+=("${t}")
         fi
@@ -479,12 +515,12 @@ cmd_load() {
     fi
 
     info "Loaded ${MOD_NAME} on ${bdf}; available mdev types:"
-    for t in pci-512m pci-1g pci-2g pci-4g pci-8g; do
+    for t in "${pfx}-512m" "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
         if [[ -d "${types_dir}/${t}" ]]; then
             local avail desc
             avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
             desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
-            printf '  %-8s available=%s  %s\n' "${t}" "${avail}" "${desc}"
+            printf '  %-14s available=%s  %s\n' "${t}" "${avail}" "${desc}"
         fi
     done
 }
@@ -534,14 +570,8 @@ cmd_create() {
     local bdf profile mtype uuid
     bdf="$(normalize_bdf "${pos[0]}")"
     profile="${pos[1]}"
-    case "${profile}" in
-        512m|pci-512m) mtype="pci-512m" ;;
-        1g|pci-1g) mtype="pci-1g" ;;
-        2g|pci-2g) mtype="pci-2g" ;;
-        4g|pci-4g) mtype="pci-4g" ;;
-        8g|pci-8g) mtype="pci-8g" ;;
-        *) die "Invalid profile '${profile}' (expected 512m, 1g, 2g, 4g, or 8g)." ;;
-    esac
+    mtype="$(resolve_mdev_type "${bdf}" "${profile}")" \
+        || die "Invalid profile '${profile}' (expected 512m, 1g, 2g, 4g, or 8g)."
 
     if [[ "${#pos[@]}" -eq 3 ]]; then
         uuid="${pos[2]}"
@@ -652,7 +682,9 @@ cmd_status() {
         local first_t=1 t
         if [[ -n "${bdf}" && -d "/sys/bus/pci/devices/${bdf}/mdev_supported_types" ]]; then
             local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
-            for t in pci-512m pci-1g pci-2g pci-4g pci-8g; do
+            local pfx
+            pfx="$(mdev_type_prefix "${bdf}")"
+            for t in "${pfx}-512m" "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
                 if [[ -d "${types_dir}/${t}" ]]; then
                     local avail
                     avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '0')"
@@ -697,13 +729,14 @@ cmd_status() {
     printf '\n=== Supported mdev Types ===\n'
     if [[ -n "${bdf}" && -d "/sys/bus/pci/devices/${bdf}/mdev_supported_types" ]]; then
         local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
-        local t
-        for t in pci-512m pci-1g pci-2g pci-4g pci-8g; do
+        local pfx t
+        pfx="$(mdev_type_prefix "${bdf}")"
+        for t in "${pfx}-512m" "${pfx}-1g" "${pfx}-2g" "${pfx}-4g" "${pfx}-8g"; do
             if [[ -d "${types_dir}/${t}" ]]; then
                 local avail desc
                 avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
                 desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
-                printf '%-8s parent=%s available=%s  %s\n' "${t}" "${bdf}" "${avail}" "${desc}"
+                printf '%-14s parent=%s available=%s  %s\n' "${t}" "${bdf}" "${avail}" "${desc}"
             fi
         done
     else

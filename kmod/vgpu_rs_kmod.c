@@ -31,6 +31,7 @@
 #include <linux/random.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/vgaarb.h>
@@ -89,6 +90,8 @@ MODULE_PARM_DESC(mem_clk_offset_mhz, "Underclock-only memory clock offset in MHz
 #define VGPU_BAR0_ID_PROBE_LEN  0x00001000u
 
 static struct vgpu_rs_dev *g_dev;
+static struct vgpu_rs_dev *g_binding_dev;
+static bool g_pci_drv_registered;
 
 /* -------------------------------------------------------------------------
  * Coherent DMA chunk helpers
@@ -1534,7 +1537,10 @@ bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_sibling
 	mutex_lock(&d->rpc_lock);
 	pci_clear_master(d->pdev);
 	trpnd_ok = pci_wait_for_pending_transaction(d->pdev);
-	rst_rc = pci_reset_function(d->pdev);
+	/* Use non-blocking pci_try_reset_function() so quarantined VFIO close
+	 * cannot deadlock against pci_driver.remove() holding device_lock()
+	 * while waiting in vfio_unregister_group_dev() (#105 Astra #4). */
+	rst_rc = pci_try_reset_function(d->pdev);
 	pci_clear_master(d->pdev);
 	confirmed = (all_siblings_drained && trpnd_ok != 0 && rst_rc == 0);
 	spin_lock_irqsave(&d->pf_stop_lock, flags);
@@ -3704,7 +3710,7 @@ static void vgpu_rs_try_rebar_bar1(struct pci_dev *pdev)
 		if (cmd & PCI_COMMAND_MEMORY)
 			pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0) || defined(VGPU_PCI_RESIZE_4ARG)
+#ifdef VGPU_PCI_RESIZE_4ARG
 		rc = pci_resize_resource(pdev, 1, order, 0);
 #else
 		if (pdev->resource[1].parent)
@@ -4020,12 +4026,14 @@ out_fw:
 	return rc;
 }
 
-static void cleanup_dev(struct vgpu_rs_dev *d)
+static void teardown_dev_hw(struct vgpu_rs_dev *d)
 {
-	if (!d)
+	if (!d || d->hw_torn_down)
 		return;
+	d->hw_torn_down = true;
+
 	vgpu_rs_mdev_exit(d);
-	vgpu_hv_optin_exit(d);
+	vgpu_hv_optin_quiesce(d);
 	run_teardown_if_needed(d);
 	/* Dispose PF-owned golden capture DMA ONLY after GSP teardown or emergency PF
 	 * stop confirms hardware is halted; retain quarantined DMA if either failed
@@ -4036,20 +4044,252 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_FAILED)
 		vgpu_rs_ce_scrub_exit(d);
 	free_boot_staging(d);
-	if (d->bar0_hi)
+	if (d->bar0_hi) {
 		iounmap(d->bar0_hi);
-	if (d->pramin_wc)
+		d->bar0_hi = NULL;
+	}
+	if (d->pramin_wc) {
 		iounmap(d->pramin_wc);
-	if (d->bar0_lo)
+		d->pramin_wc = NULL;
+	}
+	if (d->bar0_lo) {
 		iounmap(d->bar0_lo);
-	if (d->region_req)
+		d->bar0_lo = NULL;
+	}
+	if (d->region_req) {
 		pci_release_region(d->pdev, 0);
-	if (d->dev_enabled && !d->boot_leaked)
+		d->region_req = false;
+	}
+	if (d->dev_enabled && !d->boot_leaked) {
 		pci_disable_device(d->pdev);
+		d->dev_enabled = false;
+	}
 	if (d->devres_grp) {
 		devres_release_group(&d->pdev->dev, d->devres_grp);
 		d->devres_grp = NULL;
 	}
+}
+
+static int vgpu_save_pci_driver_override(struct vgpu_rs_dev *d)
+{
+	const char *cur;
+	char *copy = NULL;
+
+#if defined(VGPU_PCI_DEV_HAS_DRIVER_OVERRIDE)
+	device_lock(&d->pdev->dev);
+	cur = d->pdev->driver_override;
+	if (cur && cur[0]) {
+		copy = kstrdup(cur, GFP_KERNEL);
+		if (!copy) {
+			device_unlock(&d->pdev->dev);
+			return -ENOMEM;
+		}
+	}
+	device_unlock(&d->pdev->dev);
+#elif defined(VGPU_HAVE_DEVICE_SET_DRIVER_OVERRIDE)
+	bool has_cur = false;
+
+	spin_lock(&d->pdev->dev.driver_override.lock);
+	cur = d->pdev->dev.driver_override.name;
+	if (cur && cur[0]) {
+		has_cur = true;
+		copy = kstrdup(cur, GFP_ATOMIC);
+	}
+	spin_unlock(&d->pdev->dev.driver_override.lock);
+	if (has_cur && !copy)
+		return -ENOMEM;
+#else
+	(void)cur;
+#endif
+	d->saved_driver_override = copy;
+	return 0;
+}
+
+int vgpu_rs_set_pci_driver_override(struct pci_dev *pdev, const char *val)
+{
+	const char *s = val ? val : "";
+
+#if defined(VGPU_PCI_DEV_HAS_DRIVER_OVERRIDE)
+#ifdef VGPU_HAVE_DRIVER_SET_OVERRIDE
+	return driver_set_override(&pdev->dev, &pdev->driver_override, s,
+				   strlen(s));
+#else
+	char *copy = NULL;
+	const char *old;
+
+	if (s[0]) {
+		copy = kstrdup(s, GFP_KERNEL);
+		if (!copy)
+			return -ENOMEM;
+	}
+	device_lock(&pdev->dev);
+	old = pdev->driver_override;
+	pdev->driver_override = copy;
+	device_unlock(&pdev->dev);
+	kfree(old);
+	return 0;
+#endif
+#elif defined(VGPU_HAVE_DEVICE_SET_DRIVER_OVERRIDE)
+	return device_set_driver_override(&pdev->dev, s);
+#else
+	(void)pdev;
+	(void)s;
+	return -EOPNOTSUPP;
+#endif
+}
+
+/* Restore prior driver_override ONLY if the device still carries our driver
+ * name, preserving any administrator override set while loaded (#105). */
+static int vgpu_restore_pci_driver_override(struct vgpu_rs_dev *d)
+{
+	const char *want = d->saved_driver_override ? d->saved_driver_override : "";
+	bool matches = false;
+
+#if defined(VGPU_PCI_DEV_HAS_DRIVER_OVERRIDE)
+#ifdef VGPU_HAVE_DRIVER_SET_OVERRIDE
+	device_lock(&d->pdev->dev);
+	matches = d->pdev->driver_override &&
+		  !strcmp(d->pdev->driver_override, KBUILD_MODNAME);
+	device_unlock(&d->pdev->dev);
+	if (!matches)
+		return 0;
+	return driver_set_override(&d->pdev->dev, &d->pdev->driver_override,
+				   want, strlen(want));
+#else
+	char *copy = NULL;
+	const char *old = NULL;
+
+	if (want[0]) {
+		copy = kstrdup(want, GFP_KERNEL);
+		if (!copy)
+			return -ENOMEM;
+	}
+	device_lock(&d->pdev->dev);
+	matches = d->pdev->driver_override &&
+		  !strcmp(d->pdev->driver_override, KBUILD_MODNAME);
+	if (matches) {
+		old = d->pdev->driver_override;
+		d->pdev->driver_override = copy;
+		copy = NULL;
+	}
+	device_unlock(&d->pdev->dev);
+	kfree(old);
+	kfree(copy);
+	return 0;
+#endif
+#elif defined(VGPU_HAVE_DEVICE_SET_DRIVER_OVERRIDE)
+	spin_lock(&d->pdev->dev.driver_override.lock);
+	matches = d->pdev->dev.driver_override.name &&
+		  !strcmp(d->pdev->dev.driver_override.name, KBUILD_MODNAME);
+	spin_unlock(&d->pdev->dev.driver_override.lock);
+	if (!matches)
+		return 0;
+	return device_set_driver_override(&d->pdev->dev, want);
+#else
+	(void)want;
+	(void)matches;
+	return 0;
+#endif
+}
+
+/* Target-only PCI driver binding (#105): override_only prevents autoprobe on
+ * any other NVIDIA GPU in the system, and probe() further verifies exact
+ * pci_dev pointer identity via atomic single-shot consumption of g_binding_dev.
+ * Using KBUILD_MODNAME keeps mdev_supported_types/ names stable across reloads
+ * (vgpu_rs-512m..vgpu_rs-8g). Leaving driver_managed_dma false restores normal
+ * PCI driver DMA configuration (pci_dma_configure()) after releasing vfio-pci. */
+static const struct pci_device_id vgpu_rs_pci_ids[] = {
+#ifdef PCI_DEVICE_DRIVER_OVERRIDE
+	{ PCI_DEVICE_DRIVER_OVERRIDE(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID,
+				     PCI_ID_F_VFIO_DRIVER_OVERRIDE) },
+#elif defined(PCI_ID_F_VFIO_DRIVER_OVERRIDE)
+	{ PCI_DEVICE(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID),
+	  .override_only = PCI_ID_F_VFIO_DRIVER_OVERRIDE },
+#else
+	{ PCI_DEVICE(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID),
+	  .override_only = 1u },
+#endif
+	{ }
+};
+
+static int vgpu_rs_pci_probe(struct pci_dev *pdev,
+			     const struct pci_device_id *id)
+{
+	struct vgpu_rs_dev *d;
+	int rc;
+
+	(void)id;
+	d = smp_load_acquire(&g_binding_dev);
+	if (!d || d->pdev != pdev)
+		return -ENODEV;
+	if (cmpxchg(&g_binding_dev, d, NULL) != d)
+		return -ENODEV;
+
+	pci_set_drvdata(pdev, d);
+	d->pci_drv_bound = true;
+	d->devres_grp = devres_open_group(&pdev->dev, NULL, GFP_KERNEL);
+
+	rc = probe_target_gpu(d);
+	d->probe_rc = rc;
+	if (rc) {
+		/* Tear down hardware while pci_dma_configure() / IOMMU default
+		 * domain is still active; really_probe() does not call .remove()
+		 * on probe failure. */
+		teardown_dev_hw(d);
+		d->pci_drv_bound = false;
+		pci_set_drvdata(pdev, NULL);
+		return rc;
+	}
+	return 0;
+}
+
+static void vgpu_rs_pci_remove(struct pci_dev *pdev)
+{
+	struct vgpu_rs_dev *d = pci_get_drvdata(pdev);
+
+	if (!d)
+		return;
+	/* Runs while vgpu_rs_pci_driver is still bound and PCI DMA configuration
+	 * is active, on both normal unload (pci_unregister_driver) and unexpected
+	 * PCI hot-remove. */
+	teardown_dev_hw(d);
+	d->pci_drv_bound = false;
+	pci_set_drvdata(pdev, NULL);
+}
+
+static struct pci_driver vgpu_rs_pci_driver = {
+	.name = KBUILD_MODNAME,
+	.id_table = vgpu_rs_pci_ids,
+	.probe = vgpu_rs_pci_probe,
+	.remove = vgpu_rs_pci_remove,
+	.driver = {
+		.suppress_bind_attrs = true,
+#ifdef VGPU_HAVE_DRIVER_SUPPORT_OVERRIDE
+		.support_driver_override = true,
+#endif
+	},
+};
+
+static void cleanup_dev(struct vgpu_rs_dev *d)
+{
+	if (!d)
+		return;
+	/* Callers must unregister vgpu_rs_pci_driver before cleanup_dev() so
+	 * vgpu_rs_pci_remove() has drained and run teardown_dev_hw() while PCI
+	 * DMA configuration is active; run teardown_dev_hw() again as an
+	 * idempotent safety net if probe never bound, then finish opt-in host
+	 * video cleanup outside device_lock / pci_rescan_remove_lock. */
+	teardown_dev_hw(d);
+	vgpu_hv_optin_exit(d);
+	if (d->driver_override_changed) {
+		int rc = vgpu_restore_pci_driver_override(d);
+		if (rc)
+			pr_warn("vgpu_rs: failed to restore driver_override on %s rc=%d\n",
+				pci_name(d->pdev), rc);
+		d->driver_override_changed = false;
+	}
+	kfree(d->saved_driver_override);
+	d->saved_driver_override = NULL;
 	if (d->pm_locked && !d->boot_leaked) {
 		power_unlock_dev(d->pdev, d->pdev_rpm_was_auto);
 		power_unlock_dev(d->sibling, d->sibling_rpm_was_auto);
@@ -4164,6 +4404,18 @@ static int __init vgpu_rs_init(void)
 		return -EBUSY;
 	}
 
+	rc = pci_register_driver(&vgpu_rs_pci_driver);
+	if (rc) {
+		pr_err("vgpu_rs: pci_register_driver failed rc=%d\n", rc);
+		pci_dev_put(d->sibling);
+		pci_dev_put(d->bridge);
+		pci_dev_put(d->pdev);
+		kfree(d);
+		vgpu_rs_mdev_compat_exit();
+		return rc;
+	}
+	g_pci_drv_registered = true;
+
 	/* Rule #1: power-lock root port + sibling + GPU BEFORE unbinding driver. */
 	power_lock_dev(d->bridge, &d->bridge_rpm_was_auto);
 	power_lock_dev(d->sibling, &d->sibling_rpm_was_auto);
@@ -4171,27 +4423,83 @@ static int __init vgpu_rs_init(void)
 	d->pm_locked = true;
 	msleep(50);
 
-	device_release_driver(&d->pdev->dev);
-	/* Open a devres group on the unbound pci_dev so firmware_loader devm_fw_name
-	 * entries attached during request_firmware() are cleanly released on unload;
-	 * otherwise subsequent pci_driver probes fail with "Resources present before probing". */
-	d->devres_grp = devres_open_group(&d->pdev->dev, NULL, GFP_KERNEL);
-
-	rc = probe_target_gpu(d);
+	/* Issue #105: Save prior driver_override, set driver_override=KBUILD_MODNAME
+	 * BEFORE releasing the prior driver (preventing udev/autoprobe rebind in
+	 * the gap), then attach vgpu_rs_pci_driver so Linux runs normal
+	 * pci_dma_configure() before hardware bring-up. */
+	rc = vgpu_save_pci_driver_override(d);
+	if (rc)
+		goto err_cleanup;
+	rc = vgpu_rs_set_pci_driver_override(d->pdev, KBUILD_MODNAME);
 	if (rc) {
-		cleanup_dev(d);
-		vgpu_rs_mdev_compat_exit();
-		return rc;
+		pr_err("vgpu_rs: failed to set driver_override on %s rc=%d\n",
+		       pci_name(d->pdev), rc);
+		goto err_cleanup;
 	}
+	d->driver_override_changed = true;
 
-	g_dev = d;
+	device_release_driver(&d->pdev->dev);
+
+	smp_store_release(&g_binding_dev, d);
+	rc = device_driver_attach(&vgpu_rs_pci_driver.driver, &d->pdev->dev);
+	smp_store_release(&g_binding_dev, NULL);
+
+	/* Re-verify bound state under device_lock() to close hot-remove race
+	 * after device_driver_attach() unlocks (#105 Astra #5). */
+	device_lock(&d->pdev->dev);
+	if ((rc == 0 || rc == -EBUSY) &&
+	    d->pdev->dev.driver == &vgpu_rs_pci_driver.driver &&
+	    pci_get_drvdata(d->pdev) == d &&
+	    d->pci_drv_bound && !d->hw_torn_down) {
+		rc = 0;
+	} else if (rc == 0) {
+		rc = d->probe_rc ? d->probe_rc : -ENODEV;
+	}
+	device_unlock(&d->pdev->dev);
+	if (rc)
+		goto err_cleanup;
+
+	/* Publish opt-in Host Video virtual PCI root bridge OUTSIDE physical
+	 * device_lock() to avoid pci_rescan_remove_lock inversion (#105 Astra #3). */
+	rc = vgpu_hv_optin_publish_vpci(d);
+	if (rc)
+		goto err_cleanup;
+
+	device_lock(&d->pdev->dev);
+	if (d->pdev->dev.driver == &vgpu_rs_pci_driver.driver &&
+	    pci_get_drvdata(d->pdev) == d &&
+	    d->pci_drv_bound && !d->hw_torn_down) {
+		g_dev = d;
+		rc = 0;
+	} else {
+		rc = -ENODEV;
+	}
+	device_unlock(&d->pdev->dev);
+	if (rc)
+		goto err_cleanup;
+
 	(void)vgpu_fault_test_init();
 	return 0;
+
+err_cleanup:
+	vgpu_hv_optin_unpublish_vpci(d);
+	if (g_pci_drv_registered) {
+		pci_unregister_driver(&vgpu_rs_pci_driver);
+		g_pci_drv_registered = false;
+	}
+	cleanup_dev(d);
+	vgpu_rs_mdev_compat_exit();
+	return rc;
 }
 
 static void __exit vgpu_rs_exit(void)
 {
 	vgpu_fault_test_exit();
+	vgpu_hv_optin_unpublish_vpci(g_dev);
+	if (g_pci_drv_registered) {
+		pci_unregister_driver(&vgpu_rs_pci_driver);
+		g_pci_drv_registered = false;
+	}
 	cleanup_dev(g_dev);
 	g_dev = NULL;
 	vgpu_rs_mdev_compat_exit();

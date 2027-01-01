@@ -69,9 +69,10 @@ load_mod() {
 
 create_mdev() {
   local ty="$1"
-  local u
+  local pfx u
+  pfx=$(basename "$(readlink -f "/sys/bus/pci/devices/${BDF}/driver")" 2>/dev/null || echo pci)
   u=$(cat /proc/sys/kernel/random/uuid)
-  echo "$u" > "/sys/bus/pci/devices/${BDF}/mdev_supported_types/pci-${ty}/create"
+  echo "$u" > "/sys/bus/pci/devices/${BDF}/mdev_supported_types/${pfx}-${ty}/create"
   echo "$u" >> "${CREATED_MDEVS_FILE}"
   echo "$u"
 }
