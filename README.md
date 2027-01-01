@@ -6,13 +6,13 @@
 
 **Experimental Rust vGPU with a Verus-verified isolation core (`core/`, ~22% of the codebase) for NVIDIA Turing (`TU10x`/`TU11x`, verified on RTX 2080 SUPER Max-Q `TU104`), Ampere (`GA10x`, verified on RTX 3090 `GA102`), Ada Lovelace (`AD10x`), Blackwell (`GB20x`, verified on RTX 5090 `GB202`), and GB10 / GB20B (NVIDIA DGX Spark `aarch64` `0FB`) on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
 
-`open-iov-rs` partitions discrete RTX 20xx/30xx/40xx/50xx GPUs into isolated, contiguous 2 MiB-aligned real VRAM slices (`vgpu_rs-512m`, `vgpu_rs-1g`, `vgpu_rs-2g`, `vgpu_rs-4g`, `vgpu_rs-8g`) with up to **32 simultaneous active / 128 parked VMs**, elastic **evict & resize-on-resume without VM reboot** (`vram_evict`, `vram_resume_mb`), and native 8 GiB PF ReBAR EPT BAR1 (or legacy 256 MiB BAR1 EPT + trapped fallback), and partitions unified-memory DGX Spark GB10 (`aarch64`, `0FB`) GPUs across isolated KVM guests over IOMMU-pinned guest sysmem — combining a Verus-verified `#![no_std]` `#![forbid(unsafe_code)]` Rust isolation core (`core/`, 18/18 modules live-wired), Kani bounded model checking on the `unsafe` C ABI (`ffi/`, `49` harnesses covering `132/132` (`100%`) `TCB_SYMS` and `141/187` exports), an unverified `hw/` Rust hardware/driver-protocol layer, a zero-dependency single-host Rust coordinator (`coord/`, `vgpu-rs-coord`), and an unverified Linux VFIO-mdev C kernel module (`kmod/`). See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact proved properties, assumptions, and verification boundaries.
+`open-iov-rs` partitions **up to 8 physical NVIDIA GPUs per host** (Multi-PF `bdf=<bdf1>,<bdf2>,...`) across discrete RTX 20xx/30xx/40xx/50xx GPUs into isolated, contiguous 2 MiB-aligned real VRAM slices (`vgpu_rs-512m`, `vgpu_rs-1g`, `vgpu_rs-2g`, `vgpu_rs-4g`, `vgpu_rs-8g`) with up to **32 simultaneous active / 128 parked VMs per GPU**, elastic **evict & resize-on-resume without VM reboot** (`vram_evict`, `vram_resume_mb`), and native 8 GiB PF ReBAR EPT BAR1 (or legacy 256 MiB BAR1 EPT + trapped fallback), and partitions unified-memory DGX Spark GB10 (`aarch64`, `0FB`) GPUs across isolated KVM guests over IOMMU-pinned guest sysmem — combining a Verus-verified `#![no_std]` `#![forbid(unsafe_code)]` Rust isolation core (`core/`, 18/18 modules live-wired), Kani bounded model checking on the `unsafe` C ABI (`ffi/`, `49` harnesses covering `132/132` (`100%`) `TCB_SYMS` and `141/187` exports), an unverified `hw/` Rust hardware/driver-protocol layer, a zero-dependency single-host Rust coordinator (`coord/`, `vgpu-rs-coord`), and an unverified Linux VFIO-mdev C kernel module (`kmod/`). See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact proved properties, assumptions, and verification boundaries.
 
 Built as part of the **[User & Agents](https://userandagents.org)** community — an open, non-profit community shaping the future of user-agent systems and building software that gives people agency, control, and choice in their digital lives across **Web Platform Change**, **End-User Programming**, and **User-Centered AI** (private, local AI infrastructure and cognitive augmentations).
 
 ---
 
-## Help Us Test Your GPU ([`v0.9.1`](https://github.com/luke/open-iov-rs/releases/tag/v0.9.1))
+## Help Us Test Your GPU ([`v0.10.0`](https://github.com/luke/open-iov-rs/releases/tag/v0.10.0))
 
 > [!TIP]
 > **Have an NVIDIA RTX 20xx / GTX 16xx, RTX 30xx, RTX 40xx, or RTX 50xx GPU and a Linux host (`kernel >= 6.13`)? We would love your help testing!**
@@ -30,7 +30,7 @@ So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU
 
 **How to try it & report back:**
 0. *(Optional read-only preflight)* Run `bash scripts/probe-gpu.sh` as a normal user (see [`docs/GPU_PREFLIGHT.md`](docs/GPU_PREFLIGHT.md)) to verify your kernel floor, PCI IDs, IOMMU group count, and BAR sizes without unbinding drivers.
-1. Grab the prebuilt DKMS bundle from **[Release `v0.9.1`](https://github.com/luke/open-iov-rs/releases/tag/v0.9.1)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
+1. Grab the prebuilt DKMS bundle from **[Release `v0.10.0`](https://github.com/luke/open-iov-rs/releases/tag/v0.10.0)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
 2. Load, create a slice, boot a guest (`570.144` / `621.47` Linux or `572.83` Windows — on Windows 11 24H2/26H2 disable HAGS via `HwSchMode=1` and reboot before installing `572.83`; see [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md)), and unload using `./scripts/vgpu-rs-ctl.sh`.
 3. **[Open a GitHub Issue](https://github.com/luke/open-iov-rs/issues)** (whether it worked or hit an error!) with:
    - `lspci -nn | grep -i nvidia` and `uname -r`
@@ -199,7 +199,7 @@ See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/VERIFICATION_
 Releases ship multi-arch `vgpu_rs-<version>-<arch>-dkms.tar.gz`, `.deb`, and `.rpm` bundles (`x86_64` & `aarch64`) containing the Kbuild C sources plus the prebuilt, `panic-never`-verified `vgpu_rs_rust.o_shipped` object so Proxmox VE and Ubuntu (`>= 6.13`) rebuild `vgpu_rs.ko` automatically across kernel upgrades:
 
 ```bash
-VER="0.9.1"
+VER="0.10.0"
 ARCH="$(uname -m)"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/SHA256SUMS"
@@ -210,12 +210,12 @@ sudo dkms add -m vgpu_rs -v "${VER}"
 sudo dkms build -m vgpu_rs -v "${VER}"
 sudo dkms install -m vgpu_rs -v "${VER}"
 
-# Load on your target GPU (make sure your host display is NOT on this GPU before --unbind):
-sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh load <BDF> --unbind
-sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh status <BDF>
-sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh unload <BDF> --force
+# Load on one or more target GPUs (comma-separated BDFs up to 8 GPUs; make sure your host display is NOT on these GPUs before --unbind):
+sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh load <BDF[,BDF2,...]> --unbind
+sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh status
+sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh unload --force
 # Or via modprobe directly after unbinding nvidia/nouveau:
-# sudo modprobe vgpu_rs bdf=<BDF> hazard_ack=1 boot_gsp=1
+# sudo modprobe vgpu_rs bdf=<BDF[,BDF2,...]> hazard_ack=1 boot_gsp=1
 ```
 
 ### Option B: Build from Source & Manage with `vgpu-rs-ctl.sh`

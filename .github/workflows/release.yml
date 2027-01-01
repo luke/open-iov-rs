@@ -170,6 +170,13 @@ jobs:
           > **${BANNER_LABEL}** — \`vgpu_rs\` takes full control of a physical GPU and is not yet audited by an independent human security team. Do not rely on it to isolate untrusted tenants.
 
           ### Highlights in ${TAG}
+          - **Multi-PF Physical GPU Support — Up to 8 GPUs per Host (\`#109\`):**
+            - A single \`vgpu_rs.ko\` load can now claim **up to 8 physical NVIDIA GPUs simultaneously** via comma-separated \`bdf=0000:41:00.0,0000:42:00.0\` (100% backwards-compatible with single-GPU \`bdf=0000:41:00.0\`).
+            - Each physical GPU gets its own isolated \`FbHeap\`, \`mdev_parent\` / \`mdev_types[5]\` (\`vgpu_rs-512m\`..\`vgpu_rs-8g\`), BAR1 EPT slots, CE shadow channel quota, and per-PF DMA quarantine lists while sharing a single module-wide \`vgpu_rs_mdev\` driver and target-only \`vgpu_rs\` \`pci_driver\`.
+            - Strict canonical BDF list parsing with duplicate/overflow rejection, upfront single-PF enforcement for \`host_video=1\` and \`VGPU_FAULT_TEST\`, atomic readiness gating (\`vgpu_rs_init_ready()\`) + \`g_pf_lifecycle_lock\` hot-remove serialization, and clean reverse-order partial-init rollback.
+            - Extended \`scripts/vgpu-rs-ctl.sh\` with multi-BDF \`load\`, \`status\` / \`status --json\`, and full-set \`unload\` (scoping \`--force\` mdev removal strictly to \`/sys/bus/mdev/drivers/vgpu_rs_mdev/<uuid>/remove\`) + per-PF \`M3.1 teardown CLEAN\` verification.
+            - **Zero changes to \`core/\` or \`ffi/\`** (Verus/Kani TCB untouched: \`822\` Verus verified, \`132/132\` Kani \`TCB_SYMS\`, \`49/49\` harnesses).
+            - **Live verified:** Dual RTX 3090 simultaneous QMP hotplug & 64 MiB CUDA DMA across both PFs (\`0000:41:00.0,0000:42:00.0\`, \`48,128 MiB\` pooled, clean CE VRAM scrubs); plus bare-metal RTX 5090 Intel VT-d Scalable Mode multi-PF partial-init rollback (\`bdf=0000:02:00.0,0000:fe:00.0\`), full \`vgpu-rs-ctl.sh\` lifecycle, and 0 DMAR faults.
           - **Intel VT-d Scalable Mode Target-Only \`pci_driver\` Fix (\`#105\`, \`#107\`):**
             - Fixes \`DMAR: [DMA Read NO_PASID] ... [fault reason 0x59] SM: Present bit in PASID Table Entry is clear\` (\`insmod\` \`-EPROTO\`) on bare-metal Intel VT-d Scalable Mode hosts (\`intel_iommu=on iommu=pt\`) when taking over a GPU previously bound to \`vfio-pci\`.
             - Registers a target-only \`struct pci_driver\` (\`vgpu_rs\`, \`driver_managed_dma = false\`, \`suppress_bind_attrs = true\`, \`override_only = PCI_ID_F_VFIO_DRIVER_OVERRIDE\`) that restores \`pci_dma_configure()\` cleanly without ever auto-probing other NVIDIA GPUs, runs hardware teardown inside \`.remove()\`, conditionally restores prior \`driver_override\` on unload, and eliminates a \`device_lock\` hot-remove deadlock via \`pci_try_reset_function()\`.
@@ -214,12 +221,12 @@ jobs:
           sudo dkms build -m vgpu_rs -v "${VER}"
           sudo dkms install -m vgpu_rs -v "${VER}"
 
-          # Load on your target GPU (make sure your host display is NOT on this GPU before --unbind):
-          sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh load <BDF> --unbind
-          sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh status <BDF>
-          sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh unload <BDF> --force
+          # Load on one or more target GPUs (comma-separated BDFs up to 8 GPUs; make sure your host display is NOT on these GPUs before --unbind):
+          sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh load <BDF[,BDF2,...]> --unbind
+          sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh status
+          sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh unload --force
           # Or via modprobe directly after unbinding nvidia/nouveau:
-          # sudo modprobe vgpu_rs bdf=<BDF> hazard_ack=1 boot_gsp=1
+          # sudo modprobe vgpu_rs bdf=<BDF[,BDF2,...]> hazard_ack=1 boot_gsp=1
           \`\`\`
 
           *(Hosts with UEFI Secure Boot enabled must enroll a MOK key for DKMS signing or disable Secure Boot before loading \`vgpu_rs.ko\`.)*
