@@ -618,6 +618,7 @@ size_t  vgpu_guest_bar0_storage_size(void);
 int32_t vgpu_guest_bar0_init_profile(struct vgpu_guest_bar0 *storage, uint64_t fb_bytes, uint32_t profile_id);
 int32_t vgpu_guest_bar0_init_chip_v1(struct vgpu_guest_bar0 *storage, uint64_t fb_bytes, const struct vgpu_chip_info_v1 *chip);
 int32_t vgpu_guest_bar0_mark_gb202_halted(struct vgpu_guest_bar0 *g);
+int32_t vgpu_guest_bar0_set_ucode_fuses(struct vgpu_guest_bar0 *g, const uint32_t *gsp, const uint32_t *sec2);
 int32_t vgpu_guest_bar0_reset(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_read32(const struct vgpu_guest_bar0 *g, uint32_t off, uint64_t now_ns, uint32_t *out_val);
 int32_t vgpu_guest_bar0_write32(struct vgpu_guest_bar0 *g, uint32_t off, uint32_t val, struct vgpu_guest_trap_action *out_action);

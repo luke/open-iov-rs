@@ -533,6 +533,7 @@ struct vgpu_rs_mdev {
 	struct mutex pt_lock;
 	struct hlist_head pt_ht[4096];
 	struct hlist_head pt_dma_ht[1024];
+	struct hlist_head pt_page_ht[256]; /* O(1) 4 KiB VID guest_pa lookup for CE bloom disambiguation */
 	struct list_head pt_list;
 	struct list_head ce_pre_overlays; /* host-exclusive monotonic PT overlays during pre-sync (Astra R4 #8) */
 	u32 pt_node_count;
@@ -576,6 +577,10 @@ struct vgpu_rs_mdev {
 	u64 bar_pt_pages[128]; /* exact BAR1/2/3 VRAM PT pages (protected by va_tlb_lock) */
 	u32 bar_pt_cnt;
 	bool bar_pt_overflow;
+	u32 va_walk_pt_gen;
+	u64 va_walk_pt_pages[128]; /* exact VAS VRAM PT pages walked at va_walk_pt_gen (va_tlb_lock) */
+	u32 va_walk_pt_cnt;
+	bool va_walk_pt_overflow;
 	struct {
 		u64 pd3e;
 		u64 va_pg;
@@ -729,6 +734,7 @@ struct vgpu_vas_fast_entry {
 struct vgpu_pt_node {
 	struct hlist_node hnode;
 	struct hlist_node dma_hnode;
+	struct hlist_node page_hnode;
 	struct list_head lnode;
 	struct vgpu_pt_node *parent;
 	struct vgpu_meta_pin_entry *meta_pin; /* read-only 4 KiB VFIO pin when guest_sys */
@@ -839,6 +845,7 @@ void mdev_mark_pt_page_overlay_locked(struct vgpu_rs_mdev *m, u64 pg, u64 cl_mas
 void mdev_broadcast_dir_dirty_locked(struct vgpu_rs_mdev *m);
 void mdev_mark_pt_full_resync(struct vgpu_rs_mdev *m);
 void mdev_note_bar_pt_page(struct vgpu_rs_mdev *m, u64 pa);
+void mdev_note_va_walk_pt_page(struct vgpu_rs_mdev *m, u64 pa, u32 walk_gen);
 void mdev_reset_bar_pt_pages(struct vgpu_rs_mdev *m);
 bool mdev_propagate_child_dirty(struct vgpu_pt_node *node);
 const u64 *mdev_pt_find_cpu_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level);

@@ -80,6 +80,10 @@ static int gpc_clk_floor = -1;
 module_param(gpc_clk_floor, int, 0444);
 MODULE_PARM_DESC(gpc_clk_floor, "Discrete GPU minimum GPC clock floor: -1 auto VBIOS P0 max (default), 0 disabled, >0 explicit MHz");
 
+static int mem_clk_offset_mhz;
+module_param(mem_clk_offset_mhz, int, 0444);
+MODULE_PARM_DESC(mem_clk_offset_mhz, "Underclock-only memory clock offset in MHz on Turing/Ampere (TU10x/TU11x/GA10x) while loaded (-1000..0, default 0)");
+
 #define REG_PMC_BOOT_0_PROBE    0x00000000u
 #define REG_PMC_BOOT_42_PROBE   0x00000a00u
 #define VGPU_BAR0_ID_PROBE_LEN  0x00001000u
@@ -1812,6 +1816,183 @@ rollback_boost:
 	return 0;
 }
 
+/* NV2080_CTRL_CMD_CLK_{GET,SET}_DOMAINS_OFFSET (570.144 NVML ABI):
+ * 1544-byte params blob where offset 0x40 holds memory clock offset in kHz. */
+#define VGPU_CTRL_CLK_OFFSET_GET	0x20809030u
+#define VGPU_CTRL_CLK_OFFSET_SET	0x2080d031u
+#define VGPU_CLK_OFFSET_PARAMS_LEN	1544u
+#define VGPU_CLK_OFFSET_MEM_KHZ_OFF	0x40u
+
+static int vgpu_rs_mem_clk_offset_rpc(struct vgpu_rs_dev *d, u32 cmd,
+				      u8 *req, u8 *rsp, size_t total_len,
+				      size_t rsp_cap)
+{
+	size_t rlen = 0;
+	u32 rpc_res = 0, ctrl_st, rsp_params_len;
+	int rc;
+
+	memset(rsp, 0, rsp_cap);
+	put_unaligned_le32(d->host_client, req + 0u);
+	put_unaligned_le32(d->host_subdevice, req + 4u);
+	put_unaligned_le32(cmd, req + 8u);
+	put_unaligned_le32(0u, req + 12u);
+	put_unaligned_le32(VGPU_CLK_OFFSET_PARAMS_LEN, req + 16u);
+	put_unaligned_le32(0u, req + 20u);
+
+	rc = vgpu_rs_host_raw_rpc_flags(d, 76u /* RPC_FN_GSP_RM_CONTROL */,
+					req, total_len, 0u,
+					&rpc_res, rsp, rsp_cap, &rlen);
+	if (vgpu_rs_rpc_transport_fatal(rc)) {
+		pr_err("vgpu_rs: GSP transport failed during mem_clk_offset ctrl 0x%x (rc=%d) — aborting boot\n",
+		       cmd, rc);
+		return -ENODEV;
+	}
+	ctrl_st = (rlen >= 16u) ? get_unaligned_le32(rsp + 12u) : ~0u;
+	rsp_params_len = (rlen >= 20u) ? get_unaligned_le32(rsp + 16u) : 0u;
+	if (rc != VGPU_OK || rpc_res != 0u || rlen != total_len ||
+	    ctrl_st != 0u || rsp_params_len != VGPU_CLK_OFFSET_PARAMS_LEN) {
+		pr_err("vgpu_rs: mem_clk_offset ctrl 0x%x failed (rc=%d rpc=0x%x status=0x%x len=%zu params=%u)\n",
+		       cmd, rc, rpc_res, ctrl_st, rlen, rsp_params_len);
+		return -EIO;
+	}
+	return 0;
+}
+
+static void vgpu_rs_mem_clk_offset_release(struct vgpu_rs_dev *d)
+{
+	const size_t ctrl_hdr = 24u;
+	const size_t total_len = ctrl_hdr + VGPU_CLK_OFFSET_PARAMS_LEN;
+	const size_t rsp_cap = total_len + 4u;
+	u8 *req, *rsp;
+	int rc;
+
+	if (!d || !d->mem_clk_offset_applied)
+		return;
+	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_CONFIRMED ||
+	    !d->host_client || !d->host_subdevice ||
+	    !d->rpc_tx_buf || !d->rpc_rx_buf) {
+		pr_warn("vgpu_rs: skipping memory clock offset release (transport/RPC unavailable)\n");
+		return;
+	}
+
+	req = kvzalloc(total_len, GFP_KERNEL);
+	rsp = kvzalloc(rsp_cap, GFP_KERNEL);
+	if (!req || !rsp) {
+		kvfree(req);
+		kvfree(rsp);
+		pr_warn("vgpu_rs: memory clock offset release alloc failed\n");
+		return;
+	}
+
+	put_unaligned_le32(0xffu, req + ctrl_hdr + 0u);
+	put_unaligned_le32(0x3u, req + ctrl_hdr + 4u);
+	rc = vgpu_rs_mem_clk_offset_rpc(d, VGPU_CTRL_CLK_OFFSET_GET,
+					req, rsp, total_len, rsp_cap);
+	if (rc == 0) {
+		memcpy(req + ctrl_hdr, rsp + ctrl_hdr, VGPU_CLK_OFFSET_PARAMS_LEN);
+		put_unaligned_le32((u32)d->mem_clk_offset_saved_khz,
+				   req + ctrl_hdr + VGPU_CLK_OFFSET_MEM_KHZ_OFF);
+		rc = vgpu_rs_mem_clk_offset_rpc(d, VGPU_CTRL_CLK_OFFSET_SET,
+						req, rsp, total_len, rsp_cap);
+	}
+	if (rc == 0) {
+		d->mem_clk_offset_applied = false;
+		pr_info("vgpu_rs: restored memory clock offset to %d kHz\n",
+			d->mem_clk_offset_saved_khz);
+	} else {
+		pr_warn("vgpu_rs: failed to restore memory clock offset to %d kHz (rc=%d)\n",
+			d->mem_clk_offset_saved_khz, rc);
+	}
+	kvfree(req);
+	kvfree(rsp);
+}
+
+static int vgpu_rs_apply_mem_clk_offset(struct vgpu_rs_dev *d, int offset_mhz)
+{
+	const size_t ctrl_hdr = 24u;
+	const size_t total_len = ctrl_hdr + VGPU_CLK_OFFSET_PARAMS_LEN;
+	const size_t rsp_cap = total_len + 4u;
+	u8 *req, *rsp;
+	s32 applied_khz;
+	int rc;
+
+	if (offset_mhz == 0)
+		return 0;
+	if (offset_mhz < -1000 || offset_mhz > 0) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz=%d out of allowed underclock range -1000..0\n",
+		       offset_mhz);
+		return -EINVAL;
+	}
+	if (!d || (d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
+		   d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090)) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz is only supported on Turing/Ampere (TU10x/TU11x/GA10x) GPUs\n");
+		return -EOPNOTSUPP;
+	}
+	if (!d->host_client || !d->host_subdevice)
+		return -EINVAL;
+
+	req = kvzalloc(total_len, GFP_KERNEL);
+	rsp = kvzalloc(rsp_cap, GFP_KERNEL);
+	if (!req || !rsp) {
+		kvfree(req);
+		kvfree(rsp);
+		return -ENOMEM;
+	}
+
+	/* 1. Initial GET: fetch firmware-populated table and save baseline offset. */
+	put_unaligned_le32(0xffu, req + ctrl_hdr + 0u);
+	put_unaligned_le32(0x3u, req + ctrl_hdr + 4u);
+	rc = vgpu_rs_mem_clk_offset_rpc(d, VGPU_CTRL_CLK_OFFSET_GET,
+					req, rsp, total_len, rsp_cap);
+	if (rc)
+		goto out;
+	d->mem_clk_offset_saved_khz =
+		(s32)get_unaligned_le32(rsp + ctrl_hdr + VGPU_CLK_OFFSET_MEM_KHZ_OFF);
+
+	/* 2. SET: preserve firmware fields and patch only memory domain offset (kHz).
+	 *    Record the restoration obligation BEFORE submitting SET so any
+	 *    reply-framing or post-SET error still triggers rollback/teardown restore. */
+	memcpy(req + ctrl_hdr, rsp + ctrl_hdr, VGPU_CLK_OFFSET_PARAMS_LEN);
+	put_unaligned_le32((u32)(s32)(offset_mhz * 1000),
+			   req + ctrl_hdr + VGPU_CLK_OFFSET_MEM_KHZ_OFF);
+	d->mem_clk_offset_applied = true;
+	rc = vgpu_rs_mem_clk_offset_rpc(d, VGPU_CTRL_CLK_OFFSET_SET,
+					req, rsp, total_len, rsp_cap);
+	if (rc) {
+		if (rc != -ENODEV)
+			vgpu_rs_mem_clk_offset_release(d);
+		goto out;
+	}
+
+	/* 3. Verification GET: reinitialize query params cleanly so firmware must
+	 *    independently report the applied memory clock offset. */
+	memset(req + ctrl_hdr, 0, VGPU_CLK_OFFSET_PARAMS_LEN);
+	put_unaligned_le32(0xffu, req + ctrl_hdr + 0u);
+	put_unaligned_le32(0x3u, req + ctrl_hdr + 4u);
+	rc = vgpu_rs_mem_clk_offset_rpc(d, VGPU_CTRL_CLK_OFFSET_GET,
+					req, rsp, total_len, rsp_cap);
+	if (rc) {
+		if (rc != -ENODEV)
+			vgpu_rs_mem_clk_offset_release(d);
+		goto out;
+	}
+	applied_khz = (s32)get_unaligned_le32(rsp + ctrl_hdr + VGPU_CLK_OFFSET_MEM_KHZ_OFF);
+	if (applied_khz != (s32)(offset_mhz * 1000)) {
+		pr_err("vgpu_rs: mem_clk_offset verification mismatch (got %d kHz, expected %d kHz)\n",
+		       applied_khz, offset_mhz * 1000);
+		vgpu_rs_mem_clk_offset_release(d);
+		rc = -EIO;
+	} else {
+		pr_info("vgpu_rs: applied memory clock offset %d MHz (%d kHz)\n",
+			offset_mhz, applied_khz);
+	}
+
+out:
+	kvfree(req);
+	kvfree(rsp);
+	return rc == -ENODEV ? -EIO : rc;
+}
+
 static void vgpu_rs_discrete_gpc_floor_release(struct vgpu_rs_dev *d)
 {
 	bool floor_ok = true, boost_ok = true;
@@ -1889,6 +2070,7 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		return 0;
 
 	vgpu_rs_ce_scrub_exit(d);
+	vgpu_rs_mem_clk_offset_release(d);
 	vgpu_rs_discrete_gpc_floor_release(d);
 
 	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
@@ -2194,6 +2376,11 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	rc = vgpu_rs_discrete_gpc_floor_apply(d);
 	if (rc)
 		return rc;
+	if (mem_clk_offset_mhz != 0) {
+		rc = vgpu_rs_apply_mem_clk_offset(d, mem_clk_offset_mhz);
+		if (rc)
+			return rc;
+	}
 
 	d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
 	d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
@@ -3631,6 +3818,14 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	d->chip = cinfo;
 	d->chip_detected = true;
 
+	if (mem_clk_offset_mhz != 0 &&
+	    d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
+	    d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz=%d is only supported on Turing/Ampere (TU10x/TU11x/GA10x) GPUs\n",
+		       mem_clk_offset_mhz);
+		return -EOPNOTSUPP;
+	}
+
 	/* Only an accepted descriptor with ReBAR support temporarily disables PCI
 	 * memory decoding to expand BAR1; 0FB SoC GPUs stay enabled continuously. */
 	if (d->chip.supports_rebar_bar1) {
@@ -3878,6 +4073,16 @@ static int __init vgpu_rs_init(void)
 		pr_err("vgpu_rs: refusing load without hazard_ack=1 (pass bdf=0000:xx:xx.0 hazard_ack=1 boot_gsp=1 or use scripts/vgpu-rs-ctl.sh load <BDF>)\n");
 		return -EPERM;
 	}
+	if (mem_clk_offset_mhz < -1000 || mem_clk_offset_mhz > 0) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz=%d out of allowed underclock range -1000..0\n",
+		       mem_clk_offset_mhz);
+		return -EINVAL;
+	}
+	if (mem_clk_offset_mhz != 0 && !boot_gsp) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz=%d requires boot_gsp=1\n",
+		       mem_clk_offset_mhz);
+		return -EINVAL;
+	}
 	rc = parse_bdf(bdf, &dom, &bus, &dev, &fn);
 	if (rc) {
 		pr_err("vgpu_rs: invalid bdf='%s'\n", bdf);
@@ -3929,6 +4134,16 @@ static int __init vgpu_rs_init(void)
 	if (d->pdev->bus && d->pdev->bus->self)
 		d->bridge = pci_dev_get(d->pdev->bus->self);
 
+	if (mem_clk_offset_mhz != 0 && d->pdev->device == 0x2e12) {
+		pr_err("vgpu_rs: mem_clk_offset_mhz=%d is unsupported on GB20B (%s)\n",
+		       mem_clk_offset_mhz, pci_name(d->pdev));
+		pci_dev_put(d->sibling);
+		pci_dev_put(d->bridge);
+		pci_dev_put(d->pdev);
+		kfree(d);
+		vgpu_rs_mdev_compat_exit();
+		return -EOPNOTSUPP;
+	}
 	/* On GB20B (DGX Spark 0x2e12), resuming an already RPM_SUSPENDED Tegra
 	 * PCIe root port or GPU hangs MMIO. Discrete GPUs resume cleanly below. */
 	if (d->pdev->device == 0x2e12 &&

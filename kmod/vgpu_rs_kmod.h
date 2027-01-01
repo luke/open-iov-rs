@@ -281,6 +281,8 @@ struct vgpu_rs_dev {
 	u32 gpc_floor_subdev;
 	u32 gpc_boost_client;
 	u32 gpc_boost_subdev;
+	bool mem_clk_offset_applied;
+	s32 mem_clk_offset_saved_khz;
 
 	/* Per-boot cryptographic 128-bit SipHash-2-4 key for VAS & BAR1 PT caches */
 	u64 pt_hash_key[2];

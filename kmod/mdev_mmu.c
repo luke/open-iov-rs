@@ -188,6 +188,10 @@ struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 	node->hdma_max = 0ULL;
 	hlist_add_head(&node->hnode, &m->pt_ht[bkt]);
 	hlist_add_head(&node->dma_hnode, &m->pt_dma_ht[mdev_pt_dma_hash((u64)dma, level & 0x7fu)]);
+	INIT_HLIST_NODE(&node->page_hnode);
+	if (!guest_sys && (guest_pa & 1ULL) == 0ULL)
+		hlist_add_head(&node->page_hnode,
+			       &m->pt_page_ht[(u32)((guest_pa >> 12) & 255ULL)]);
 	list_add_tail(&node->lnode, &m->pt_list);
 	m->pt_node_count++;
 	if (guest_sys) {
@@ -273,6 +277,34 @@ void mdev_note_bar_pt_page(struct vgpu_rs_mdev *m, u64 pa)
 	spin_unlock_irqrestore(&m->va_tlb_lock, flags);
 }
 
+void mdev_note_va_walk_pt_page(struct vgpu_rs_mdev *m, u64 pa, u32 walk_gen)
+{
+	unsigned long flags;
+	u64 pg = pa & ~0xfffULL;
+	u32 cur_gen, i;
+
+	spin_lock_irqsave(&m->va_tlb_lock, flags);
+	cur_gen = (u32)atomic_read(&m->va_tlb_gen);
+	if (m->va_walk_pt_gen != cur_gen) {
+		m->va_walk_pt_gen = cur_gen;
+		m->va_walk_pt_cnt = 0u;
+		m->va_walk_pt_overflow = false;
+	}
+	if (walk_gen == cur_gen && !m->va_walk_pt_overflow) {
+		for (i = 0; i < m->va_walk_pt_cnt; i++) {
+			if (m->va_walk_pt_pages[i] == pg) {
+				spin_unlock_irqrestore(&m->va_tlb_lock, flags);
+				return;
+			}
+		}
+		if (m->va_walk_pt_cnt < ARRAY_SIZE(m->va_walk_pt_pages))
+			m->va_walk_pt_pages[m->va_walk_pt_cnt++] = pg;
+		else
+			m->va_walk_pt_overflow = true;
+	}
+	spin_unlock_irqrestore(&m->va_tlb_lock, flags);
+}
+
 void mdev_reset_bar_pt_pages(struct vgpu_rs_mdev *m)
 {
 	unsigned long flags;
@@ -280,6 +312,9 @@ void mdev_reset_bar_pt_pages(struct vgpu_rs_mdev *m)
 	spin_lock_irqsave(&m->va_tlb_lock, flags);
 	m->bar_pt_cnt = 0u;
 	m->bar_pt_overflow = false;
+	m->va_walk_pt_gen = 0u;
+	m->va_walk_pt_cnt = 0u;
+	m->va_walk_pt_overflow = false;
 	spin_unlock_irqrestore(&m->va_tlb_lock, flags);
 }
 
@@ -2853,6 +2888,7 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			int rrc;
 			if (!pdb_sys) {
 				set_bit((unsigned long)((pdb_pa >> 12) & 0xffffULL), m->pt_page_bloom);
+				mdev_note_va_walk_pt_page(m, pdb_pa, gen);
 				smp_mb();
 			}
 			rrc = mdev_guest_mem_rw(m, pdb_pa, pdb_sys, g_pd3, root_bytes, false);
@@ -3223,6 +3259,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 struct vgpu_gmmu_walk_cb_ctx {
 	struct vgpu_rs_mdev *m;
 	unsigned long *bloom;
+	u32 walk_gen;
 	int read_err; /* non-zero if any PT read failed with I/O error (Astra R4 #3) */
 };
 
@@ -3239,6 +3276,8 @@ static int32_t mdev_gmmu_walk_read_cb(void *ctx, uint64_t pa, uint32_t is_sys,
 		set_bit((unsigned long)((pa >> 12) & 0xffffULL), wc->bloom);
 		if (wc->bloom == wc->m->bar_pt_bloom)
 			mdev_note_bar_pt_page(wc->m, pa);
+		else if (wc->bloom == wc->m->pt_page_bloom)
+			mdev_note_va_walk_pt_page(wc->m, pa, wc->walk_gen);
 		smp_mb();
 	}
 	rc = mdev_guest_mem_rw(wc->m, pa, is_sys != 0u, dst, len, false);
@@ -3257,7 +3296,7 @@ int mdev_gmmu_v2_walk_once_ex(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
 	u32 tlb_idx = (u32)(((va_pg >> 12) ^ (va_pg >> 20) ^ (pd3e >> 12)) & 255ULL);
 	unsigned long tflags;
 	struct vgpu_walk_result wres;
-	struct vgpu_gmmu_walk_cb_ctx wctx = { .m = m, .bloom = bloom, .read_err = 0 };
+	struct vgpu_gmmu_walk_cb_ctx wctx = { .m = m, .bloom = bloom, .walk_gen = gen, .read_err = 0 };
 
 	*out_gen_changed = false;
 	if (out_msg_kind)
