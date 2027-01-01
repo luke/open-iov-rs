@@ -1804,8 +1804,14 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 			mutex_unlock(&m->chan_lock);
 			return false;
 		}
+		if (st == VGPU_REL_STATE_SCRUBBED && m->slice_evicted) {
+			/* Already fully quiesced, unpinned, and physically scrubbed
+			 * during VRAM eviction (#99); never re-quarantine Scrubbed. */
+			mutex_unlock(&m->chan_lock);
+			return true;
+		}
 		if (st == VGPU_REL_STATE_SYS_UNPINNED) {
-			if (restart_session &&
+			if (restart_session && !m->slice_evicted &&
 			    vgpu_release_can_restart_same_owner(m->rel_fsm) == 1u) {
 				(void)mdev_release_init_vm(m);
 			}
@@ -1867,7 +1873,7 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 			m->teardown_quarantined = true;
 	}
 	mdev_unpin_all_locked(m);
-	if (restart_session && !m->teardown_quarantined && m->rel_fsm &&
+	if (restart_session && !m->teardown_quarantined && !m->slice_evicted && m->rel_fsm &&
 	    vgpu_release_can_restart_same_owner(m->rel_fsm) == 1u) {
 		(void)mdev_release_init_vm(m);
 	}
@@ -1885,11 +1891,13 @@ bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m)
 
 	mutex_lock(&m->chan_lock);
 	m->gb10b_carveout_seen = false;
-	if (!m->teardown_quarantined && !READ_ONCE(m->parent->pf_fatal_reset) &&
+	if (!m->teardown_quarantined && !m->slice_evicted &&
+	    !READ_ONCE(m->parent->pf_fatal_reset) &&
 	    m->rel_fsm && vgpu_release_can_restart_same_owner(m->rel_fsm) == 1u) {
 		(void)mdev_release_init_vm(m);
 	}
-	reopened = !m->teardown_quarantined && !READ_ONCE(m->parent->pf_fatal_reset) &&
+	reopened = !m->teardown_quarantined && !m->slice_evicted &&
+		   !READ_ONCE(m->parent->pf_fatal_reset) &&
 		   (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
 	mutex_unlock(&m->chan_lock);
 	return reopened;
@@ -1941,26 +1949,32 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 {
 	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
 	struct vgpu_rs_dev *d = m->parent;
+	bool evicted_open = false;
 
+	mutex_lock(&m->evict_lock);
 	mutex_lock(&m->chan_lock);
-	WRITE_ONCE(m->rescan_work_stop, false);
-	if (m->teardown_quarantined ||
+	if (m->teardown_quarantined || m->removing ||
 	    !d || READ_ONCE(d->pf_fatal_reset) ||
 	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING ||
 	    (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u)) {
 		mutex_unlock(&m->chan_lock);
+		mutex_unlock(&m->evict_lock);
 		return -EIO;
 	}
 	if (m->rel_fsm) {
 		u32 st = vgpu_release_state(m->rel_fsm);
-		if (st == VGPU_REL_STATE_SYS_UNPINNED &&
-		    vgpu_release_can_restart_same_owner(m->rel_fsm) == 1u) {
+		if (st == VGPU_REL_STATE_SCRUBBED && m->slice_evicted) {
+			evicted_open = true;
+		} else if (st == VGPU_REL_STATE_SYS_UNPINNED && !m->slice_evicted &&
+			   vgpu_release_can_restart_same_owner(m->rel_fsm) == 1u) {
 			(void)mdev_release_init_vm(m);
 		} else if (st != VGPU_REL_STATE_ACTIVE) {
 			mutex_unlock(&m->chan_lock);
+			mutex_unlock(&m->evict_lock);
 			return -EBUSY;
 		}
 	}
+	WRITE_ONCE(m->rescan_work_stop, evicted_open);
 	mutex_unlock(&m->chan_lock);
 
 	if (atomic_inc_return(&m->open_count) == 1) {
@@ -1988,7 +2002,7 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		m->xp_cya1_init = false;
 		atomic_set(&m->doorbell_seen, 0);
 		spin_lock_irqsave(&m->bar_root_lock, flags);
-		m->bar1_revoked = false;
+		m->bar1_revoked = evicted_open;
 		m->bar1_pd3e = 0;
 		m->bar1_pd3e_from_base = false;
 		m->bar2_pd3e = 0;
@@ -1997,21 +2011,39 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		spin_unlock_irqrestore(&m->bar_root_lock, flags);
 		spin_lock_irqsave(&m->bar1_sync_lock, flags);
 		(void)vgpu_bar1_sync_init(&m->bar1_sync);
-		(void)vgpu_bar1_sync_mark_dirty(&m->bar1_sync);
+		if (evicted_open)
+			(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, 1u);
+		else
+			(void)vgpu_bar1_sync_mark_dirty(&m->bar1_sync);
 		spin_unlock_irqrestore(&m->bar1_sync_lock, flags);
 		m->rpc_count = 0;
+		{
+			unsigned long pflags;
+			spin_lock_irqsave(&m->evict_wq.lock, pflags);
+			m->gsp_pause_req = evicted_open;
+			if (evicted_open)
+				m->gsp_pause_req_seq++;
+			m->gsp_paused = false;
+			spin_unlock_irqrestore(&m->evict_wq.lock, pflags);
+		}
 		m->gsp_thread = kthread_run(vgpu_rs_gsp_thread, m,
 					    "vgpu_rs_vm%u", m->vm_id);
 		if (IS_ERR(m->gsp_thread)) {
 			int rc = PTR_ERR(m->gsp_thread);
 			m->gsp_thread = NULL;
 			atomic_dec(&m->open_count);
+			mutex_unlock(&m->evict_lock);
 			return rc;
 		}
-		pr_info("vgpu_rs[vm%u]: VFIO open (slice=[0x%llx..0x%llx) %llu MiB)\n",
-			m->vm_id, m->slice.base, m->slice.base + m->slice.size,
-			m->slice.size >> 20);
+		if (evicted_open)
+			pr_info("vgpu_rs[vm%u]: VFIO open (EVICTED, %llu MiB slice released)\n",
+				m->vm_id, m->evicted_vram_bytes >> 20);
+		else
+			pr_info("vgpu_rs[vm%u]: VFIO open (slice=[0x%llx..0x%llx) %llu MiB)\n",
+				m->vm_id, m->slice.base, m->slice.base + m->slice.size,
+				m->slice.size >> 20);
 	}
+	mutex_unlock(&m->evict_lock);
 	return 0;
 }
 
@@ -2837,11 +2869,16 @@ static int vgpu_ioeventfd_handler(void *opaque, void *unused)
 	if (e->bar0_off == 0x00110c00u && m->bar0_model) {
 		struct vgpu_guest_trap_action act;
 		unsigned long flags;
+		bool blocked;
 
 		memset(&act, 0, sizeof(act));
 		spin_lock_irqsave(&m->bar0_lock, flags);
-		vgpu_guest_bar0_write32(m->bar0_model, e->bar0_off, e->data, &act);
+		blocked = READ_ONCE(m->slice_evicted) || READ_ONCE(m->evict_in_progress);
+		if (!blocked)
+			vgpu_guest_bar0_write32(m->bar0_model, e->bar0_off, e->data, &act);
 		spin_unlock_irqrestore(&m->bar0_lock, flags);
+		if (blocked)
+			return 0;
 		if (act.kind == VGPU_TRAP_GSP_QUEUE_KICK) {
 			atomic64_set(&m->last_activity_ns, ktime_get_ns());
 			atomic_set(&m->gsp_kick, 1);
@@ -2993,16 +3030,22 @@ static void mdev_ioeventfd_cleanup(struct vgpu_rs_mdev *m)
 static void vgpu_vfio_close(struct vfio_device *vdev)
 {
 	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
+	bool closed = false;
 
+	mutex_lock(&m->evict_lock);
 	if (atomic_dec_and_test(&m->open_count)) {
+		closed = true;
 		mdev_ioeventfd_cleanup(m);
 		mutex_lock(&m->chan_lock);
 		WRITE_ONCE(m->rescan_work_stop, true);
 		mutex_unlock(&m->chan_lock);
 		cancel_work_sync(&m->shadow_rescan_work);
 		if (m->gsp_thread) {
+			/* kthread_stop() sets KTHREAD_SHOULD_STOP and wakes the worker
+			 * safely even while parked on m->gsp_wq (#99 Astra R2 #1). */
 			kthread_stop(m->gsp_thread);
 			m->gsp_thread = NULL;
+			WRITE_ONCE(m->gsp_paused, false);
 		}
 		if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_FORCE_QUARANTINE_CLOSE) ||
 		    vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_ROOT_FREE_FAIL) ||
@@ -3015,7 +3058,6 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 			mutex_unlock(&m->chan_lock);
 		}
 		mdev_quiesce_and_unpin(m, false);
-		mdev_finalize_quarantined_close(m);
 		mdev_clear_irqs(m);
 		WRITE_ONCE(m->queue_linked, false);
 		atomic_set(&m->doorbell_seen, 0);
@@ -3023,6 +3065,14 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 		kfree(m->q_ptes);
 		m->q_ptes = NULL;
 		m->q_pte_count = 0;
+	}
+	/* Release evict_lock BEFORE mdev_finalize_quarantined_close() because PF
+	 * emergency reset takes device_lock(&d->pdev->dev) while vgpu_rs_remove()
+	 * holds device_lock -> vgpu_mdev_remove() -> evict_lock (#99 Auditor #2). */
+	mutex_unlock(&m->evict_lock);
+
+	if (closed) {
+		mdev_finalize_quarantined_close(m);
 		{
 			u64 db_p50_us = 0, db_p99_us = 0, db_max_us = 0;
 			vgpu_db_lat_percentiles_us(&m->prof_db_lat, &db_p50_us, &db_p99_us, &db_max_us);
@@ -3333,7 +3383,25 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 	if (cmd == VFIO_DEVICE_RESET) {
 		unsigned long flags;
 		u64 reset_gen;
+		long ret = 0;
 
+		mutex_lock(&m->evict_lock);
+		if (READ_ONCE(m->slice_evicted)) {
+			bool quarantined;
+
+			spin_lock_irqsave(&m->bar0_lock, flags);
+			vgpu_guest_bar0_reset(m->bar0_model);
+			m->pending_gb202_cot = false;
+			WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
+			spin_unlock_irqrestore(&m->bar0_lock, flags);
+			mutex_lock(&m->chan_lock);
+			quarantined = m->teardown_quarantined ||
+				      (m->rel_fsm &&
+				       vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_QUARANTINED);
+			mutex_unlock(&m->chan_lock);
+			mutex_unlock(&m->evict_lock);
+			return quarantined ? -EIO : 0;
+		}
 		spin_lock_irqsave(&m->bar0_lock, flags);
 		vgpu_guest_bar0_reset(m->bar0_model);
 		m->pending_gb202_cot = false;
@@ -3362,19 +3430,24 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 			ok_gen = m->reset_ok_gen;
 			quarantined = m->reset_quarantined;
 			spin_unlock_irqrestore(&m->bar0_lock, flags);
-			if (done_gen >= reset_gen)
-				return (ok_gen >= reset_gen) ? 0 : -EIO;
-			if (quarantined)
-				return -EIO;
-			mutex_lock(&m->chan_lock);
-			quarantined = m->teardown_quarantined ||
-				      (m->rel_fsm &&
-				       vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_QUARANTINED);
-			mutex_unlock(&m->chan_lock);
-			if (quarantined)
-				return -EIO;
-			return timed_out ? -ETIMEDOUT : 0;
+			if (done_gen >= reset_gen) {
+				ret = (ok_gen >= reset_gen) ? 0 : -EIO;
+			} else if (quarantined) {
+				ret = -EIO;
+			} else {
+				mutex_lock(&m->chan_lock);
+				quarantined = m->teardown_quarantined ||
+					      (m->rel_fsm &&
+					       vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_QUARANTINED);
+				mutex_unlock(&m->chan_lock);
+				if (quarantined)
+					ret = -EIO;
+				else
+					ret = timed_out ? -ETIMEDOUT : 0;
+			}
 		}
+		mutex_unlock(&m->evict_lock);
+		return ret;
 	}
 	if (cmd == VFIO_DEVICE_GET_REGION_INFO) {
 		struct vfio_region_info info;
@@ -3498,6 +3571,11 @@ static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 			if (atomic_dec_and_test(&snap[i]->drain_readers))
 				wake_up_all(&d->drain_readers_wq);
 		}
+		/* Drain any in-flight physical CE or PRAMIN VRAM scrub (evict, remove,
+		 * or resume rollback) BEFORE PF PCIe reset (#99 Astra R2 #4). */
+		mutex_lock(&d->scrub_tx_lock);
+		vgpu_rs_ce_scrub_mark_stopped(d);
+		mutex_unlock(&d->scrub_tx_lock);
 		return vgpu_rs_pf_emergency_stop_and_reset(d, all_drained);
 	}
 }
@@ -4461,7 +4539,7 @@ static unsigned int vgpu_mdev_get_available(struct mdev_type *mtype)
 		return 0;
 	mutex_lock(&d->mdev_lock);
 	list_for_each_entry(m, &d->mdev_list, list) {
-		if (m->type_desc == td)
+		if (m->type_desc == td && !READ_ONCE(m->slice_evicted))
 			active_type++;
 	}
 	used_vm_ids = (u32)bitmap_weight(&d->vm_id_bitmap, VGPU_MDEV_MAX_VMS);
@@ -4572,6 +4650,17 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	mutex_init(&m->unmap_lock);
 	mutex_init(&m->chan_lock);
 	init_rwsem(&m->inst_wr_sem);
+	mutex_init(&m->evict_lock);
+	init_waitqueue_head(&m->evict_wq);
+	m->slice_evicted = false;
+	m->evict_in_progress = false;
+	m->removing = false;
+	m->gsp_pause_req = false;
+	m->gsp_paused = false;
+	m->gsp_pause_req_seq = 0ULL;
+	m->gsp_pause_ack_seq = 0ULL;
+	m->evicted_vram_bytes = 0ULL;
+	m->has_ad10x_fuses = false;
 	mutex_init(&m->pin_lock);
 	mutex_init(&m->pt_lock);
 	mutex_init(&m->map_lock);
@@ -4749,6 +4838,9 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 			rc = -EIO;
 			goto err_slice;
 		}
+		m->has_ad10x_fuses = true;
+		memcpy(m->ad10x_gsp_fuses, ad10x_gsp_fuses, sizeof(m->ad10x_gsp_fuses));
+		memcpy(m->ad10x_sec2_fuses, ad10x_sec2_fuses, sizeof(m->ad10x_sec2_fuses));
 	}
 
 	mdev_init_pci_cfg(m);
@@ -4807,6 +4899,542 @@ err_put:
 	return rc;
 }
 
+/* -------------------------------------------------------------------------
+ * Per-mdev VRAM slice eviction & relocatable resume (#99)
+ * ------------------------------------------------------------------------- */
+
+static const char *mdev_vram_state_str_locked(struct vgpu_rs_mdev *m)
+{
+	lockdep_assert_held(&m->chan_lock);
+
+	if (!m || !m->parent)
+		return "unknown";
+	if (m->teardown_quarantined ||
+	    (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u))
+		return "quarantined";
+	if (dev_is_zero_fb(m->parent))
+		return "zero_fb";
+	if (READ_ONCE(m->slice_evicted))
+		return "evicted";
+	return "active";
+}
+
+/* Helper: serialize FbHeap release + physical CE/PRAMIN scrub + scrub_done
+ * under PF-level d->scrub_tx_lock so concurrent evict/remove/rollback callers
+ * never exhaust MAX_SCRUB_OPS (8) and never race PF reset (#99 Astra R2 #4/#5).
+ * Returns 0 iff release_slice, scrub_begin, scrub_submit, physical scrub, AND
+ * scrub_done ALL succeeded with PF still running. */
+static int mdev_release_and_scrub_slice(struct vgpu_rs_dev *d,
+					u32 vm_id, u64 gen,
+					struct vgpu_slice_handle *sl,
+					bool allow_scrub,
+					ktime_t *out_t0)
+{
+	struct vgpu_scrub_ticket t;
+	uint64_t fence = 0;
+	int32_t rel_rc, done_rc = VGPU_ERR_PRI;
+	bool scrub_started = false;
+	bool pf_ok;
+	u32 first_blk = (u32)(sl->base >> 21);
+	u32 blk_cnt = (u32)(sl->size >> 21);
+	int zrc = -EIO;
+
+	mutex_lock(&d->scrub_tx_lock);
+	if (out_t0)
+		*out_t0 = ktime_get();
+
+	pf_ok = !READ_ONCE(d->pf_fatal_reset) &&
+		READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
+
+	mutex_lock(&d->heap_lock);
+	rel_rc = vgpu_fbheap_release_slice(d->fbheap, sl, (allow_scrub && pf_ok) ? 1 : 0);
+	if (rel_rc == VGPU_OK && allow_scrub && pf_ok &&
+	    vgpu_fbheap_scrub_begin(d->fbheap, first_blk, blk_cnt, &t) == VGPU_OK &&
+	    vgpu_fbheap_scrub_submit(d->fbheap, &t, &fence) == VGPU_OK)
+		scrub_started = true;
+	mutex_unlock(&d->heap_lock);
+
+	if (scrub_started) {
+		zrc = vgpu_rs_phys_vram_zero(d, sl->base, sl->size);
+		if (zrc == 0 &&
+		    vgpu_fault_consume(vm_id, gen, VGPU_FAULT_SCRUB_READBACK_FAIL))
+			zrc = -EIO;
+		pf_ok = !READ_ONCE(d->pf_fatal_reset) &&
+			READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
+		if (!pf_ok && zrc == 0)
+			zrc = -ESHUTDOWN;
+		mutex_lock(&d->heap_lock);
+		done_rc = vgpu_fbheap_scrub_done(d->fbheap, &t, fence,
+						 zrc == 0 ? 1 : 0,
+						 zrc == 0 ? 1 : 0);
+		mutex_unlock(&d->heap_lock);
+	}
+	mutex_unlock(&d->scrub_tx_lock);
+
+	if (rel_rc != VGPU_OK || !scrub_started || zrc != 0 || done_rc != VGPU_OK)
+		return (zrc != 0) ? zrc : -EIO;
+	return 0;
+}
+
+static void mdev_gsp_unpark(struct vgpu_rs_mdev *m)
+{
+	unsigned long pflags;
+
+	spin_lock_irqsave(&m->evict_wq.lock, pflags);
+	m->gsp_pause_req = false;
+	spin_unlock_irqrestore(&m->evict_wq.lock, pflags);
+	wake_up_all(&m->gsp_wq);
+}
+
+/* Quiesce, unpin, physically scrub, and release this mdev's VRAM slice back
+ * into Verus FbHeap (FreeClean) while keeping the mdev alive (#99). */
+static int mdev_evict_vram_slice(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rs_dev *d = m ? m->parent : NULL;
+	struct vgpu_slice_handle old_slice;
+	bool clean_ok;
+	u64 old_gen;
+	unsigned long flags;
+	ktime_t t0 = 0;
+	int zrc = -EIO;
+	int ret = 0;
+
+	if (!m || !d)
+		return -ENODEV;
+	if (dev_is_zero_fb(d))
+		return -EOPNOTSUPP;
+
+	mutex_lock(&m->evict_lock);
+	if (m->removing) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+		ret = -ESHUTDOWN;
+		goto out_unlock;
+	}
+
+	mutex_lock(&m->chan_lock);
+	if (m->teardown_quarantined ||
+	    (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u)) {
+		mutex_unlock(&m->chan_lock);
+		ret = -EIO;
+		goto out_unlock;
+	}
+	if (m->slice_evicted && !m->slice_valid) {
+		mutex_unlock(&m->chan_lock);
+		ret = 0;
+		goto out_unlock;
+	}
+	if (!m->slice_valid || !m->slice.size || !d->fbheap) {
+		mutex_unlock(&m->chan_lock);
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	old_slice = m->slice;
+	old_gen = m->generation;
+	mutex_unlock(&m->chan_lock);
+
+	/* 1. Cooperatively park gsp_thread (if VFIO open) BEFORE activating the
+	 *    destructive MMIO gate so a park timeout (-EBUSY) drops zero guest
+	 *    writes (#99 Astra R3 #5), using a sequence-checked handshake under
+	 *    evict_wq.lock to prevent Dekker/stale gsp_paused races (#99 Auditor #1). */
+	if (m->gsp_thread) {
+		u64 target_seq;
+		unsigned long pflags;
+
+		spin_lock_irqsave(&m->evict_wq.lock, pflags);
+		m->gsp_pause_req = true;
+		target_seq = ++m->gsp_pause_req_seq;
+		spin_unlock_irqrestore(&m->evict_wq.lock, pflags);
+		wake_up_all(&m->gsp_wq);
+		if (!wait_event_timeout(m->evict_wq,
+					READ_ONCE(m->gsp_paused) &&
+					READ_ONCE(m->gsp_pause_ack_seq) == target_seq,
+					msecs_to_jiffies(5000))) {
+			mdev_gsp_unpark(m);
+			pr_warn("vgpu_rs[vm%u]: evict timed out parking GSP thread\n", m->vm_id);
+			ret = -EBUSY;
+			goto out_unlock;
+		}
+	}
+
+	/* Now that gsp_thread is confirmed parked, block new BAR0 boot/reset/PRAMIN
+	 * writes under bar0_lock during eviction (#99 Astra R2 #6/#7, R3 #5). */
+	spin_lock_irqsave(&m->bar0_lock, flags);
+	WRITE_ONCE(m->evict_in_progress, true);
+	spin_unlock_irqrestore(&m->bar0_lock, flags);
+
+	/* 2. Stop shadow rescan work, then serialize against concurrent VFIO DMA
+	 *    unmap (evict_lock -> unmap_lock -> chan_lock) across root teardown,
+	 *    unpin, BAR1 revoke, and slice detachment (#99 Astra R2 #2). */
+	mutex_lock(&m->chan_lock);
+	WRITE_ONCE(m->rescan_work_stop, true);
+	mutex_unlock(&m->chan_lock);
+	cancel_work_sync(&m->shadow_rescan_work);
+
+	mutex_lock(&m->unmap_lock);
+	clean_ok = mdev_quiesce_and_unpin(m, false);
+	if (!clean_ok) {
+		mutex_unlock(&m->unmap_lock);
+		spin_lock_irqsave(&m->bar0_lock, flags);
+		WRITE_ONCE(m->evict_in_progress, false);
+		m->reset_quarantined = true;
+		WRITE_ONCE(m->reset_done_gen, m->reset_req_gen);
+		spin_unlock_irqrestore(&m->bar0_lock, flags);
+		wake_up_all(&m->reset_wq);
+		mdev_gsp_unpark(m);
+		ret = -EIO;
+		goto out_unlock;
+	}
+
+	/* Defensively purge any stale handles/tokens for old_gen even if no root clients existed. */
+	mutex_lock(&m->map_lock);
+	if (m->hmap)
+		vgpu_handlemap_purge_owner(m->hmap, m->vm_id, old_gen);
+	if (m->tmap)
+		vgpu_tokenmap_purge_owner(m->tmap, m->vm_id, old_gen);
+	mutex_unlock(&m->map_lock);
+
+	/* 3. Drain every in-flight mdev_guest_mem_rw_gen PRAMIN/BAR1/BAR3 access
+	 *    (down_write inst_wr_sem) and invalidate m->slice BEFORE clearing BAR1
+	 *    roots and releasing/scrubbing old_slice (#99 Astra R2 #3, Auditor #3).
+	 *    Note: mdev_quiesce_and_unpin() already cleared hardware BAR1 PD0 and
+	 *    flushed the physical MMU inside chan_lock -> pt_lock -> pin_lock, so
+	 *    no second unlocked hardware revoke is needed (#99 Astra R3 #3). */
+	mutex_lock(&m->chan_lock);
+	down_write(&m->inst_wr_sem);
+	WRITE_ONCE(m->session_gen, m->session_gen + 1ULL);
+	WRITE_ONCE(m->slice_valid, false);
+	memset(&m->slice, 0, sizeof(m->slice));
+	up_write(&m->inst_wr_sem);
+
+	memset(m->tsgs, 0, sizeof(m->tsgs));
+	m->gb10b_carveout_seen = false;
+	m->emul_golden_hc = 0;
+	m->emul_golden_ho = 0;
+	m->split_rem = 0;
+	atomic_set(&m->doorbell_seen, 0);
+
+	spin_lock_irqsave(&m->bar_root_lock, flags);
+	m->bar1_revoked = true;
+	m->bar1_pd3e = 0;
+	m->bar1_pd3e_from_base = false;
+	m->bar2_pd3e = 0;
+	m->bar_root_epoch++;
+	atomic_inc(&m->bar_tlb_gen);
+	spin_unlock_irqrestore(&m->bar_root_lock, flags);
+
+	spin_lock_irqsave(&m->bar1_sync_lock, flags);
+	(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, 1u);
+	spin_unlock_irqrestore(&m->bar1_sync_lock, flags);
+	mutex_unlock(&m->chan_lock);
+
+	WRITE_ONCE(m->queue_linked, false);
+	kfree(m->q_ptes);
+	m->q_ptes = NULL;
+	m->q_pte_count = 0;
+	mutex_unlock(&m->unmap_lock);
+
+	/* Reconcile any pending guest reset (Booter Unload) captured before parking
+	 * so it neither times out nor fires against the resumed slice (#99 Astra R2 #6). */
+	spin_lock_irqsave(&m->bar0_lock, flags);
+	m->xp_cya1_init = false;
+	vgpu_guest_bar0_reset(m->bar0_model);
+	m->pending_gb202_cot = false;
+	WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
+	if (m->reset_req_gen > m->reset_done_gen) {
+		WRITE_ONCE(m->reset_ok_gen, m->reset_req_gen);
+		WRITE_ONCE(m->reset_done_gen, m->reset_req_gen);
+	}
+	spin_unlock_irqrestore(&m->bar0_lock, flags);
+	wake_up_all(&m->reset_wq);
+
+	/* 4. Release old_slice from FbHeap, physically CE-scrub + readback-verify,
+	 *    and mark FreeClean under PF-level d->scrub_tx_lock (#99 Astra R2 #4/#5). */
+	zrc = mdev_release_and_scrub_slice(d, m->vm_id, old_gen, &old_slice, true, &t0);
+
+	/* 5. Advance ReleaseMachine SysUnpinned -> Scrubbed (or Quarantined on scrub failure). */
+	mutex_lock(&m->chan_lock);
+	if (m->rel_fsm) {
+		if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_SCRUB,
+				      (zrc == 0) ? 1u : 0u) != VGPU_OK)
+			m->teardown_quarantined = true;
+		if (vgpu_release_is_quarantined(m->rel_fsm) != 0u)
+			m->teardown_quarantined = true;
+	}
+	if (!m->teardown_quarantined && zrc == 0 &&
+	    (!m->rel_fsm || vgpu_release_is_reusable(m->rel_fsm) == 1u)) {
+		m->evicted_vram_bytes = old_slice.size;
+		spin_lock_irqsave(&m->bar0_lock, flags);
+		WRITE_ONCE(m->slice_evicted, true);
+		WRITE_ONCE(m->evict_in_progress, false);
+		spin_unlock_irqrestore(&m->bar0_lock, flags);
+		mutex_unlock(&m->chan_lock);
+		pr_info("vgpu_rs[vm%u]: evicted & scrubbed %llu MiB VRAM slice [0x%llx..0x%llx) in %lld ms\n",
+			m->vm_id, old_slice.size >> 20,
+			old_slice.base, old_slice.base + old_slice.size,
+			ktime_ms_delta(ktime_get(), t0));
+		ret = 0;
+	} else {
+		m->teardown_quarantined = true;
+		spin_lock_irqsave(&m->bar0_lock, flags);
+		WRITE_ONCE(m->evict_in_progress, false);
+		spin_unlock_irqrestore(&m->bar0_lock, flags);
+		mutex_unlock(&m->chan_lock);
+		mdev_gsp_unpark(m);
+		pr_err("vgpu_rs[vm%u]: VRAM eviction scrub FAILED rc=%d — mdev quarantined!\n",
+		       m->vm_id, zrc);
+		ret = -EIO;
+	}
+
+out_unlock:
+	mutex_unlock(&m->evict_lock);
+	return ret;
+}
+
+/* Re-acquire a fresh (possibly relocated) VRAM slice from Verus FbHeap with a
+ * strictly newer OwnerKey generation and reopen admission (#99). */
+static int mdev_resume_vram_slice(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rs_dev *d = m ? m->parent : NULL;
+	struct vgpu_slice_handle new_slice;
+	u64 new_gen = 0ULL;
+	u64 req_bytes = 0ULL;
+	unsigned long flags;
+	int32_t rc;
+	int ret = 0;
+
+	if (!m || !d)
+		return -ENODEV;
+	if (dev_is_zero_fb(d))
+		return -EOPNOTSUPP;
+
+	mutex_lock(&m->evict_lock);
+	if (m->removing) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+		ret = -ESHUTDOWN;
+		goto out_unlock;
+	}
+
+	mutex_lock(&m->chan_lock);
+	if (m->teardown_quarantined ||
+	    (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u)) {
+		mutex_unlock(&m->chan_lock);
+		ret = -EIO;
+		goto out_unlock;
+	}
+	if (!m->slice_evicted && m->slice_valid) {
+		mutex_unlock(&m->chan_lock);
+		ret = 0;
+		goto out_unlock;
+	}
+	if (!m->slice_evicted || !m->evicted_vram_bytes || !d->fbheap ||
+	    !m->rel_fsm || vgpu_release_is_reusable(m->rel_fsm) != 1u) {
+		mutex_unlock(&m->chan_lock);
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	req_bytes = m->evicted_vram_bytes;
+	mutex_unlock(&m->chan_lock);
+
+	/* Allocate a fresh clean slice at ANY free 2 MiB-aligned fb_base'. */
+	mutex_lock(&d->mdev_lock);
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+		mutex_unlock(&d->mdev_lock);
+		ret = -ESHUTDOWN;
+		goto out_unlock;
+	}
+	if (d->next_generation == U64_MAX) {
+		mutex_unlock(&d->mdev_lock);
+		ret = -EOVERFLOW;
+		goto out_unlock;
+	}
+	new_gen = d->next_generation + 1ULL;
+	mutex_lock(&d->heap_lock);
+	rc = vgpu_fbheap_alloc_slice(d->fbheap, m->vm_id, new_gen, req_bytes, &new_slice);
+	mutex_unlock(&d->heap_lock);
+	if (rc == VGPU_OK)
+		d->next_generation = new_gen;
+	mutex_unlock(&d->mdev_lock);
+
+	if (rc == VGPU_ERR_BUF_TOO_SMALL) {
+		ret = -ENOSPC;
+		goto out_unlock;
+	}
+	if (rc != VGPU_OK) {
+		ret = -EIO;
+		goto out_unlock;
+	}
+
+	/* Keep admission CLOSED (slice_evicted == true, bar1_revoked == true,
+	 * rel_fsm == Scrubbed) while preparing BAR0 state and validating
+	 * vgpu_release_reacquire_slice() (#99 Astra R2 #7, Auditor #6). */
+	spin_lock_irqsave(&m->bar0_lock, flags);
+	m->xp_cya1_init = false;
+	vgpu_guest_bar0_reset(m->bar0_model);
+	if (m->has_ad10x_fuses)
+		(void)vgpu_guest_bar0_set_ucode_fuses(m->bar0_model,
+						      m->ad10x_gsp_fuses,
+						      m->ad10x_sec2_fuses);
+	m->pending_gb202_cot = false;
+	WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
+	spin_unlock_irqrestore(&m->bar0_lock, flags);
+
+	mutex_lock(&m->chan_lock);
+	if (m->teardown_quarantined ||
+	    READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+		rc = VGPU_ERR_QUARANTINE;
+	} else {
+		rc = vgpu_release_reacquire_slice(m->rel_fsm, new_gen,
+						  new_slice.base, new_slice.size);
+	}
+	if (rc != VGPU_OK) {
+		mutex_unlock(&m->chan_lock);
+		/* Return newly allocated slice through serialized hardware scrub. */
+		(void)mdev_release_and_scrub_slice(d, m->vm_id, new_gen, &new_slice, true, NULL);
+		ret = -EIO;
+		goto out_unlock;
+	}
+
+	if (m->fence_q)
+		(void)vgpu_fence_queue_reset(m->fence_q);
+	memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
+	memset(m->fence_unapplied_pt, 0, sizeof(m->fence_unapplied_pt));
+	m->mmu_flush_pending = false;
+	m->gb10b_carveout_seen = false;
+	WRITE_ONCE(m->rescan_work_stop, false);
+
+	down_write(&m->inst_wr_sem);
+	m->generation = new_gen;
+	m->slice = new_slice;
+	WRITE_ONCE(m->session_gen, m->session_gen + 1ULL);
+	WRITE_ONCE(m->slice_valid, true);
+	spin_lock_irqsave(&m->bar_root_lock, flags);
+	m->bar1_revoked = false;
+	m->bar1_pd3e = 0;
+	m->bar1_pd3e_from_base = false;
+	m->bar2_pd3e = 0;
+	m->bar_root_epoch++;
+	atomic_inc(&m->bar_tlb_gen);
+	spin_unlock_irqrestore(&m->bar_root_lock, flags);
+	spin_lock_irqsave(&m->bar1_sync_lock, flags);
+	(void)vgpu_bar1_sync_init(&m->bar1_sync);
+	(void)vgpu_bar1_sync_mark_dirty(&m->bar1_sync);
+	spin_unlock_irqrestore(&m->bar1_sync_lock, flags);
+	spin_lock_irqsave(&m->bar0_lock, flags);
+	WRITE_ONCE(m->slice_evicted, false);
+	spin_unlock_irqrestore(&m->bar0_lock, flags);
+	up_write(&m->inst_wr_sem);
+	mutex_unlock(&m->chan_lock);
+
+	mdev_gsp_unpark(m);
+
+	pr_info("vgpu_rs[vm%u]: resumed mdev with VRAM slice=[0x%llx..0x%llx) (%llu MiB, gen=%llu)\n",
+		m->vm_id, new_slice.base, new_slice.base + new_slice.size,
+		new_slice.size >> 20, new_gen);
+
+out_unlock:
+	mutex_unlock(&m->evict_lock);
+	return ret;
+}
+
+static ssize_t vram_state_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct vgpu_rs_mdev *m = dev_get_drvdata(dev);
+	const char *st;
+
+	if (!m)
+		return -ENODEV;
+	mutex_lock(&m->evict_lock);
+	mutex_lock(&m->chan_lock);
+	st = mdev_vram_state_str_locked(m);
+	mutex_unlock(&m->chan_lock);
+	mutex_unlock(&m->evict_lock);
+	return sysfs_emit(buf, "%s\n", st);
+}
+static DEVICE_ATTR_RO(vram_state);
+
+static ssize_t vram_slice_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct vgpu_rs_mdev *m = dev_get_drvdata(dev);
+	u64 base, size, gen;
+	const char *st;
+
+	if (!m)
+		return -ENODEV;
+	mutex_lock(&m->evict_lock);
+	mutex_lock(&m->chan_lock);
+	base = m->slice_valid ? m->slice.base : 0ULL;
+	size = m->slice_valid ? m->slice.size : m->evicted_vram_bytes;
+	gen = m->generation;
+	st = mdev_vram_state_str_locked(m);
+	mutex_unlock(&m->chan_lock);
+	mutex_unlock(&m->evict_lock);
+	return sysfs_emit(buf, "base=0x%llx size=0x%llx gen=%llu state=%s\n",
+			  base, size, gen, st);
+}
+static DEVICE_ATTR_RO(vram_slice);
+
+static ssize_t vram_evict_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct vgpu_rs_mdev *m = dev_get_drvdata(dev);
+	int ev;
+
+	if (!m)
+		return -ENODEV;
+	mutex_lock(&m->evict_lock);
+	ev = m->slice_evicted ? 1 : 0;
+	mutex_unlock(&m->evict_lock);
+	return sysfs_emit(buf, "%d\n", ev);
+}
+
+static ssize_t vram_evict_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct vgpu_rs_mdev *m = dev_get_drvdata(dev);
+	bool val;
+	int rc;
+
+	if (!m)
+		return -ENODEV;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	rc = kstrtobool(buf, &val);
+	if (rc)
+		return rc;
+	rc = val ? mdev_evict_vram_slice(m) : mdev_resume_vram_slice(m);
+	return rc ? rc : (ssize_t)count;
+}
+static DEVICE_ATTR_RW(vram_evict);
+
+static struct attribute *vgpu_mdev_attrs[] = {
+	&dev_attr_vram_state.attr,
+	&dev_attr_vram_slice.attr,
+	&dev_attr_vram_evict.attr,
+	NULL,
+};
+
+static const struct attribute_group vgpu_mdev_attr_group = {
+	.attrs = vgpu_mdev_attrs,
+};
+
+static const struct attribute_group *vgpu_mdev_groups[] = {
+	&vgpu_mdev_attr_group,
+	NULL,
+};
+
 static void vgpu_mdev_remove(struct mdev_device *mdev)
 {
 	struct vgpu_rs_mdev *m = dev_get_drvdata(&mdev->dev);
@@ -4815,6 +5443,10 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	if (!m)
 		return;
 	d = m->parent;
+
+	mutex_lock(&m->evict_lock);
+	WRITE_ONCE(m->removing, true);
+	mutex_unlock(&m->evict_lock);
 
 	if (m->vfio_registered) {
 		vfio_unregister_group_dev(&m->vdev);
@@ -4856,50 +5488,27 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 				m->teardown_quarantined = true;
 		}
 		mutex_unlock(&m->chan_lock);
+	} else if (m->slice_evicted && !m->slice_valid) {
+		/* VRAM slice was already physically scrubbed and returned to FbHeap
+		 * during eviction (#99); ReleaseMachine is already Scrubbed (reusable)
+		 * unless quarantined. Skip duplicate release/scrub. */
 	} else if (m->slice_valid && d->fbheap) {
-		u32 first_blk = (u32)(m->slice.base >> 21);
-		u32 blk_cnt = (u32)(m->slice.size >> 21);
-		struct vgpu_scrub_ticket t;
-		uint64_t fence = 0;
-		bool scrub_started = false;
+		ktime_t t0 = 0;
 		bool quar;
-		int zrc = -EIO;
+		int zrc;
 
 		mutex_lock(&m->chan_lock);
 		quar = m->teardown_quarantined ||
 		       (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u);
 		mutex_unlock(&m->chan_lock);
 
-		mutex_lock(&d->heap_lock);
-		vgpu_fbheap_release_slice(d->fbheap, &m->slice, quar ? 0 : 1);
-		if (!quar &&
-		    vgpu_fbheap_scrub_begin(d->fbheap, first_blk, blk_cnt, &t) == VGPU_OK &&
-		    vgpu_fbheap_scrub_submit(d->fbheap, &t, &fence) == VGPU_OK)
-			scrub_started = true;
-		mutex_unlock(&d->heap_lock);
-
-		/* Physically zero-fill and readback-verify the released VRAM slice BEFORE
-		 * marking blocks FreeClean; quarantine on failure (Astra #1). */
-		if (scrub_started) {
-			ktime_t t0 = ktime_get();
-			bool pf_ok;
-
-			zrc = vgpu_rs_phys_vram_zero(d, m->slice.base, m->slice.size);
-			if (zrc == 0 &&
-			    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_SCRUB_READBACK_FAIL))
-				zrc = -EIO;
-			pf_ok = !READ_ONCE(d->pf_fatal_reset) &&
-				READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
-			if (!pf_ok && zrc == 0)
-				zrc = -ESHUTDOWN;
-			mutex_lock(&d->heap_lock);
-			vgpu_fbheap_scrub_done(d->fbheap, &t, fence,
-					       zrc == 0 ? 1 : 0,
-					       zrc == 0 ? 1 : 0);
-			mutex_unlock(&d->heap_lock);
+		zrc = mdev_release_and_scrub_slice(d, m->vm_id, m->generation,
+						   &m->slice, !quar, &t0);
+		if (!quar) {
 			if (zrc == 0)
 				pr_info("vgpu_rs[vm%u]: physically scrubbed %llu MiB VRAM slice in %lld ms\n",
-					m->vm_id, m->slice.size >> 20, ktime_ms_delta(ktime_get(), t0));
+					m->vm_id, m->slice.size >> 20,
+					ktime_ms_delta(ktime_get(), t0));
 			else
 				pr_err("vgpu_rs[vm%u]: physical VRAM scrub FAILED rc=%d — slice quarantined!\n",
 				       m->vm_id, zrc);
@@ -4907,13 +5516,13 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		mutex_lock(&m->chan_lock);
 		if (m->rel_fsm) {
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_SCRUB,
-					      (scrub_started && zrc == 0) ? 1u : 0u) != VGPU_OK)
+					      (!quar && zrc == 0) ? 1u : 0u) != VGPU_OK)
 				m->teardown_quarantined = true;
 			if (vgpu_release_is_quarantined(m->rel_fsm) != 0u)
 				m->teardown_quarantined = true;
 		}
 		mutex_unlock(&m->chan_lock);
-		m->slice_valid = false;
+		WRITE_ONCE(m->slice_valid, false);
 	}
 
 	/* Only release vm_id and bar1_slot AFTER ReleaseMachine reaches Reusable (Astra Finding #5). */
@@ -4964,6 +5573,7 @@ static struct mdev_driver vgpu_rs_mdev_driver = {
 	.driver = {
 		.name = "vgpu_rs_mdev",
 		.owner = THIS_MODULE,
+		.dev_groups = vgpu_mdev_groups,
 #ifdef VGPU_HAVE_DRIVER_SUPPORT_OVERRIDE
 		.support_driver_override = true,
 #endif

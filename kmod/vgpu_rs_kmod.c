@@ -4110,6 +4110,7 @@ static int __init vgpu_rs_init(void)
 	d->pf_stop_state = VGPU_PF_STOP_RUNNING;
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
+	mutex_init(&d->scrub_tx_lock);
 	mutex_init(&d->ce_scrub_lock);
 	mutex_init(&d->singleton_lock);
 	mutex_init(&d->golden_lock);

@@ -3597,8 +3597,10 @@ static bool guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		int rc;
 
 		/* Stop consuming queued commands immediately if an earlier command
-		 * quarantined/closed the VM or a VFIO reset is pending (Astra R8 #4). */
+		 * quarantined/closed the VM, a VFIO reset is pending, or VRAM
+		 * eviction requested cooperative parking (#99 Astra R2 #9). */
 		if (!READ_ONCE(m->queue_linked) || !mdev_rpc_dispatch_allowed(m) ||
+		    READ_ONCE(m->gsp_pause_req) ||
 		    READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen))
 			return handled;
 
@@ -3796,6 +3798,37 @@ int vgpu_rs_gsp_thread(void *data)
 		u64 boot_gpa = 0ULL;
 		bool boot_is_cot = false;
 
+		/* Cooperatively park at top-of-loop during VRAM slice eviction (#99)
+		 * using a spinlock-serialized sequence counter under evict_wq.lock to
+		 * prevent Dekker/stale gsp_paused races across rapid evict/resume
+		 * (#99 Auditor #1). Exit uses kthread_should_stop() ONLY (#99 Astra R2 #1). */
+		if (READ_ONCE(m->gsp_pause_req)) {
+			unsigned long pflags;
+			bool should_park;
+			u64 parked_seq = 0ULL;
+
+			spin_lock_irqsave(&m->evict_wq.lock, pflags);
+			should_park = m->gsp_pause_req;
+			if (should_park) {
+				parked_seq = m->gsp_pause_req_seq;
+				m->gsp_pause_ack_seq = parked_seq;
+				WRITE_ONCE(m->gsp_paused, true);
+			}
+			spin_unlock_irqrestore(&m->evict_wq.lock, pflags);
+			if (should_park) {
+				wake_up_all(&m->evict_wq);
+				wait_event(m->gsp_wq,
+					   kthread_should_stop() ||
+					   !READ_ONCE(m->gsp_pause_req) ||
+					   READ_ONCE(m->gsp_pause_req_seq) != parked_seq);
+				spin_lock_irqsave(&m->evict_wq.lock, pflags);
+				WRITE_ONCE(m->gsp_paused, false);
+				spin_unlock_irqrestore(&m->evict_wq.lock, pflags);
+				wake_up_all(&m->evict_wq);
+			}
+			continue;
+		}
+
 		/* Claim reset or boot under ONE bar0_lock critical section with strict
 		 * reset priority so a post-reset boot is never linked before its reset. */
 		spin_lock_irqsave(&m->bar0_lock, bflags);
@@ -3914,6 +3947,7 @@ int vgpu_rs_gsp_thread(void *data)
 		wait_event_interruptible_timeout(
 			m->gsp_wq,
 			kthread_should_stop() ||
+			READ_ONCE(m->gsp_pause_req) ||
 			atomic_xchg(&m->gsp_kick, 0) ||
 			READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen) ||
 			READ_ONCE(m->pending_rmargs_gpa) != 0,

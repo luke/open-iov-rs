@@ -175,6 +175,23 @@ struct vgpu_rs_mdev {
 	u64 generation;
 	struct vgpu_slice_handle slice;
 	bool slice_valid;
+	/* VRAM slice eviction & relocatable resume (#99).
+	 * Lock order: evict_lock -> d->mdev_lock -> d->heap_lock,
+	 *             evict_lock -> d->scrub_tx_lock -> d->heap_lock / d->ce_scrub_lock,
+	 *             evict_lock -> unmap_lock -> chan_lock -> inst_wr_sem / pt_lock -> pin_lock. */
+	struct mutex evict_lock;
+	wait_queue_head_t evict_wq;
+	bool slice_evicted;
+	bool evict_in_progress;
+	bool removing;
+	bool gsp_pause_req;
+	bool gsp_paused;
+	u64 gsp_pause_req_seq;
+	u64 gsp_pause_ack_seq;
+	u64 evicted_vram_bytes;
+	bool has_ad10x_fuses;
+	u32 ad10x_gsp_fuses[16];
+	u32 ad10x_sec2_fuses[16];
 
 	/* Pure-Rust GA102 guest BAR0 state machine */
 	struct vgpu_guest_bar0 *bar0_model;
@@ -907,6 +924,9 @@ int mdev_sync_vas_for_invalidate(struct vgpu_rs_mdev *m, u64 inv_pa, bool inv_sy
 int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			       u64 va, u64 *out_pa, bool *out_sys);
 void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch, u64 va);
+int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
+			  void *buf, size_t len, bool write,
+			  bool check_gen, u64 expected_gen);
 int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			     void *buf, size_t len, bool write);
 int mdev_gmmu_v2_walk_once(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
@@ -1160,7 +1180,7 @@ static inline bool mdev_slice_lease_valid(struct vgpu_rs_mdev *m)
 		return false;
 	if (mdev_is_zero_fb(m))
 		return true;
-	if (!m->slice.size)
+	if (READ_ONCE(m->slice_evicted) || !READ_ONCE(m->slice_valid) || !m->slice.size)
 		return false;
 	return mdev_fbheap_in_slice(m->parent, &m->slice, m->slice.base, m->slice.size);
 }
