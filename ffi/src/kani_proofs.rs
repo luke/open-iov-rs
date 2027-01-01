@@ -2850,3 +2850,382 @@ fn prove_guest_bar0_set_ucode_fuses_ffi() {
         }
     }
 }
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn prove_siphash24_and_scratch_hash_key_ffi() {
+    let k0: u64 = kani::any();
+    let k1: u64 = kani::any();
+    let domain: u64 = kani::any();
+    let arr: [u64; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+    let count: usize = kani::any();
+    kani::assume(count <= 4);
+
+    unsafe {
+        // Null, misaligned, or oversized count (> 4096) fails closed with 0 for all symbolic keys.
+        assert_eq!(
+            crate::mmu_ffi::vgpu_siphash24_u64s_v1(k0, k1, domain, ptr::null(), 1),
+            0
+        );
+        assert_eq!(
+            crate::mmu_ffi::vgpu_siphash24_u64s_v1(k0, k1, domain, 1usize as *const u64, 1),
+            0
+        );
+        assert_eq!(
+            crate::mmu_ffi::vgpu_siphash24_u64s_v1(k0, k1, domain, arr.as_ptr(), 4097),
+            0
+        );
+        // Empty input with null pointer and valid slice with symbolic inputs are panic- and UB-free.
+        let _ = crate::mmu_ffi::vgpu_siphash24_u64s_v1(k0, k1, domain, ptr::null(), 0);
+        let _ = crate::mmu_ffi::vgpu_siphash24_u64s_v1(k0, k1, domain, arr.as_ptr(), count);
+
+        // Concrete equivalence against core Verus-verified SipHash-2-4.
+        let fixed: [u64; 2] = [0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00];
+        assert_eq!(
+            crate::mmu_ffi::vgpu_siphash24_u64s_v1(
+                0x0706_0504_0302_0100,
+                0x0f0e_0d0c_0b0a_0908,
+                1,
+                ptr::null(),
+                0
+            ),
+            vgpu_core::gmmu_ga102::siphash24_u64s(
+                0x0706_0504_0302_0100,
+                0x0f0e_0d0c_0b0a_0908,
+                1,
+                &[]
+            )
+        );
+        assert_eq!(
+            crate::mmu_ffi::vgpu_siphash24_u64s_v1(
+                0x0706_0504_0302_0100,
+                0x0f0e_0d0c_0b0a_0908,
+                2,
+                fixed.as_ptr(),
+                fixed.len()
+            ),
+            vgpu_core::gmmu_ga102::siphash24_u64s(
+                0x0706_0504_0302_0100,
+                0x0f0e_0d0c_0b0a_0908,
+                2,
+                &fixed
+            )
+        );
+
+        // BAR1 and VAS scratch hash-key setters reject null / misaligned pointers and accept valid storage.
+        assert_eq!(
+            crate::mmu_ffi::vgpu_bar1_scratch_set_hash_key_v1(ptr::null_mut(), k0, k1),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::mmu_ffi::vgpu_bar1_scratch_set_hash_key_v1(1usize as *mut VgpuBar1Scratch, k0, k1),
+            VGPU_ERR_INVAL
+        );
+        let mut bar1_sc = MaybeUninit::<VgpuBar1Scratch>::zeroed();
+        assert_eq!(
+            crate::mmu_ffi::vgpu_bar1_scratch_set_hash_key_v1(bar1_sc.as_mut_ptr(), k0, k1),
+            VGPU_OK
+        );
+
+        assert_eq!(
+            crate::mmu_ffi::vgpu_vas_scratch_set_hash_key_v1(ptr::null_mut(), k0, k1),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::mmu_ffi::vgpu_vas_scratch_set_hash_key_v1(1usize as *mut VgpuVasScratch, k0, k1),
+            VGPU_ERR_INVAL
+        );
+        let mut vas_sc = MaybeUninit::<VgpuVasScratch>::zeroed();
+        assert_eq!(
+            crate::mmu_ffi::vgpu_vas_scratch_set_hash_key_v1(vas_sc.as_mut_ptr(), k0, k1),
+            VGPU_OK
+        );
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(16)]
+fn prove_rpc_encode_decode_roundtrip_ffi() {
+    let seq_num: u32 = kani::any();
+    let function: u32 = kani::any();
+    let rpc_result: u32 = kani::any();
+    let rpc_seq: u32 = kani::any();
+    let payload: [u8; 8] = kani::any();
+    let payload_len: usize = 8;
+
+    let mut buf = [0u8; 4096];
+    let mut total_len: usize = 0;
+
+    unsafe {
+        // Null / undersized / misaligned guards on encode.
+        assert_eq!(
+            crate::mdev_ffi::vgpu_rpc_encode_reply(
+                seq_num,
+                function,
+                rpc_result,
+                rpc_seq,
+                payload.as_ptr(),
+                payload_len,
+                ptr::null_mut(),
+                4096,
+                &mut total_len
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::mdev_ffi::vgpu_rpc_encode_reply(
+                seq_num,
+                function,
+                rpc_result,
+                rpc_seq,
+                payload.as_ptr(),
+                payload_len,
+                buf.as_mut_ptr(),
+                4095,
+                &mut total_len
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::mdev_ffi::vgpu_rpc_encode_reply(
+                seq_num,
+                function,
+                rpc_result,
+                rpc_seq,
+                ptr::null(),
+                1,
+                buf.as_mut_ptr(),
+                4096,
+                &mut total_len
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::mdev_ffi::vgpu_rpc_encode_reply(
+                seq_num,
+                function,
+                rpc_result,
+                rpc_seq,
+                payload.as_ptr(),
+                payload_len,
+                buf.as_mut_ptr(),
+                4096,
+                ptr::null_mut()
+            ),
+            VGPU_ERR_INVAL
+        );
+
+        // Empty payload with null pointer is valid and produces a 4 KiB element.
+        assert_eq!(
+            crate::mdev_ffi::vgpu_rpc_encode_reply(
+                seq_num,
+                function,
+                rpc_result,
+                rpc_seq,
+                ptr::null(),
+                0,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut total_len
+            ),
+            VGPU_OK
+        );
+        assert_eq!(total_len, 4096);
+
+        // Valid encode with symbolic 8-byte payload produces a single 4 KiB framed element.
+        assert_eq!(
+            crate::mdev_ffi::vgpu_rpc_encode_reply(
+                seq_num,
+                function,
+                rpc_result,
+                rpc_seq,
+                payload.as_ptr(),
+                payload_len,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut total_len
+            ),
+            VGPU_OK
+        );
+        assert_eq!(total_len, 4096);
+
+        // Null / empty guards on decode.
+        assert_eq!(
+            crate::boot_ffi::vgpu_rpc_decode_record(
+                ptr::null(),
+                64,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::boot_ffi::vgpu_rpc_decode_record(
+                buf.as_ptr(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            VGPU_ERR_INVAL
+        );
+
+        // Exact roundtrip of encoded header fields and payload length.
+        let mut out_fn = 0u32;
+        let mut out_res = 0u32;
+        let mut out_plen = 0usize;
+        assert_eq!(
+            crate::boot_ffi::vgpu_rpc_decode_record(
+                buf.as_ptr(),
+                total_len,
+                &mut out_fn,
+                &mut out_res,
+                &mut out_plen
+            ),
+            VGPU_OK
+        );
+        assert_eq!(out_fn, function);
+        assert_eq!(out_res, rpc_result);
+        assert_eq!(out_plen, payload_len);
+
+        // Single-bit corruption in the checksummed region must be rejected.
+        buf[0x34] ^= 0x01;
+        assert_ne!(
+            crate::boot_ffi::vgpu_rpc_decode_record(
+                buf.as_ptr(),
+                total_len,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            VGPU_OK
+        );
+    }
+}
+
+#[kani::proof]
+fn prove_guest_bar0_lifecycle_and_traps_ffi() {
+    assert_eq!(
+        crate::mdev_ffi::vgpu_guest_bar0_storage_size(),
+        size_of::<crate::mdev_ffi::VgpuGuestBar0>()
+    );
+
+    let mut bar0 = MaybeUninit::<crate::mdev_ffi::VgpuGuestBar0>::zeroed();
+    let gp = bar0.as_mut_ptr();
+    let mut act = crate::mdev_ffi::VgpuGuestTrapAction {
+        kind: 0,
+        arg_u32: 0,
+        arg_u64: 0,
+    };
+
+    unsafe {
+        // Null and uninitialized storage must fail closed across every BAR0 mutator/query.
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_mark_gb202_halted(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_mark_gb202_halted(gp), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_reset(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_reset(gp), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_mark_queue_ready(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_mark_queue_ready(gp), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_raise_gsp_irq(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_raise_gsp_irq(gp), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_raise_nonstall(ptr::null_mut(), 1, 1), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_raise_nonstall(gp, 1, 1), VGPU_ERR_INVAL);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_window(ptr::null()), 0);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_window(gp), 0);
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_write32(ptr::null_mut(), 0x1700, 0x100, &mut act),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_write32(gp, 0x1700, 0x100, &mut act),
+            VGPU_ERR_INVAL
+        );
+
+        // init_chip_v1 rejects null/misaligned, mismatched BOOT_0/BOOT_42, or zero FB on discrete.
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_init_chip_v1(ptr::null_mut(), 4u64 << 30, ptr::null()),
+            VGPU_ERR_INVAL
+        );
+        let mut chip = VgpuChipInfoV1 {
+            profile_id: VGPU_CHIP_PROFILE_GB202_RTX5090,
+            fw_manifest_id: VGPU_FW_MANIFEST_GB202_570_144,
+            gpu_va_bits: 57,
+            gpfifo_va_bits: 40,
+            dma_mask_bits: 52,
+            memory_model: 0,
+            guest_pci_vendor: 0x10de,
+            guest_pci_device: 0x2b85,
+            guest_pci_subsys_vendor: 0x10de,
+            guest_pci_subsys_device: 0x1990,
+            guest_pci_rev: 0xa1,
+            guest_bar0_pmc_boot_0: 0x1b20_00a1,
+            guest_bar0_pmc_boot_42: 0x1b20_00a1,
+            ..VgpuChipInfoV1::default()
+        };
+        // Zero FB on discrete GB202 must fail closed.
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_init_chip_v1(gp, 0, &chip),
+            VGPU_ERR_INVAL
+        );
+        // Mismatched BOOT_0 vs BOOT_42 must fail closed.
+        let mut bad_chip = chip;
+        bad_chip.guest_bar0_pmc_boot_42 = 0x1720_00a1;
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_init_chip_v1(gp, 4u64 << 30, &bad_chip),
+            VGPU_ERR_INVAL
+        );
+        // Valid GB202 chip init succeeds and exposes guest PMC_BOOT_0.
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_init_chip_v1(gp, 4u64 << 30, &chip),
+            VGPU_OK
+        );
+        let mut boot0_rd = 0u32;
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_read32(gp, 0, 0, &mut boot0_rd), 1);
+        assert_eq!(boot0_rd, 0x1b20_00a1);
+
+        // Null out_action rejected on write32.
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_write32(gp, 0x1700, 0x100, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+
+        // PBUS_BAR0_WINDOW (0x1700) write is reflected by vgpu_guest_bar0_window.
+        let win_val: u32 = kani::any();
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_write32(gp, 0x1700, win_val, &mut act),
+            VGPU_OK
+        );
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_window(gp), win_val);
+
+        // Arbitrary symbolic write32 never panics and returns VGPU_OK.
+        let sym_off: u32 = kani::any();
+        let sym_val: u32 = kani::any();
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_write32(gp, sym_off, sym_val, &mut act),
+            VGPU_OK
+        );
+
+        // Lifecycle transitions & IRQ helpers on initialized BAR0 model.
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_mark_queue_ready(gp), VGPU_OK);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_raise_gsp_irq(gp), VGPU_OK);
+        let l0: u32 = kani::any();
+        let l1: u32 = kani::any();
+        let ns = crate::mdev_ffi::vgpu_guest_bar0_raise_nonstall(gp, l0, l1);
+        assert!(ns == 0 || ns == 1);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_mark_gb202_halted(gp), VGPU_OK);
+        assert_eq!(crate::mdev_ffi::vgpu_guest_bar0_reset(gp), VGPU_OK);
+
+        // Also validate unified 0FB GB20B init_chip_v1 with fb_bytes = 0.
+        chip.profile_id = VGPU_CHIP_PROFILE_GB10_DGX_SPARK;
+        chip.fw_manifest_id = VGPU_FW_MANIFEST_GB20B_580;
+        chip.memory_model = VGPU_MEM_MODEL_UNIFIED_0FB;
+        chip.guest_pci_device = 0x2e12;
+        chip.guest_bar0_pmc_boot_0 = 0x1bb0_00a1;
+        chip.guest_bar0_pmc_boot_42 = 0x1bb0_00a1;
+        assert_eq!(
+            crate::mdev_ffi::vgpu_guest_bar0_init_chip_v1(gp, 0, &chip),
+            VGPU_OK
+        );
+    }
+}
