@@ -1099,6 +1099,8 @@ struct vgpu_rpc_vm_cfg {
     uint64_t rusd_dma;
     uint32_t has_rusd;
     uint32_t profile_id;
+    uint32_t gb10b_carveout_seen;
+    uint32_t reserved;
 };
 
 struct vgpu_chan_shadow_prep {

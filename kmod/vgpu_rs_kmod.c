@@ -3884,6 +3884,10 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	rc = dma_set_mask_and_coherent(&d->pdev->dev, DMA_BIT_MASK(d->chip.dma_mask_bits));
 	if (rc)
 		return rc;
+	/* Allow host IOMMU (SMMUv3/VT-d/AMD-Vi) to coalesce >64 KiB scatterlists
+	 * (e.g. 1.375 MiB GB10B GR context MAIN buffers & 2 MiB SYSMEM runs) into
+	 * single contiguous DMA segments instead of splitting at Linux's 64 KiB default. */
+	(void)dma_set_max_seg_size(&d->pdev->dev, UINT_MAX);
 
 	/* Rule #2: check clean board via Rust FSM BEFORE pci_set_master(). */
 	rc = vgpu_boot_init_profile(&d->boot, d->chip.profile_id);

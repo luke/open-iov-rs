@@ -2012,6 +2012,8 @@ fn prove_mdev_handle_rpc_v2_abi_and_fail_closed() {
         rusd_dma: 0,
         has_rusd: 0,
         profile_id: VGPU_CHIP_PROFILE_GA102_RTX3090,
+        gb10b_carveout_seen: 0,
+        reserved: 0,
     };
     let mut insts = [0u64; 256];
     let req = [0u8; 32];

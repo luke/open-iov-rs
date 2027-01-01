@@ -68,6 +68,9 @@ pub struct RpcVmCfg {
     pub guest_bar1_bytes: u64,
     pub has_rusd: bool,
     pub rusd_dma: u64,
+    /// On `Gb10DgxSpark` (R580 `0FB`), whether this guest GSP session has already
+    /// received the initial `StatePreInit` `0x20801360` carveout query.
+    pub gb10b_carveout_seen: bool,
 }
 
 /// Pre-alloc action returned by [`RpcMedOps::alloc_engine_pre`].
@@ -1555,9 +1558,15 @@ fn handle_rm_control<O: RpcMedOps>(
             if tx_slice.len() >= 16 {
                 let _ = wr_u32(tx_slice, 12, 0);
             }
-            // NV2080_CTRL_CMD_FB_GET_CARVEOUT_REGION_INFO (0x20801360): report 0 host
-            // scanout carveout regions so guest drivers allocate surfaces in guest sysmem
-            // and never learn host physical carveout addresses.
+            // NV2080_CTRL_CMD_FB_GET_CARVEOUT_REGION_INFO (0x20801360):
+            // Never leak host physical FRM/UEFI carveout addresses into guest VMs.
+            // On GB10B (R580 580.178.04), the first query is StatePreInit's
+            // _memmgrSocGetScanoutCarveout: returning NV_ERR_NOT_SUPPORTED (0x56)
+            // clears PDB_PROP_GPU_ALLOC_ISO_SYS_MEM_FROM_CARVEOUT so Xorg/GLX/Vulkan
+            // allocate surfaces in normal guest sysmem instead of a 0-byte Eheap
+            // (issue #35). Subsequent queries (StateInit memmgrAllocateConsoleRegion)
+            // receive NV_OK with a zeroed body (numCarveoutRegions = 0) so driver
+            // init succeeds cleanly.
             if cmd == 0x2080_1360 {
                 let hdr = if cfg.profile == SupportedProfile::Gb10DgxSpark {
                     40usize
@@ -1566,6 +1575,15 @@ fn handle_rm_control<O: RpcMedOps>(
                 };
                 if let Some(body) = tx_slice.get_mut(hdr..) {
                     body.fill(0);
+                }
+                if cfg.profile == SupportedProfile::Gb10DgxSpark && !cfg.gb10b_carveout_seen {
+                    if tx_slice.len() >= 16 {
+                        let _ = wr_u32(tx_slice, 12, NV_ERR_NOT_SUPPORTED);
+                        ops.post_reply(RPC_FN_GSP_RM_CONTROL, 0, rpc_seq, tx_slice);
+                    } else {
+                        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_NOT_SUPPORTED, rpc_seq, tx_slice);
+                    }
+                    return;
                 }
             }
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, 0, rpc_seq, tx_slice);
@@ -3224,6 +3242,7 @@ mod tests {
             guest_bar1_bytes: 0x1000_0000, // 256 MiB
             has_rusd: true,
             rusd_dma: 0x4_0000_0000,
+            gb10b_carveout_seen: false,
         }
     }
 
@@ -4034,6 +4053,7 @@ mod tests {
             guest_bar1_bytes: 256 << 20,
             has_rusd: false,
             rusd_dma: 0,
+            gb10b_carveout_seen: false,
         };
         let mut insts = [0u64; RPC_MAX_CHAN_INSTS];
         let mut tx = [0u8; 512];
@@ -4485,6 +4505,7 @@ mod tests {
             rusd_dma: 0,
             has_rusd: false,
             profile: SupportedProfile::Gb10DgxSpark,
+            gb10b_carveout_seen: false,
         };
         let mut tx = [0u8; 256];
         let mut rsp = [0u8; 2048];
@@ -4567,19 +4588,31 @@ mod tests {
         assert_eq!(rd_u64(&ops.replied, 56), Some(64u64 << 20));
         assert_eq!(rd_u64(&ops.replied, 64), Some(0));
 
-        // 6. NV2080_CTRL_CMD_FB_GET_CARVEOUT_REGION_INFO (0x20801360) returns NV_OK
-        //    locally with zeroed body (numRegions=0) without forwarding to host GSP-RM.
+        // 6. NV2080_CTRL_CMD_FB_GET_CARVEOUT_REGION_INFO (0x20801360) on GB10B:
+        //    - 1st (StatePreInit) query returns NV_ERR_NOT_SUPPORTED (0x56) with zeroed body
+        //      so R580 clears ALLOC_ISO_SYS_MEM_FROM_CARVEOUT (issue #35).
+        //    - 2nd+ (StateInit console) queries return NV_OK (0) with zeroed body (numRegions=0).
+        //    Neither query is ever forwarded to host GSP-RM.
         let mut co_req = [0xaa_u8; 240];
         let _ = wr_u32(&mut co_req, 0, 0xc1d0_0001);
         let _ = wr_u32(&mut co_req, 4, 0x1111);
         let _ = wr_u32(&mut co_req, 8, 0x2080_1360);
-        let _ = wr_u32(&mut co_req, 12, 0x56);
+        let _ = wr_u32(&mut co_req, 12, 0);
         ops.tx_len = 0;
         mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 7, &co_req, &mut tx, &mut rsp);
         assert_eq!(ops.replied_res, 0);
         assert_eq!(ops.tx_len, 0, "0x20801360 must not be forwarded to host GSP-RM");
-        assert_eq!(rd_u32(&ops.replied, 12), Some(0));
+        assert_eq!(rd_u32(&ops.replied, 12), Some(NV_ERR_NOT_SUPPORTED));
         assert!(ops.replied[40..240].iter().all(|&b| b == 0), "carveout body must be zeroed");
+
+        let cfg_seen = RpcVmCfg { gb10b_carveout_seen: true, ..cfg };
+        let _ = wr_u32(&mut co_req, 12, 0x56);
+        ops.tx_len = 0;
+        mdev_handle_rpc_v2(&cfg_seen, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 70, &co_req, &mut tx, &mut rsp);
+        assert_eq!(ops.replied_res, 0);
+        assert_eq!(ops.tx_len, 0, "subsequent 0x20801360 must not be forwarded to host GSP-RM");
+        assert_eq!(rd_u32(&ops.replied, 12), Some(0));
+        assert!(ops.replied[40..240].iter().all(|&b| b == 0), "subsequent carveout body must be zeroed");
 
         // 7. Contiguous 32 MiB FBMEM (0x82) succeeds within slice on discrete GPU,
         //    while 32 MiB SYSMEM (0x81) remains rejected by ALLOC_MEM_MAX_PAGES.
@@ -4591,6 +4624,7 @@ mod tests {
             rusd_dma: 0,
             has_rusd: false,
             profile: SupportedProfile::Ga102Rtx3090,
+            gb10b_carveout_seen: false,
         };
         let mut big_fb = [0u8; 64];
         let _ = wr_u32(&mut big_fb, 0, 0xc1d0_0001);
@@ -5042,6 +5076,7 @@ mod tests {
             guest_bar1_bytes: 0x1000_0000,
             has_rusd: false,
             rusd_dma: 0,
+            gb10b_carveout_seen: false,
         };
         let mut insts = [0u64; 256];
         let mut tx = [0u8; 256];

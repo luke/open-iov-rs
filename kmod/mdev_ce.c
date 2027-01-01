@@ -982,6 +982,158 @@ void mdev_rpc_note_alloc_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 l
 	}
 }
 
+void mdev_rpc_note_ctrl_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 len)
+{
+	u64 lo = gpa & ~0xfffULL;
+	u64 hi;
+	u32 k;
+
+	lockdep_assert_held(&m->pin_lock);
+	if (!m || !m->rpc_ctrl_bounce_inflight || !len)
+		return;
+	if (gpa + len < gpa) {
+		m->rpc_ctrl_pin_ovf = true;
+		return;
+	}
+	hi = PAGE_ALIGN(gpa + len);
+	if (hi <= lo) {
+		m->rpc_ctrl_pin_ovf = true;
+		return;
+	}
+	if (m->rpc_ctrl_pin_ovf)
+		return;
+	for (k = 0; k < m->rpc_ctrl_pin_cnt; k++) {
+		if (lo <= m->rpc_ctrl_pin_hi[k] && hi >= m->rpc_ctrl_pin_lo[k]) {
+			if (lo < m->rpc_ctrl_pin_lo[k])
+				m->rpc_ctrl_pin_lo[k] = lo;
+			if (hi > m->rpc_ctrl_pin_hi[k])
+				m->rpc_ctrl_pin_hi[k] = hi;
+			return;
+		}
+	}
+	if (m->rpc_ctrl_pin_cnt < ARRAY_SIZE(m->rpc_ctrl_pin_lo)) {
+		m->rpc_ctrl_pin_lo[m->rpc_ctrl_pin_cnt] = lo;
+		m->rpc_ctrl_pin_hi[m->rpc_ctrl_pin_cnt] = hi;
+		m->rpc_ctrl_pin_cnt++;
+	} else {
+		m->rpc_ctrl_pin_ovf = true;
+	}
+}
+
+bool mdev_rpc_ctrl_overlaps_locked(const struct vgpu_rs_mdev *m, u64 rel_lo, u64 rel_hi,
+				   u64 iova, u64 end)
+{
+	const struct vgpu_run_entry *re;
+	u32 k;
+
+	lockdep_assert_held(&m->pin_lock);
+	if (!m || !m->rpc_ctrl_bounce_inflight)
+		return false;
+	if (m->rpc_ctrl_pin_ovf)
+		return true;
+	for (k = 0; k < m->rpc_ctrl_pin_cnt; k++) {
+		if (mdev_interval_overlaps(m->rpc_ctrl_pin_lo[k], m->rpc_ctrl_pin_hi[k],
+					   rel_lo, rel_hi))
+			return true;
+	}
+	list_for_each_entry(re, &m->alias_run_list, lnode) {
+		u64 r_end = re->iova + ((u64)re->npages << 12);
+		if (((!re->committed && re->owner_tx_id == m->rpc_ctrl_bounce_tx_id) ||
+		     re->active_ctrl_tx_id == m->rpc_ctrl_bounce_tx_id) &&
+		    mdev_interval_overlaps(re->iova, r_end, iova, end))
+			return true;
+	}
+	return false;
+}
+
+void mdev_tsg_append_ctrl_sys_ranges_locked(struct vgpu_rs_mdev *m, u32 tsg_idx,
+					    const u64 *lo, const u64 *hi,
+					    u32 cnt, bool ovf)
+{
+	u32 i;
+
+	if (!m || tsg_idx >= ARRAY_SIZE(m->tsgs))
+		return;
+	if (ovf) {
+		m->tsgs[tsg_idx].ctrl_sys_overflow = true;
+		return;
+	}
+	for (i = 0; i < cnt; i++) {
+		u32 k;
+		bool merged = false;
+
+		if (hi[i] <= lo[i])
+			continue;
+		if (m->tsgs[tsg_idx].ctrl_sys_overflow)
+			return;
+		for (k = 0; k < m->tsgs[tsg_idx].ctrl_sys_cnt; k++) {
+			if (lo[i] <= m->tsgs[tsg_idx].ctrl_sys_hi[k] &&
+			    hi[i] >= m->tsgs[tsg_idx].ctrl_sys_lo[k]) {
+				if (lo[i] < m->tsgs[tsg_idx].ctrl_sys_lo[k])
+					m->tsgs[tsg_idx].ctrl_sys_lo[k] = lo[i];
+				if (hi[i] > m->tsgs[tsg_idx].ctrl_sys_hi[k])
+					m->tsgs[tsg_idx].ctrl_sys_hi[k] = hi[i];
+				merged = true;
+				break;
+			}
+		}
+		if (!merged) {
+			if (m->tsgs[tsg_idx].ctrl_sys_cnt < ARRAY_SIZE(m->tsgs[tsg_idx].ctrl_sys_lo)) {
+				u32 idx = m->tsgs[tsg_idx].ctrl_sys_cnt++;
+				m->tsgs[tsg_idx].ctrl_sys_lo[idx] = lo[i];
+				m->tsgs[tsg_idx].ctrl_sys_hi[idx] = hi[i];
+			} else {
+				m->tsgs[tsg_idx].ctrl_sys_overflow = true;
+				return;
+			}
+		}
+	}
+}
+
+void mdev_chan_append_ctrl_sys_ranges_locked(struct vgpu_guest_chan *ch,
+					     const u64 *lo, const u64 *hi,
+					     u32 cnt, bool ovf)
+{
+	u32 i;
+
+	if (!ch)
+		return;
+	if (ovf) {
+		ch->ctrl_sys_overflow = true;
+		return;
+	}
+	for (i = 0; i < cnt; i++) {
+		u32 k;
+		bool merged = false;
+
+		if (hi[i] <= lo[i])
+			continue;
+		if (ch->ctrl_sys_overflow)
+			return;
+		for (k = 0; k < ch->ctrl_sys_cnt; k++) {
+			if (lo[i] <= ch->ctrl_sys_ranges[k].hi &&
+			    hi[i] >= ch->ctrl_sys_ranges[k].lo) {
+				if (lo[i] < ch->ctrl_sys_ranges[k].lo)
+					ch->ctrl_sys_ranges[k].lo = lo[i];
+				if (hi[i] > ch->ctrl_sys_ranges[k].hi)
+					ch->ctrl_sys_ranges[k].hi = hi[i];
+				merged = true;
+				break;
+			}
+		}
+		if (!merged) {
+			if (ch->ctrl_sys_cnt < ARRAY_SIZE(ch->ctrl_sys_ranges)) {
+				ch->ctrl_sys_ranges[ch->ctrl_sys_cnt].lo = lo[i];
+				ch->ctrl_sys_ranges[ch->ctrl_sys_cnt].hi = hi[i];
+				ch->ctrl_sys_cnt++;
+			} else {
+				ch->ctrl_sys_overflow = true;
+				return;
+			}
+		}
+	}
+}
+
 /* Interval overlap helper that properly supports page base 0 (Astra R6 #10). */
 bool mdev_interval_overlaps(u64 lo, u64 hi, u64 u_lo, u64 u_hi)
 {
