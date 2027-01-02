@@ -434,7 +434,7 @@ mod linux_vsock {
         let addr_len = u32::try_from(size_of::<SockAddrVm>()).unwrap_or(16);
         let sweeper = spawn_sweeper(Arc::clone(coord), sweep_interval_s, Arc::clone(stop));
         let active = Arc::new(AtomicUsize::new(0));
-        let per_cid = Arc::new(Mutex::new(BTreeMap::<u32, usize>::new()));
+        let cid_counts = Arc::new(Mutex::new(BTreeMap::<u32, usize>::new()));
 
         // F-3: Move CID resolution off the accept4 loop onto a bounded admission pool
         // so unregistered CIDs are rejected before spawning a per-connection thread.
@@ -445,7 +445,7 @@ mod linux_vsock {
             let rx_w = Arc::clone(&rx_shared);
             let coord_w = Arc::clone(coord);
             let active_w = Arc::clone(&active);
-            let per_cid_w = Arc::clone(&per_cid);
+            let cid_counts_w = Arc::clone(&cid_counts);
             workers.push(thread::spawn(move || {
                 loop {
                     let item = {
@@ -466,7 +466,7 @@ mod linux_vsock {
                         drop(cli_fd);
                         continue;
                     };
-                    let Some(cid_guard) = CidConnGuard::try_acquire(&per_cid_w, peer_cid) else {
+                    let Some(cid_guard) = CidConnGuard::try_acquire(&cid_counts_w, peer_cid) else {
                         drop(global_guard);
                         drop(cli_fd);
                         continue;

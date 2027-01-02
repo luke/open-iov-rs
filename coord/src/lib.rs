@@ -976,19 +976,11 @@ impl<B: MdevBackend> Coordinator<B> {
                     "EBUSY",
                     format!("guest pause hook failed for {} ({})", pol.uuid, pol.name),
                 )),
-                if pause_outcome == HookOutcome::NotStarted {
-                    pol.guest_resumed
-                } else {
-                    false
-                },
+                pause_outcome == HookOutcome::NotStarted && pol.guest_resumed,
                 pause_outcome,
             );
         }
-        let mut guest_resumed = if pause_outcome == HookOutcome::NotStarted {
-            pol.guest_resumed
-        } else {
-            false
-        };
+        let mut guest_resumed = pause_outcome == HookOutcome::NotStarted && pol.guest_resumed;
         match self.backend.evict(&pol.uuid) {
             Ok(evicted) => (Ok(evicted), false, pause_outcome),
             Err(err) => {
