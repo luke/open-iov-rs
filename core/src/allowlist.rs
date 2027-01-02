@@ -184,7 +184,8 @@ pub open spec fn spec_is_foreign_root_handle(
 }
 
 /// Exact spec GA102 per-engine hardware runlist allowlist (Astra C4 / B-5):
-/// - GR channels: runlist 0 only (when unbound and not CE/NVDEC/NVENC)
+/// - GR channels (including GR0+GRCE channels with `has_gr && is_ce`): runlist 0 only
+///   (when unbound and not pure async CE / NVDEC / NVENC)
 /// - Async CE (LCE3/4) without GR object: runlist 1 or 2
 /// - NVDEC channels: runlist 3 or 4
 /// - NVENC channels: runlist 4 or 6 (GA102 NVENC0 = 6)
@@ -198,7 +199,7 @@ pub open spec fn spec_engine_runlist_allowed(
     is_nvenc: bool,
 ) -> bool {
     if req_runlist == 0u32 {
-        !has_work_token && !is_ce && !is_nvdec && !is_nvenc
+        !has_work_token && (!is_ce || has_gr) && !is_nvdec && !is_nvenc
     } else if (req_runlist == 1u32 || req_runlist == 2u32) && is_ce && !has_gr {
         true
     } else if (req_runlist == 3u32 || req_runlist == 4u32) && is_nvdec {
@@ -414,10 +415,10 @@ pub fn engine_runlist_allowed(
         ),
         req_runlist > 6u32 ==> !r,
         (req_runlist == 5u32) ==> !r,
-        (req_runlist == 0u32 && (is_ce || is_nvdec || is_nvenc)) ==> !r,
+        (req_runlist == 0u32 && ((is_ce && !has_gr) || is_nvdec || is_nvenc)) ==> !r,
 {
     match req_runlist {
-        0u32 => !has_work_token && !is_ce && !is_nvdec && !is_nvenc,
+        0u32 => !has_work_token && (!is_ce || has_gr) && !is_nvdec && !is_nvenc,
         1u32 | 2u32 => is_ce && !has_gr,
         3u32 => is_nvdec,
         4u32 => is_nvdec || is_nvenc,
@@ -594,6 +595,7 @@ pub proof fn lemma_deny_by_default_surfaces()
         spec_is_foreign_root_handle(0xc200_0001, false, 0xc1d0_0001, false),
         !spec_is_foreign_root_handle(0xc1d0_0001, false, 0xc1d0_0001, true),
         !spec_engine_runlist_allowed(0, false, true, false, false, false),
+        spec_engine_runlist_allowed(0, false, true, true, false, false),
         !spec_engine_runlist_allowed(7, false, true, false, true, true),
         !spec_engine_runlist_allowed(1, false, true, true, false, false),
 {

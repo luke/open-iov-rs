@@ -436,7 +436,7 @@ pub open spec fn spec_profile_engine_runlist_allowed(
         }
         Some(SupportedProfile::Tu102Rtx2080Ti) => {
             if req_runlist == 0u32 {
-                !has_work_token
+                !has_work_token && (!is_ce || has_gr) && !is_nvdec && !is_nvenc
             } else if (req_runlist == 8u32 || req_runlist == 9u32 || req_runlist == 10u32)
                 && is_ce
                 && !has_gr
@@ -454,7 +454,7 @@ pub open spec fn spec_profile_engine_runlist_allowed(
         }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
             if req_runlist == 0u32 {
-                !has_work_token
+                !has_work_token && (!is_ce || has_gr) && !is_nvdec && !is_nvenc
             } else if (req_runlist == 1u32
                 || req_runlist == 2u32
                 || req_runlist == 3u32
@@ -1052,14 +1052,14 @@ pub fn profile_engine_runlist_allowed(
             )
         }
         Some(SupportedProfile::Tu102Rtx2080Ti) => match req_runlist {
-            0u32 => !has_work_token,
+            0u32 => !has_work_token && (!is_ce || has_gr) && !is_nvdec && !is_nvenc,
             8u32 | 9u32 | 10u32 => is_ce && !has_gr,
             1u32 | 6u32 | 7u32 => is_nvdec,
             2u32 | 4u32 => is_nvenc,
             _ => false,
         },
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => match req_runlist {
-            0u32 => !has_work_token,
+            0u32 => !has_work_token && (!is_ce || has_gr) && !is_nvdec && !is_nvenc,
             1u32 | 2u32 | 3u32 | 13u32 | 14u32 | 15u32 | 16u32 => is_ce && !has_gr,
             6u32 | 7u32 | 8u32 => is_nvenc,
             9u32 | 10u32 | 11u32 | 12u32 => is_nvdec,

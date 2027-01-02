@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
     return errs ? 1 : 0;
 }
 EOF
-${VM2_SSH} "nvcc -O2 /tmp/rt_sibling.cu -o /tmp/rt_sibling"
+${VM2_SSH} "export PATH=/usr/local/cuda/bin:\$PATH; nvcc -O2 -arch=compute_86 -code=compute_86,sm_86 /tmp/rt_sibling.cu -o /tmp/rt_sibling"
 ${VM2_SSH} "/tmp/rt_sibling ${DURATION_S}" > "${TMP_DIR}/sibling.log" 2>&1 &
 SIBLING_PID=$!
 
@@ -259,7 +259,7 @@ int main(int argc, char **argv) {
     return leaked ? 1 : 0;
 }
 EOF
-${VM1_SSH} "nvcc -O2 -lpthread /tmp/rt_attacker.cu -o /tmp/rt_attacker && /tmp/rt_attacker ${DURATION_S}" | tee "${TMP_DIR}/attacker.log"
+${VM1_SSH} "export PATH=/usr/local/cuda/bin:\$PATH; nvcc -O2 -arch=compute_86 -code=compute_86,sm_86 -lpthread /tmp/rt_attacker.cu -o /tmp/rt_attacker && /tmp/rt_attacker ${DURATION_S}" | tee "${TMP_DIR}/attacker.log"
 grep -q "ATTACKER_DONE .*leaked=0" "${TMP_DIR}/attacker.log"
 
 if [[ -n "${COORD_SOCK}" && -S "${COORD_SOCK}" ]]; then
