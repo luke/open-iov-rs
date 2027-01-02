@@ -3321,3 +3321,175 @@ fn prove_guest_bar0_lifecycle_and_traps_ffi() {
         );
     }
 }
+
+/// Phase 2 Kani proof: `VgpuSetPdTable` FFI null/magic guards, root-unmap
+/// suppression (`P1-5c`), unrelated unmap commit preservation, and quarantine.
+#[kani::proof]
+#[kani::unwind(6)]
+fn prove_set_pd_table_ffi_lifecycle_and_unmap() {
+    use core::mem::MaybeUninit;
+    use crate::tcb_ffi::{
+        VGPU_SET_PD_COMMITTED, VGPU_SET_PD_REJECTED_CLOSED, VGPU_SET_PD_REJECTED_ROOT_UNMAPPED,
+        VgpuSetPdSlotC, VgpuSetPdTable, vgpu_set_pd_abort_prep, vgpu_set_pd_begin_prep,
+        vgpu_set_pd_capacity, vgpu_set_pd_commit, vgpu_set_pd_find_by_root, vgpu_set_pd_get,
+        vgpu_set_pd_init, vgpu_set_pd_note_dma_unmap, vgpu_set_pd_purge_object,
+        vgpu_set_pd_purge_root, vgpu_set_pd_quarantine, vgpu_set_pd_reset,
+        vgpu_set_pd_storage_size, vgpu_set_pd_unset, vgpu_set_pd_update_mirror_dma,
+    };
+
+    assert_eq!(vgpu_set_pd_storage_size(), core::mem::size_of::<VgpuSetPdTable>());
+    assert_eq!(vgpu_set_pd_capacity(), 4);
+
+    let mut slot: i32 = -1;
+    let mut info = VgpuSetPdSlotC::default();
+    unsafe {
+        assert_eq!(vgpu_set_pd_init(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(
+            vgpu_set_pd_begin_prep(ptr::null_mut(), 1, 1, 1, 0x1000, 1, &mut slot),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_set_pd_commit(ptr::null_mut(), 1, 0, 1, 2, 3, 0x1000, 1, 0x2000),
+            VGPU_SET_PD_REJECTED_CLOSED
+        );
+
+        let mut storage = MaybeUninit::<VgpuSetPdTable>::zeroed();
+        let tp = storage.as_mut_ptr();
+        // Uninitialized magic rejected fail-closed.
+        assert_eq!(vgpu_set_pd_begin_prep(tp, 1, 1, 1, 0x1000, 1, &mut slot), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_set_pd_init(tp), VGPU_OK);
+
+        let hc: u32 = kani::any();
+        let hd: u32 = kani::any();
+        let hvas: u32 = kani::any();
+        let gpa: u64 = kani::any();
+        kani::assume(gpa >= 0x1000 && gpa <= 0x10_0000 && (gpa & 0xfff) == 0);
+        let is_sys: u32 = if kani::any() { 1 } else { 0 };
+        let overlap_root: bool = kani::any();
+
+        assert_eq!(vgpu_set_pd_begin_prep(tp, 1, hc, hvas, gpa, is_sys, &mut slot), VGPU_OK);
+        assert!(slot >= 0 && (slot as u32) < vgpu_set_pd_capacity());
+
+        if overlap_root {
+            let _ = vgpu_set_pd_note_dma_unmap(tp, gpa, gpa + 0x1000);
+        } else {
+            let _ = vgpu_set_pd_note_dma_unmap(tp, 0x20_0000, 0x20_1000);
+        }
+
+        let out = vgpu_set_pd_commit(tp, 1, slot, hc, hd, hvas, gpa, is_sys, 0x4_0000);
+        if is_sys != 0 && overlap_root {
+            assert_eq!(out, VGPU_SET_PD_REJECTED_ROOT_UNMAPPED);
+            assert_eq!(vgpu_set_pd_get(tp, slot as u32, &mut info), 0);
+        } else {
+            assert_eq!(out, VGPU_SET_PD_COMMITTED);
+            assert_eq!(vgpu_set_pd_get(tp, slot as u32, &mut info), 1);
+            assert_eq!(info.hc, hc);
+            assert_eq!(info.gpa, gpa);
+            assert_eq!(vgpu_set_pd_find_by_root(tp, gpa, is_sys), slot);
+            assert_eq!(vgpu_set_pd_update_mirror_dma(tp, slot as u32, 0x5_0000), VGPU_OK);
+        }
+
+        assert_eq!(vgpu_set_pd_unset(tp, hc, hvas), VGPU_OK);
+        assert_eq!(vgpu_set_pd_purge_object(tp, hc, hd), VGPU_OK);
+        assert_eq!(vgpu_set_pd_purge_root(tp, hc), VGPU_OK);
+        assert_eq!(vgpu_set_pd_abort_prep(tp), VGPU_OK);
+
+        // Quarantine clears all slots and blocks subsequent prep/commit.
+        assert_eq!(vgpu_set_pd_quarantine(tp), VGPU_OK);
+        assert_eq!(
+            vgpu_set_pd_begin_prep(tp, 1, hc, hvas, gpa, is_sys, &mut slot),
+            VGPU_ERR_DENIED
+        );
+        assert_eq!(
+            vgpu_set_pd_commit(tp, 1, 0, hc, hd, hvas, gpa, is_sys, 0x4_0000),
+            VGPU_SET_PD_REJECTED_CLOSED
+        );
+        assert_eq!(vgpu_set_pd_reset(tp), VGPU_OK);
+        assert_eq!(vgpu_set_pd_begin_prep(tp, 1, hc, hvas, gpa, is_sys, &mut slot), VGPU_OK);
+    }
+}
+
+/// Phase 2 Kani proof: `VgpuRpcAdmission` FFI null/magic guards, immutable
+/// untracked-ALLOC blocking (`P1-4`), reconciliation, quarantine, and drain.
+#[kani::proof]
+fn prove_rpc_admission_ffi_untracked_and_drain() {
+    use core::mem::MaybeUninit;
+    use crate::tcb_ffi::{
+        VgpuRpcAdmStatusC, VgpuRpcAdmission, VgpuRpcUntrackedC, vgpu_rpc_adm_begin_alloc,
+        vgpu_rpc_adm_begin_ctrl, vgpu_rpc_adm_begin_free, vgpu_rpc_adm_begin_pd,
+        vgpu_rpc_adm_clear_untracked, vgpu_rpc_adm_end_alloc, vgpu_rpc_adm_end_ctrl,
+        vgpu_rpc_adm_end_free, vgpu_rpc_adm_end_pd, vgpu_rpc_adm_get_untracked, vgpu_rpc_adm_init,
+        vgpu_rpc_adm_note_ambiguous, vgpu_rpc_adm_quarantine, vgpu_rpc_adm_reconcile_untracked,
+        vgpu_rpc_adm_reset, vgpu_rpc_adm_set_unmap_inval, vgpu_rpc_adm_status,
+        vgpu_rpc_adm_storage_size,
+    };
+
+    assert_eq!(
+        vgpu_rpc_adm_storage_size(),
+        core::mem::size_of::<VgpuRpcAdmission>()
+    );
+    let mut tx: u64 = 0;
+    let mut st = VgpuRpcAdmStatusC::default();
+    let mut ut = VgpuRpcUntrackedC::default();
+    unsafe {
+        assert_eq!(vgpu_rpc_adm_init(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_rpc_adm_begin_alloc(ptr::null_mut(), 1, &mut tx), VGPU_ERR_INVAL);
+
+        let mut storage = MaybeUninit::<VgpuRpcAdmission>::zeroed();
+        let ap = storage.as_mut_ptr();
+        assert_eq!(vgpu_rpc_adm_begin_alloc(ap, 1, &mut tx), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_rpc_adm_init(ap), VGPU_OK);
+
+        // Admit ALLOC, record ambiguous, verify subsequent ALLOC blocked until reconciled.
+        let hc: u32 = kani::any();
+        let ho: u32 = kani::any();
+        kani::assume(hc != 0 && ho != 0);
+        assert_eq!(vgpu_rpc_adm_begin_alloc(ap, 1, &mut tx), VGPU_OK);
+        assert_eq!(tx, 1);
+        assert_eq!(vgpu_rpc_adm_note_ambiguous(ap, tx, hc, 0xc1a1_0001, 2, ho), VGPU_OK);
+        // Second note_ambiguous must not overwrite immutable record.
+        assert_eq!(vgpu_rpc_adm_note_ambiguous(ap, tx, 99, 99, 99, 99), VGPU_ERR_DENIED);
+        assert_eq!(vgpu_rpc_adm_end_alloc(ap, tx), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_get_untracked(ap, &mut ut), 1);
+        assert_eq!(ut.tx_id, tx);
+        assert_eq!(ut.guest_hc, hc);
+        assert_eq!(ut.ho, ho);
+        // Blocked while untracked active.
+        assert_eq!(vgpu_rpc_adm_begin_alloc(ap, 1, &mut tx), VGPU_ERR_DENIED);
+        // Wrong object FREE must not clear.
+        assert_eq!(
+            vgpu_rpc_adm_reconcile_untracked(ap, hc, ho.wrapping_add(1), 0, 0, 0),
+            0
+        );
+        // Matching object FREE clears and unblocks ALLOC.
+        assert_eq!(vgpu_rpc_adm_reconcile_untracked(ap, hc, ho, 0, 0, 0), 1);
+        assert_eq!(vgpu_rpc_adm_begin_alloc(ap, 1, &mut tx), VGPU_OK);
+        assert_eq!(tx, 2);
+
+        // FREE blocked during unmap_inval_active, allowed once cleared.
+        assert_eq!(vgpu_rpc_adm_set_unmap_inval(ap, 1), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_begin_free(ap, 1), VGPU_ERR_DENIED);
+        assert_eq!(vgpu_rpc_adm_set_unmap_inval(ap, 0), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_begin_free(ap, 1), VGPU_OK);
+
+        let mut ctx_tx: u64 = 0;
+        assert_eq!(vgpu_rpc_adm_begin_ctrl(ap, 1, &mut ctx_tx), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_begin_pd(ap, 1), VGPU_OK);
+
+        // Quarantine keeps inflight flags intact so drain/reset fails until all exit.
+        assert_eq!(vgpu_rpc_adm_quarantine(ap), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_status(ap, &mut st), VGPU_OK);
+        assert_eq!(st.all_drained, 0);
+        assert_eq!(st.quarantined, 1);
+        assert_eq!(vgpu_rpc_adm_reset(ap), VGPU_ERR_DENIED);
+
+        assert_eq!(vgpu_rpc_adm_end_alloc(ap, tx), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_end_ctrl(ap, ctx_tx), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_end_free(ap), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_end_pd(ap), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_clear_untracked(ap), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_status(ap, &mut st), VGPU_OK);
+        assert_eq!(st.all_drained, 1);
+        assert_eq!(vgpu_rpc_adm_reset(ap), VGPU_OK);
+    }
+}

@@ -1704,6 +1704,89 @@ uint64_t vgpu_host_video_validate_vram_v1(uint64_t req_bytes, uint64_t usable_by
 int32_t  vgpu_host_video_relocate_fb_v1(uint64_t slice_base, uint64_t slice_size, uint64_t rel_off, uint64_t len, uint64_t *out_phys);
 uint32_t vgpu_host_video_allow_disp_rpc_v1(uint32_t is_ctrl, uint32_t id);
 
+/* -------------------------------------------------------------------------
+ * Verus-verified SET_PAGE_DIR table & RPC admission FSM (Phase 2 TCB)
+ * ------------------------------------------------------------------------- */
+#define VGPU_SET_PD_COMMITTED            0u
+#define VGPU_SET_PD_REJECTED_CLOSED      1u
+#define VGPU_SET_PD_REJECTED_ROOT_UNMAPPED 2u
+
+struct vgpu_set_pd_table;
+struct vgpu_rpc_admission;
+
+struct vgpu_set_pd_slot {
+    uint32_t hc;
+    uint32_t hd;
+    uint32_t hvas;
+    uint32_t is_sys;
+    uint64_t gpa;
+    uint64_t mirror_dma;
+};
+
+struct vgpu_rpc_untracked {
+    uint64_t tx_id;
+    uint32_t guest_hc;
+    uint32_t host_hc;
+    uint32_t hp;
+    uint32_t ho;
+};
+
+struct vgpu_rpc_adm_status {
+    uint64_t tx_seq;
+    uint64_t active_alloc_tx_id;
+    uint64_t active_ctrl_tx_id;
+    uint32_t all_drained;
+    uint32_t alloc_inflight;
+    uint32_t ctrl_inflight;
+    uint32_t free_inflight;
+    uint32_t pd_inflight;
+    uint32_t untracked_active;
+    uint32_t quarantined;
+    uint32_t unmap_inval_active;
+};
+
+size_t   vgpu_set_pd_storage_size(void);
+uint32_t vgpu_set_pd_capacity(void);
+int32_t  vgpu_set_pd_init(struct vgpu_set_pd_table *storage);
+int32_t  vgpu_set_pd_begin_prep(struct vgpu_set_pd_table *tbl, uint32_t admission_open,
+                                uint32_t hc, uint32_t hvas, uint64_t gpa, uint32_t is_sys,
+                                int32_t *out_slot);
+int32_t  vgpu_set_pd_abort_prep(struct vgpu_set_pd_table *tbl);
+uint32_t vgpu_set_pd_note_dma_unmap(struct vgpu_set_pd_table *tbl, uint64_t rel_lo, uint64_t rel_hi);
+uint32_t vgpu_set_pd_commit(struct vgpu_set_pd_table *tbl, uint32_t admission_open,
+                            int32_t slot_idx, uint32_t hc, uint32_t hd, uint32_t hvas,
+                            uint64_t gpa, uint32_t is_sys, uint64_t mirror_dma);
+int32_t  vgpu_set_pd_unset(struct vgpu_set_pd_table *tbl, uint32_t hc, uint32_t hvas);
+int32_t  vgpu_set_pd_purge_root(struct vgpu_set_pd_table *tbl, uint32_t hc);
+int32_t  vgpu_set_pd_purge_object(struct vgpu_set_pd_table *tbl, uint32_t hc, uint32_t ho);
+int32_t  vgpu_set_pd_quarantine(struct vgpu_set_pd_table *tbl);
+int32_t  vgpu_set_pd_reset(struct vgpu_set_pd_table *tbl);
+int32_t  vgpu_set_pd_get(const struct vgpu_set_pd_table *tbl, uint32_t idx,
+                         struct vgpu_set_pd_slot *out_slot);
+int32_t  vgpu_set_pd_find_by_root(const struct vgpu_set_pd_table *tbl, uint64_t gpa, uint32_t is_sys);
+int32_t  vgpu_set_pd_update_mirror_dma(struct vgpu_set_pd_table *tbl, uint32_t idx, uint64_t mirror_dma);
+
+size_t   vgpu_rpc_adm_storage_size(void);
+int32_t  vgpu_rpc_adm_init(struct vgpu_rpc_admission *storage);
+int32_t  vgpu_rpc_adm_begin_alloc(struct vgpu_rpc_admission *adm, uint32_t admission_open, uint64_t *out_tx_id);
+int32_t  vgpu_rpc_adm_end_alloc(struct vgpu_rpc_admission *adm, uint64_t tx_id);
+int32_t  vgpu_rpc_adm_note_ambiguous(struct vgpu_rpc_admission *adm, uint64_t tx_id,
+                                     uint32_t guest_hc, uint32_t host_hc, uint32_t hp, uint32_t ho);
+uint32_t vgpu_rpc_adm_reconcile_untracked(struct vgpu_rpc_admission *adm, uint32_t client_h,
+                                          uint32_t obj_h, uint32_t is_root, uint32_t by_tx, uint64_t tx_id);
+int32_t  vgpu_rpc_adm_clear_untracked(struct vgpu_rpc_admission *adm);
+uint32_t vgpu_rpc_adm_get_untracked(const struct vgpu_rpc_admission *adm, struct vgpu_rpc_untracked *out_info);
+int32_t  vgpu_rpc_adm_begin_ctrl(struct vgpu_rpc_admission *adm, uint32_t admission_open, uint64_t *out_tx_id);
+int32_t  vgpu_rpc_adm_end_ctrl(struct vgpu_rpc_admission *adm, uint64_t tx_id);
+int32_t  vgpu_rpc_adm_begin_free(struct vgpu_rpc_admission *adm, uint32_t admission_open);
+int32_t  vgpu_rpc_adm_end_free(struct vgpu_rpc_admission *adm);
+int32_t  vgpu_rpc_adm_begin_pd(struct vgpu_rpc_admission *adm, uint32_t admission_open);
+int32_t  vgpu_rpc_adm_end_pd(struct vgpu_rpc_admission *adm);
+int32_t  vgpu_rpc_adm_set_unmap_inval(struct vgpu_rpc_admission *adm, uint32_t active);
+int32_t  vgpu_rpc_adm_quarantine(struct vgpu_rpc_admission *adm);
+int32_t  vgpu_rpc_adm_reset(struct vgpu_rpc_admission *adm);
+int32_t  vgpu_rpc_adm_status(const struct vgpu_rpc_admission *adm, struct vgpu_rpc_adm_status *out_status);
+
 #ifdef __cplusplus
 }
 #endif

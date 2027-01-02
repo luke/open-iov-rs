@@ -295,10 +295,17 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		up_write(&m->inst_wr_sem);
 		memset(m->tsgs, 0, sizeof(m->tsgs));
-		memset(m->set_pd3, 0, sizeof(m->set_pd3));
+		if (m->set_pd_tbl)
+			(void)vgpu_set_pd_reset(m->set_pd_tbl);
 		mdev_alloc_mem_clear_all_locked(m);
 		if (m->fence_q)
 			(void)vgpu_fence_queue_reset(m->fence_q);
+		mutex_lock(&m->pin_lock);
+		if (m->rpc_adm) {
+			(void)vgpu_rpc_adm_reset(m->rpc_adm);
+			mdev_rpc_adm_sync_mask_locked(m);
+		}
+		mutex_unlock(&m->pin_lock);
 		memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 		memset(m->fence_unapplied_pt, 0, sizeof(m->fence_unapplied_pt));
 		m->mmu_flush_pending = false;
@@ -824,7 +831,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 
 	mutex_lock(&m->pin_lock);
 	/* Reject new pins overlapping an active VFIO unmap invalidation window (Astra R8 #10). */
-	if (m->unmap_inval_active &&
+	if (mdev_rpc_unmap_inval_active(m) &&
 	    mdev_interval_overlaps(iova, iova + PAGE_SIZE,
 				   m->unmap_inval_lo, m->unmap_inval_hi)) {
 		mutex_unlock(&m->pin_lock);
@@ -833,9 +840,9 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	/* Fast path 1: O(1) hit in aligned 2 MiB coalesced IOMMU run cache */
 	hlist_for_each_entry(re, &m->run_ht[rbkt], hnode) {
 		if (re->iova == base2m && re->npages == 512u) {
-			if (record_alloc && m->rpc_alloc_inflight)
+			if (record_alloc && mdev_rpc_alloc_inflight(m))
 				mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
-			else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+			else if (record_alloc && mdev_rpc_ctrl_inflight(m))
 				mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 			*out_dma = (u64)re->dma + (gpa - base2m);
 			if (out_in_2m_run)
@@ -849,9 +856,9 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 		re = mdev_run_rb_find_locked(m, iova);
 		if (re) {
 			u64 r_end = re->iova + ((u64)re->npages << 12);
-			if (record_alloc && m->rpc_alloc_inflight)
+			if (record_alloc && mdev_rpc_alloc_inflight(m))
 				mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
-			else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+			else if (record_alloc && mdev_rpc_ctrl_inflight(m))
 				mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 			*out_dma = (u64)re->dma + (gpa - re->iova);
 			if (out_in_2m_run)
@@ -864,9 +871,9 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	/* Fast path 2: O(1) hit in 4 KiB fallback page cache */
 	hlist_for_each_entry(pe, &m->pin_ht[bkt], hnode) {
 		if (pe->iova == iova) {
-			if (record_alloc && m->rpc_alloc_inflight)
+			if (record_alloc && mdev_rpc_alloc_inflight(m))
 				mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
-			else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+			else if (record_alloc && mdev_rpc_ctrl_inflight(m))
 				mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 			*out_dma = (u64)pe->dma + pg_off;
 			if (out_in_2m_run)
@@ -886,7 +893,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	if (!mdev_is_zero_fb(m) &&
 	    m->run_fail[(base2m >> 21) & (ARRAY_SIZE(m->run_fail) - 1u)] != (base2m | 1ULL) &&
 	    !mdev_run_rb_overlaps_locked(m, base2m, base2m + (2ULL << 20)) &&
-	    !(m->unmap_inval_active &&
+	    !(mdev_rpc_unmap_inval_active(m) &&
 	      mdev_interval_overlaps(base2m, base2m + (2ULL << 20),
 				     m->unmap_inval_lo, m->unmap_inval_hi))) {
 		struct page **pages = kmalloc_array(512u, sizeof(struct page *), GFP_KERNEL);
@@ -932,9 +939,9 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 									list_add_tail(&re->lnode, &m->run_list);
 									mdev_run_rb_insert_locked(m, re);
 									m->run_count++;
-									if (record_alloc && m->rpc_alloc_inflight)
+									if (record_alloc && mdev_rpc_alloc_inflight(m))
 										mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
-									else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+									else if (record_alloc && mdev_rpc_ctrl_inflight(m))
 										mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 									*out_dma = (u64)dma + (gpa - base2m);
 									if (out_in_2m_run)
@@ -998,9 +1005,9 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	list_add_tail(&pe->lnode, &m->pin_list);
 	mdev_pin_rb_insert_locked(m, pe);
 	m->pin_count++;
-	if (record_alloc && m->rpc_alloc_inflight)
+	if (record_alloc && mdev_rpc_alloc_inflight(m))
 		mdev_rpc_note_alloc_sys_range_locked(m, iova, PAGE_SIZE);
-	else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+	else if (record_alloc && mdev_rpc_ctrl_inflight(m))
 		mdev_rpc_note_ctrl_sys_range_locked(m, iova, PAGE_SIZE);
 	*out_dma = (u64)dma + pg_off;
 	if (out_in_2m_run)
@@ -1399,7 +1406,7 @@ static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev
 		return NULL;
 	}
 	if (record_alloc) {
-		if (m->rpc_alloc_inflight) {
+		if (mdev_rpc_alloc_inflight(m)) {
 			ce->owner_tx_id = m->rpc_alloc_tx_id;
 			if (m->rpc_alloc_guest_hc != 0u && m->rpc_alloc_guest_ho != 0u) {
 				ce->owned_by_obj = true;
@@ -1408,7 +1415,7 @@ static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev
 				ce->owner_hp = m->rpc_alloc_guest_hp;
 				ce->owner_ho = m->rpc_alloc_guest_ho;
 			}
-		} else if (m->rpc_ctrl_bounce_inflight) {
+		} else if (mdev_rpc_ctrl_inflight(m)) {
 			ce->owner_tx_id = m->rpc_ctrl_bounce_tx_id;
 			if (m->rpc_ctrl_bounce_hc != 0u && m->rpc_ctrl_bounce_ho != 0u) {
 				ce->owned_by_obj = true;
@@ -1486,7 +1493,7 @@ static int mdev_pin_span_iommu_ex(struct vgpu_rs_mdev *m, u64 first_pg, u32 npag
 		return -ENODEV;
 
 	mutex_lock(&m->pin_lock);
-	if (m->unmap_inval_active &&
+	if (mdev_rpc_unmap_inval_active(m) &&
 	    mdev_interval_overlaps(first_pg, span_end, m->unmap_inval_lo, m->unmap_inval_hi)) {
 		mutex_unlock(&m->pin_lock);
 		return -EBUSY;
@@ -1495,9 +1502,9 @@ static int mdev_pin_span_iommu_ex(struct vgpu_rs_mdev *m, u64 first_pg, u32 npag
 	if (re) {
 		u64 r_end = re->iova + ((u64)re->npages << 12);
 		if (span_end <= r_end) {
-			if (record_alloc && m->rpc_alloc_inflight)
+			if (record_alloc && mdev_rpc_alloc_inflight(m))
 				mdev_rpc_note_alloc_sys_range_locked(m, first_pg, span_bytes);
-			else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+			else if (record_alloc && mdev_rpc_ctrl_inflight(m))
 				mdev_rpc_note_ctrl_sys_range_locked(m, first_pg, span_bytes);
 			if (out_dma)
 				*out_dma = (u64)re->dma + (first_pg - re->iova);
@@ -1528,7 +1535,7 @@ static int mdev_pin_span_iommu_ex(struct vgpu_rs_mdev *m, u64 first_pg, u32 npag
 			if (re->iova <= first_pg && span_end <= r_end) {
 				bool same_owner = false;
 
-				if (record_alloc && m->rpc_alloc_inflight) {
+				if (record_alloc && mdev_rpc_alloc_inflight(m)) {
 					same_owner = (re->owned_by_obj &&
 						      re->owner_is_chan == m->rpc_alloc_is_chan &&
 						      !re->pinned_until_teardown &&
@@ -1537,7 +1544,7 @@ static int mdev_pin_span_iommu_ex(struct vgpu_rs_mdev *m, u64 first_pg, u32 npag
 						      m->rpc_alloc_guest_ho != 0u &&
 						      re->owner_hc == m->rpc_alloc_guest_hc &&
 						      re->owner_ho == m->rpc_alloc_guest_ho);
-				} else if (record_alloc && m->rpc_ctrl_bounce_inflight) {
+				} else if (record_alloc && mdev_rpc_ctrl_inflight(m)) {
 					same_owner = (re->owned_by_obj &&
 						      re->owner_is_chan == m->rpc_ctrl_bounce_owner_is_chan &&
 						      !re->pinned_until_teardown &&
@@ -1548,9 +1555,9 @@ static int mdev_pin_span_iommu_ex(struct vgpu_rs_mdev *m, u64 first_pg, u32 npag
 						      re->owner_ho == m->rpc_ctrl_bounce_ho);
 				}
 				if (same_owner) {
-					if (record_alloc && m->rpc_alloc_inflight)
+					if (record_alloc && mdev_rpc_alloc_inflight(m))
 						mdev_rpc_note_alloc_sys_range_locked(m, first_pg, span_bytes);
-					else if (record_alloc && m->rpc_ctrl_bounce_inflight)
+					else if (record_alloc && mdev_rpc_ctrl_inflight(m))
 						re->active_ctrl_tx_id = m->rpc_ctrl_bounce_tx_id;
 					if (out_dma)
 						*out_dma = (u64)re->dma + (first_pg - re->iova);
@@ -1618,7 +1625,7 @@ static int mdev_pin_span_iommu_ex(struct vgpu_rs_mdev *m, u64 first_pg, u32 npag
 	re->dma = dma;
 	if (use_alias) {
 		re->is_alias_run = true;
-		if (record_alloc && m->rpc_alloc_inflight) {
+		if (record_alloc && mdev_rpc_alloc_inflight(m)) {
 			re->owner_tx_id = m->rpc_alloc_tx_id;
 			if (m->rpc_alloc_guest_hc != 0u && m->rpc_alloc_guest_ho != 0u) {
 				re->owned_by_obj = !m->rpc_alloc_parent_dup_shared;
@@ -1629,7 +1636,7 @@ static int mdev_pin_span_iommu_ex(struct vgpu_rs_mdev *m, u64 first_pg, u32 npag
 				re->owner_hp = m->rpc_alloc_guest_hp;
 				re->owner_ho = m->rpc_alloc_guest_ho;
 			}
-		} else if (record_alloc && m->rpc_ctrl_bounce_inflight) {
+		} else if (record_alloc && mdev_rpc_ctrl_inflight(m)) {
 			re->owner_tx_id = m->rpc_ctrl_bounce_tx_id;
 			if (m->rpc_ctrl_bounce_hc != 0u && m->rpc_ctrl_bounce_ho != 0u) {
 				re->owned_by_obj = !m->rpc_ctrl_bounce_dup_shared;
@@ -1655,9 +1662,9 @@ static int mdev_pin_span_iommu_ex(struct vgpu_rs_mdev *m, u64 first_pg, u32 npag
 	}
 	if (npages >= 16u)
 		atomic64_inc(&m->prof_large_sys_ok);
-	if (record_alloc && m->rpc_alloc_inflight)
+	if (record_alloc && mdev_rpc_alloc_inflight(m))
 		mdev_rpc_note_alloc_sys_range_locked(m, first_pg, span_bytes);
-	else if (!use_alias && record_alloc && m->rpc_ctrl_bounce_inflight)
+	else if (!use_alias && record_alloc && mdev_rpc_ctrl_inflight(m))
 		mdev_rpc_note_ctrl_sys_range_locked(m, first_pg, span_bytes);
 	if (out_dma)
 		*out_dma = (u64)dma;
@@ -1897,6 +1904,10 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	m->rel_fsm = NULL;
 	kvfree(m->fence_q);
 	m->fence_q = NULL;
+	kvfree(m->set_pd_tbl);
+	m->set_pd_tbl = NULL;
+	kvfree(m->rpc_adm);
+	m->rpc_adm = NULL;
 	kvfree(m->bar1_scratch);
 	m->bar1_scratch = NULL;
 	kvfree(m->vas_scratch);
@@ -1951,6 +1962,14 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		mutex_lock(&m->chan_lock);
 		if (m->fence_q)
 			(void)vgpu_fence_queue_reset(m->fence_q);
+		if (m->set_pd_tbl)
+			(void)vgpu_set_pd_reset(m->set_pd_tbl);
+		mutex_lock(&m->pin_lock);
+		if (m->rpc_adm) {
+			(void)vgpu_rpc_adm_reset(m->rpc_adm);
+			mdev_rpc_adm_sync_mask_locked(m);
+		}
+		mutex_unlock(&m->pin_lock);
 		memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 		memset(m->fence_unapplied_pt, 0, sizeof(m->fence_unapplied_pt));
 		m->mmu_flush_pending = false;
@@ -2432,6 +2451,14 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 	if (m->rel_fsm)
 		(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
 	m->teardown_quarantined = true;
+	if (m->set_pd_tbl)
+		(void)vgpu_set_pd_quarantine(m->set_pd_tbl);
+	mutex_lock(&m->pin_lock);
+	if (m->rpc_adm) {
+		(void)vgpu_rpc_adm_quarantine(m->rpc_adm);
+		mdev_rpc_adm_sync_mask_locked(m);
+	}
+	mutex_unlock(&m->pin_lock);
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 		if (m->chans[ci].pending_submit_seq != 0ULL)
 			m->chans[ci].pending_submit_canceled = true;
@@ -2445,9 +2472,9 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 		return VGPU_VM_ISO_NEED_PF_STOP;
 
 	if (wait_event_timeout(m->alloc_wq,
-			       !READ_ONCE(m->rpc_alloc_inflight),
+			       mdev_rpc_all_drained(m),
 			       msecs_to_jiffies(5000)) == 0 &&
-	    READ_ONCE(m->rpc_alloc_inflight))
+	    !mdev_rpc_all_drained(m))
 		return VGPU_VM_ISO_NEED_PF_STOP;
 
 	if (READ_ONCE(d->pf_fatal_reset) ||
@@ -3723,30 +3750,33 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	m->unmap_inval_hi = rel_hi;
 	m->unmap_raw_lo = iova;
 	m->unmap_raw_hi = end;
-	m->unmap_inval_active = true;
+	if (m->rpc_adm) {
+		(void)vgpu_rpc_adm_set_unmap_inval(m->rpc_adm, 1u);
+		mdev_rpc_adm_sync_mask_locked(m);
+	}
 	/* Cancel overlapping unsubmitted ALLOC and wait until rollback/commit
 	 * finishes so no uncommitted alias lingers when alias_run_list is inspected.
 	 * Likewise cancel/wait ONLY for an overlapping RM_CONTROL transaction. */
-	if (m->rpc_alloc_inflight && mdev_rpc_alloc_overlaps_locked(m, rel_lo, rel_hi)) {
+	if (mdev_rpc_alloc_inflight(m) && mdev_rpc_alloc_overlaps_locked(m, rel_lo, rel_hi)) {
 		if (!m->rpc_alloc_submitted)
 			m->rpc_alloc_canceled = true;
 		alloc_wait_tx = m->rpc_alloc_tx_id;
 	}
-	if (m->rpc_ctrl_bounce_inflight &&
+	if (mdev_rpc_ctrl_inflight(m) &&
 	    mdev_rpc_ctrl_overlaps_locked(m, rel_lo, rel_hi, iova, end)) {
 		if (!m->rpc_ctrl_bounce_submitted)
 			m->rpc_ctrl_bounce_canceled = true;
 		ctrl_wait_tx = m->rpc_ctrl_bounce_tx_id;
 	}
 	{
-		bool free_wait = m->rpc_free_inflight;
+		bool free_wait = mdev_rpc_free_inflight(m);
 		mutex_unlock(&m->pin_lock);
 		mutex_unlock(&m->pt_lock);
 
 		if (alloc_wait_tx != 0ULL) {
 			mutex_unlock(&m->chan_lock);
 			if (wait_event_timeout(m->alloc_wq,
-					       !READ_ONCE(m->rpc_alloc_inflight) ||
+					       !mdev_rpc_alloc_inflight(m) ||
 					       READ_ONCE(m->rpc_alloc_tx_id) != alloc_wait_tx,
 					       msecs_to_jiffies(32000)) == 0)
 				need_vm_escalate = true;
@@ -3755,7 +3785,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		if (ctrl_wait_tx != 0ULL) {
 			mutex_unlock(&m->chan_lock);
 			if (wait_event_timeout(m->alloc_wq,
-					       !READ_ONCE(m->rpc_ctrl_bounce_inflight) ||
+					       !mdev_rpc_ctrl_inflight(m) ||
 					       READ_ONCE(m->rpc_ctrl_bounce_tx_id) != ctrl_wait_tx,
 					       msecs_to_jiffies(32000)) == 0)
 				need_vm_escalate = true;
@@ -3764,7 +3794,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		if (free_wait) {
 			mutex_unlock(&m->chan_lock);
 			if (wait_event_timeout(m->alloc_wq,
-					       !READ_ONCE(m->rpc_free_inflight),
+					       !mdev_rpc_free_inflight(m),
 					       msecs_to_jiffies(32000)) == 0) {
 				free_drain_timed_out = true;
 				need_vm_escalate = true;
@@ -3827,24 +3857,27 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		u64 u_tx_id = 0ULL;
 
 		mutex_lock(&m->pin_lock);
-		if (m->rpc_alloc_untracked) {
-			if (m->rpc_alloc_pin_ovf) {
-				untracked_ov = true;
-			} else {
-				u32 uk;
-				for (uk = 0; uk < m->rpc_alloc_pin_cnt; uk++) {
-					if (mdev_interval_overlaps(m->rpc_alloc_pin_lo[uk],
-								   m->rpc_alloc_pin_hi[uk],
-								   rel_lo, rel_hi)) {
-						untracked_ov = true;
-						break;
+		{
+			struct vgpu_rpc_untracked ut;
+			if (m->rpc_adm && vgpu_rpc_adm_get_untracked(m->rpc_adm, &ut) == 1u) {
+				if (m->rpc_alloc_pin_ovf) {
+					untracked_ov = true;
+				} else {
+					u32 uk;
+					for (uk = 0; uk < m->rpc_alloc_pin_cnt; uk++) {
+						if (mdev_interval_overlaps(m->rpc_alloc_pin_lo[uk],
+									   m->rpc_alloc_pin_hi[uk],
+									   rel_lo, rel_hi)) {
+							untracked_ov = true;
+							break;
+						}
 					}
 				}
+				u_hc = ut.host_hc;
+				u_hp = ut.hp;
+				u_ho = ut.ho;
+				u_tx_id = ut.tx_id;
 			}
-			u_hc = m->rpc_alloc_host_hc;
-			u_hp = m->rpc_alloc_hp;
-			u_ho = m->rpc_alloc_ho;
-			u_tx_id = m->rpc_alloc_untracked_tx_id;
 		}
 		mutex_unlock(&m->pin_lock);
 		if (untracked_ov) {
@@ -4136,14 +4169,8 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		 * SYS guest_pdb whose guest page is being unmapped (its host mirror root
 		 * page is zeroed and flushed below) so subsequent VAS syncs on surviving
 		 * channels do not fail with -ENOENT during process teardown. */
-		for (ci = 0; ci < ARRAY_SIZE(m->set_pd3); ci++) {
-			if (m->set_pd3[ci].active && m->set_pd3[ci].is_sys &&
-			    mdev_page_range_overlaps(m->set_pd3[ci].gpa, 0x1000ULL, rel_lo, rel_hi))
-				m->set_pd3[ci].active = false;
-		}
-		if (m->rpc_pd_prep_valid && m->rpc_pd_prep_is_sys &&
-		    mdev_page_range_overlaps(m->rpc_pd_prep_gpa, 0x1000ULL, rel_lo, rel_hi))
-			m->rpc_pd_prep_unmapped = true;
+		if (m->set_pd_tbl)
+			(void)vgpu_set_pd_note_dma_unmap(m->set_pd_tbl, rel_lo, rel_hi);
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			struct vgpu_guest_chan *ch = &m->chans[ci];
 			unsigned long pflags;
@@ -4229,8 +4256,15 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			if (m->rel_fsm)
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
 			m->teardown_quarantined = true;
-			/* Revoke BAR1 root and clear set_pd3 before dropping chan_lock (C-1). */
-			memset(m->set_pd3, 0, sizeof(m->set_pd3));
+			/* Revoke BAR1 root and quarantine set_pd_tbl + rpc_adm before dropping chan_lock (C-1). */
+			if (m->set_pd_tbl)
+				(void)vgpu_set_pd_quarantine(m->set_pd_tbl);
+			mutex_lock(&m->pin_lock);
+			if (m->rpc_adm) {
+				(void)vgpu_rpc_adm_quarantine(m->rpc_adm);
+				mdev_rpc_adm_sync_mask_locked(m);
+			}
+			mutex_unlock(&m->pin_lock);
 			spin_lock_irqsave(&m->bar_root_lock, rflags);
 			m->bar1_revoked = true;
 			m->bar1_pd3e = 0ULL;
@@ -4263,18 +4297,15 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			}
 			if (drained_ok) {
 				drain_rc = wait_event_timeout(m->alloc_wq,
-							      !READ_ONCE(m->rpc_alloc_inflight) &&
-							      !READ_ONCE(m->rpc_ctrl_bounce_inflight) &&
-							      !READ_ONCE(m->rpc_free_inflight) &&
-							      !READ_ONCE(m->rpc_pd_inflight),
+							      mdev_rpc_all_drained(m),
 							      msecs_to_jiffies(32000));
 				if (drain_rc == 0) {
 					pr_err("vgpu_rs[vm%u]: dma_unmap escalation timed out waiting for RPC drain (alloc=%d ctrl=%d free=%d pd=%d)\n",
 					       m->vm_id,
-					       READ_ONCE(m->rpc_alloc_inflight) ? 1 : 0,
-					       READ_ONCE(m->rpc_ctrl_bounce_inflight) ? 1 : 0,
-					       READ_ONCE(m->rpc_free_inflight) ? 1 : 0,
-					       READ_ONCE(m->rpc_pd_inflight) ? 1 : 0);
+					       mdev_rpc_alloc_inflight(m) ? 1 : 0,
+					       mdev_rpc_ctrl_inflight(m) ? 1 : 0,
+					       mdev_rpc_free_inflight(m) ? 1 : 0,
+					       mdev_rpc_pd_inflight(m) ? 1 : 0);
 					drained_ok = false;
 					need_pf_halt = true;
 				}
@@ -4311,8 +4342,10 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				up_write(&m->inst_wr_sem);
 				mutex_lock(&m->pin_lock);
-				m->rpc_alloc_untracked = false;
-				m->rpc_alloc_untracked_tx_id = 0ULL;
+				if (m->rpc_adm) {
+					(void)vgpu_rpc_adm_clear_untracked(m->rpc_adm);
+					mdev_rpc_adm_sync_mask_locked(m);
+				}
 				mutex_unlock(&m->pin_lock);
 			} else {
 				/* Drain timeout or VM root teardown failure: retain ownership
@@ -4536,7 +4569,10 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			}
 		}
 	}
-	m->unmap_inval_active = false;
+	if (m->rpc_adm) {
+		(void)vgpu_rpc_adm_set_unmap_inval(m->rpc_adm, 0u);
+		mdev_rpc_adm_sync_mask_locked(m);
+	}
 	mutex_unlock(&m->pin_lock);
 	mutex_unlock(&m->pt_lock);
 	if (free_unmap_dmas) {
@@ -4898,6 +4934,9 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->tmap = kvzalloc(vgpu_tokenmap_storage_size(), GFP_KERNEL);
 	m->rel_fsm = kvzalloc(vgpu_release_storage_size(), GFP_KERNEL);
 	m->fence_q = kvzalloc(vgpu_fence_queue_storage_size(), GFP_KERNEL);
+	m->set_pd_tbl = kvzalloc(vgpu_set_pd_storage_size(), GFP_KERNEL);
+	m->rpc_adm = kvzalloc(vgpu_rpc_adm_storage_size(), GFP_KERNEL);
+	atomic_set(&m->rpc_adm_mask, 0);
 	m->bar1_scratch = kvzalloc(vgpu_bar1_scratch_size(), GFP_KERNEL);
 	m->vas_scratch = kvzalloc(vgpu_vas_scratch_size(), GFP_KERNEL);
 	m->ce_batch_state = kvzalloc(vgpu_ce_batch_size_v1(), GFP_KERNEL);
@@ -4907,6 +4946,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->rpc_frame_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->bar1_slot = VGPU_MDEV_BAR1_MAX_SLOTS_CAP;
 	if (!m->bar0_model || !m->hmap || !m->tmap || !m->rel_fsm || !m->fence_q ||
+	    !m->set_pd_tbl || !m->rpc_adm ||
 	    !m->bar1_scratch || !m->vas_scratch || !m->ce_batch_state ||
 	    !m->rpc_req_buf || !m->rpc_tx_host_buf || !m->rpc_rsp_buf || !m->rpc_frame_buf) {
 		rc = -ENOMEM;
@@ -4915,6 +4955,8 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	if (vgpu_handlemap_init(m->hmap) != VGPU_OK ||
 	    vgpu_tokenmap_init(m->tmap) != VGPU_OK ||
 	    vgpu_fence_queue_init(m->fence_q) != VGPU_OK ||
+	    vgpu_set_pd_init(m->set_pd_tbl) != VGPU_OK ||
+	    vgpu_rpc_adm_init(m->rpc_adm) != VGPU_OK ||
 	    vgpu_bar1_scratch_set_hash_key_v1(m->bar1_scratch, d->pt_hash_key[0],
 					      d->pt_hash_key[1]) != VGPU_OK ||
 	    vgpu_vas_scratch_set_hash_key_v1(m->vas_scratch, d->pt_hash_key[0],
@@ -5629,6 +5671,14 @@ static int mdev_resume_vram_slice(struct vgpu_rs_mdev *m, u64 target_bytes)
 
 	if (m->fence_q)
 		(void)vgpu_fence_queue_reset(m->fence_q);
+	if (m->set_pd_tbl)
+		(void)vgpu_set_pd_reset(m->set_pd_tbl);
+	mutex_lock(&m->pin_lock);
+	if (m->rpc_adm) {
+		(void)vgpu_rpc_adm_reset(m->rpc_adm);
+		mdev_rpc_adm_sync_mask_locked(m);
+	}
+	mutex_unlock(&m->pin_lock);
 	memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 	memset(m->fence_unapplied_pt, 0, sizeof(m->fence_unapplied_pt));
 	memset(m->bar1_pd0_cache, 0, sizeof(m->bar1_pd0_cache));

@@ -2410,3 +2410,100 @@ fn ffi_set_pd_commit_suppression_fails_closed() {
     assert_eq!(mock.last_reply_res, 0);
     assert_eq!(mock.last_reply_inner_status, 0);
 }
+
+#[test]
+fn ffi_set_pd_table_and_rpc_admission_lifecycle() {
+    use core::mem::MaybeUninit;
+    use vgpu_ffi::{
+        VGPU_ERR_DENIED, VGPU_SET_PD_COMMITTED, VGPU_SET_PD_REJECTED_CLOSED,
+        VGPU_SET_PD_REJECTED_ROOT_UNMAPPED, VgpuRpcAdmStatusC, VgpuRpcAdmission,
+        VgpuRpcUntrackedC, VgpuSetPdSlotC, VgpuSetPdTable, vgpu_rpc_adm_begin_alloc,
+        vgpu_rpc_adm_begin_ctrl, vgpu_rpc_adm_begin_free, vgpu_rpc_adm_begin_pd,
+        vgpu_rpc_adm_end_alloc, vgpu_rpc_adm_end_ctrl, vgpu_rpc_adm_end_free, vgpu_rpc_adm_end_pd,
+        vgpu_rpc_adm_get_untracked, vgpu_rpc_adm_init, vgpu_rpc_adm_note_ambiguous,
+        vgpu_rpc_adm_quarantine, vgpu_rpc_adm_reconcile_untracked, vgpu_rpc_adm_reset,
+        vgpu_rpc_adm_set_unmap_inval, vgpu_rpc_adm_status, vgpu_set_pd_begin_prep,
+        vgpu_set_pd_commit, vgpu_set_pd_find_by_root, vgpu_set_pd_get, vgpu_set_pd_init,
+        vgpu_set_pd_note_dma_unmap, vgpu_set_pd_purge_root, vgpu_set_pd_quarantine,
+        vgpu_set_pd_reset, vgpu_set_pd_update_mirror_dma,
+    };
+
+    let mut pd_raw = MaybeUninit::<VgpuSetPdTable>::zeroed();
+    let pd = pd_raw.as_mut_ptr();
+    let mut adm_raw = MaybeUninit::<VgpuRpcAdmission>::zeroed();
+    let adm = adm_raw.as_mut_ptr();
+    unsafe {
+        assert_eq!(vgpu_set_pd_init(pd), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_init(adm), VGPU_OK);
+
+        // 1. Overlapping SYS root unmap rejects commit with REJECTED_ROOT_UNMAPPED.
+        let mut s0 = -1i32;
+        assert_eq!(vgpu_set_pd_begin_prep(pd, 1, 0x10, 0x20, 0x8000, 1, &raw mut s0), VGPU_OK);
+        assert_eq!(vgpu_set_pd_note_dma_unmap(pd, 0x8000, 0x9000), 0);
+        assert_eq!(
+            vgpu_set_pd_commit(pd, 1, s0, 0x10, 0x11, 0x20, 0x8000, 1, 0x4_0000),
+            VGPU_SET_PD_REJECTED_ROOT_UNMAPPED
+        );
+        let mut info = VgpuSetPdSlotC::default();
+        assert_eq!(vgpu_set_pd_get(pd, s0.cast_unsigned(), &raw mut info), 0);
+
+        // 2. Unrelated unmap preserves commit; find_by_root + mirror_dma update work.
+        assert_eq!(vgpu_set_pd_begin_prep(pd, 1, 0x10, 0x20, 0xa000, 1, &raw mut s0), VGPU_OK);
+        assert_eq!(vgpu_set_pd_note_dma_unmap(pd, 0x20000, 0x21000), 0);
+        assert_eq!(
+            vgpu_set_pd_commit(pd, 1, s0, 0x10, 0x11, 0x20, 0xa000, 1, 0x5_0000),
+            VGPU_SET_PD_COMMITTED
+        );
+        assert_eq!(vgpu_set_pd_find_by_root(pd, 0xa000, 1), s0);
+        assert_eq!(vgpu_set_pd_update_mirror_dma(pd, s0.cast_unsigned(), 0x6_0000), VGPU_OK);
+        assert_eq!(vgpu_set_pd_get(pd, s0.cast_unsigned(), &raw mut info), 1);
+        assert_eq!(info.mirror_dma, 0x6_0000);
+
+        // 3. Subsequent unmap of 0xa000 deactivates active SYS slot; quarantine blocks all.
+        assert_eq!(vgpu_set_pd_note_dma_unmap(pd, 0xa000, 0xb000), 1);
+        assert_eq!(vgpu_set_pd_get(pd, s0.cast_unsigned(), &raw mut info), 0);
+        assert_eq!(vgpu_set_pd_purge_root(pd, 0x10), VGPU_OK);
+        assert_eq!(vgpu_set_pd_quarantine(pd), VGPU_OK);
+        assert_eq!(
+            vgpu_set_pd_begin_prep(pd, 1, 0x10, 0x20, 0xc000, 0, &raw mut s0),
+            VGPU_ERR_DENIED
+        );
+        assert_eq!(
+            vgpu_set_pd_commit(pd, 1, 0, 0x10, 0x11, 0x20, 0xc000, 0, 0x7_0000),
+            VGPU_SET_PD_REJECTED_CLOSED
+        );
+        assert_eq!(vgpu_set_pd_reset(pd), VGPU_OK);
+
+        // 4. RpcAdmissionState: untracked ALLOC blocks new ALLOCs until reconciled,
+        //    and quarantine preserves inflight drain flags until all exit.
+        let mut tx = 0u64;
+        assert_eq!(vgpu_rpc_adm_begin_alloc(adm, 1, &raw mut tx), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_note_ambiguous(adm, tx, 0x100, 0xc1a1_0001, 0x101, 0x102), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_end_alloc(adm, tx), VGPU_OK);
+        let mut ut = VgpuRpcUntrackedC::default();
+        assert_eq!(vgpu_rpc_adm_get_untracked(adm, &raw mut ut), 1);
+        assert_eq!(ut.tx_id, tx);
+        assert_eq!(vgpu_rpc_adm_begin_alloc(adm, 1, &raw mut tx), VGPU_ERR_DENIED);
+        assert_eq!(vgpu_rpc_adm_reconcile_untracked(adm, 0x100, 0x999, 0, 0, 0), 0);
+        assert_eq!(vgpu_rpc_adm_reconcile_untracked(adm, 0x100, 0x102, 0, 0, 0), 1);
+
+        assert_eq!(vgpu_rpc_adm_set_unmap_inval(adm, 1), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_begin_free(adm, 1), VGPU_ERR_DENIED);
+        assert_eq!(vgpu_rpc_adm_set_unmap_inval(adm, 0), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_begin_free(adm, 1), VGPU_OK);
+        let mut ctx_tx = 0u64;
+        assert_eq!(vgpu_rpc_adm_begin_ctrl(adm, 1, &raw mut ctx_tx), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_begin_pd(adm, 1), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_quarantine(adm), VGPU_OK);
+        let mut st = VgpuRpcAdmStatusC::default();
+        assert_eq!(vgpu_rpc_adm_status(adm, &raw mut st), VGPU_OK);
+        assert_eq!(st.all_drained, 0);
+        assert_eq!(vgpu_rpc_adm_reset(adm), VGPU_ERR_DENIED);
+        assert_eq!(vgpu_rpc_adm_end_free(adm), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_end_ctrl(adm, ctx_tx), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_end_pd(adm), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_status(adm, &raw mut st), VGPU_OK);
+        assert_eq!(st.all_drained, 1);
+        assert_eq!(vgpu_rpc_adm_reset(adm), VGPU_OK);
+    }
+}
