@@ -38,9 +38,6 @@ static inline u64 shadow_sys_pte4k_v3(dma_addr_t dma, bool read_only)
 }
 
 static atomic_t g_pf_shadow_chans = ATOMIC_INIT(0);
-static DEFINE_SPINLOCK(g_shadow_quarantine_lock);
-static LIST_HEAD(g_shadow_quarantined_list);
-static size_t g_shadow_quarantined_bytes;
 
 u32 vgpu_ce_shadow_pf_active_count(void)
 {
@@ -48,14 +45,16 @@ u32 vgpu_ce_shadow_pf_active_count(void)
 	return v > 0 ? (u32)v : 0u;
 }
 
-size_t vgpu_ce_shadow_quarantined_bytes(void)
+size_t vgpu_ce_shadow_quarantined_bytes(struct vgpu_ce_shadow_quarantine *q)
 {
 	unsigned long flags;
 	size_t b;
 
-	spin_lock_irqsave(&g_shadow_quarantine_lock, flags);
-	b = g_shadow_quarantined_bytes;
-	spin_unlock_irqrestore(&g_shadow_quarantine_lock, flags);
+	if (!q)
+		return 0;
+	spin_lock_irqsave(&q->lock, flags);
+	b = q->bytes;
+	spin_unlock_irqrestore(&q->lock, flags);
 	return b;
 }
 
@@ -346,42 +345,47 @@ void vgpu_ce_shadow_free_isolated(struct vgpu_ce_shadow_chan *sc)
 	shadow_free_dma_resources(sc);
 }
 
-void vgpu_ce_shadow_quarantine_handoff(struct vgpu_ce_shadow_chan *sc)
+void vgpu_ce_shadow_quarantine_handoff(struct vgpu_ce_shadow_quarantine *q,
+				       struct vgpu_ce_shadow_chan *sc)
 {
 	unsigned long flags;
 
-	if (!sc)
+	if (!sc || !q)
 		return;
 	/* Detach VM quota pointer so later VM teardown cannot UAF it, while
-	 * keeping every DMA mapping pinned in the module-lifetime quarantine list. */
+	 * keeping every DMA mapping pinned in the per-PF quarantine list. */
 	if (sc->vm_quota_cnt) {
 		atomic_dec(sc->vm_quota_cnt);
 		sc->vm_quota_cnt = NULL;
 	}
-	spin_lock_irqsave(&g_shadow_quarantine_lock, flags);
-	list_add_tail(&sc->lnode, &g_shadow_quarantined_list);
-	g_shadow_quarantined_bytes += sc->total_dma_bytes;
-	spin_unlock_irqrestore(&g_shadow_quarantine_lock, flags);
+	sc->quarantine = q;
+	spin_lock_irqsave(&q->lock, flags);
+	list_add_tail(&sc->lnode, &q->list);
+	q->bytes += sc->total_dma_bytes;
+	spin_unlock_irqrestore(&q->lock, flags);
 }
 
 #ifdef VGPU_FAULT_TEST
-void vgpu_ce_shadow_test_reclaim_quarantined(struct pci_dev *pdev)
+void vgpu_ce_shadow_test_reclaim_quarantined(struct vgpu_ce_shadow_quarantine *q,
+					     struct pci_dev *pdev)
 {
 	LIST_HEAD(tmp);
 	struct vgpu_ce_shadow_chan *sc, *sc_tmp;
 	unsigned long flags;
 
-	spin_lock_irqsave(&g_shadow_quarantine_lock, flags);
-	list_for_each_entry_safe(sc, sc_tmp, &g_shadow_quarantined_list, lnode) {
+	if (!q)
+		return;
+	spin_lock_irqsave(&q->lock, flags);
+	list_for_each_entry_safe(sc, sc_tmp, &q->list, lnode) {
 		if (pdev && sc->pdev != pdev)
 			continue;
 		list_move_tail(&sc->lnode, &tmp);
-		if (g_shadow_quarantined_bytes >= sc->total_dma_bytes)
-			g_shadow_quarantined_bytes -= sc->total_dma_bytes;
+		if (q->bytes >= sc->total_dma_bytes)
+			q->bytes -= sc->total_dma_bytes;
 		else
-			g_shadow_quarantined_bytes = 0;
+			q->bytes = 0;
 	}
-	spin_unlock_irqrestore(&g_shadow_quarantine_lock, flags);
+	spin_unlock_irqrestore(&q->lock, flags);
 
 	list_for_each_entry_safe(sc, sc_tmp, &tmp, lnode) {
 		list_del_init(&sc->lnode);

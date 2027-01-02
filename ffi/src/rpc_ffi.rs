@@ -213,7 +213,7 @@ pub type VgpuRpcSetPdCommitFn = unsafe extern "C" fn(
     gpa: u64,
     pdb_sys: u32,
     mirror_dma: u64,
-);
+) -> i32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -256,6 +256,9 @@ pub struct VgpuRpcMedOpsC {
     pub lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
     pub alloc_tsg_has_slot: Option<VgpuRpcSimpleBoolFn>,
     pub alloc_host_inst: Option<VgpuRpcPinContigFn>,
+    pub remap_root_client_in: Option<VgpuRpcRemapHandleFn>,
+    pub alloc_chan_pre_protect_inst: Option<unsafe extern "C" fn(ctx: *mut c_void, inst_base: u64) -> u32>,
+    pub alloc_chan_rollback_inst: Option<unsafe extern "C" fn(ctx: *mut c_void, inst_base: u64, definitely_rejected: u32)>,
 }
 
 struct CRpcOps {
@@ -298,6 +301,9 @@ struct CRpcOps {
     lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
     alloc_tsg_has_slot: Option<VgpuRpcSimpleBoolFn>,
     alloc_host_inst: Option<VgpuRpcPinContigFn>,
+    remap_root_client_in: Option<VgpuRpcRemapHandleFn>,
+    alloc_chan_pre_protect_inst: Option<unsafe extern "C" fn(ctx: *mut c_void, inst_base: u64) -> u32>,
+    alloc_chan_rollback_inst: Option<unsafe extern "C" fn(ctx: *mut c_void, inst_base: u64, definitely_rejected: u32)>,
 }
 
 impl RpcMedOps for CRpcOps {
@@ -362,6 +368,15 @@ impl RpcMedOps for CRpcOps {
         } else {
             None
         }
+    }
+    fn remap_root_client_in(&mut self, guest_h: u32) -> Option<u32> {
+        if guest_h == 0 {
+            return None;
+        }
+        let f = self.remap_root_client_in?;
+        // SAFETY: Valid C callback.
+        let rh = unsafe { f(self.ctx, guest_h) };
+        if rh != 0 { Some(rh) } else { None }
     }
     fn is_internal_handle(&mut self, h: u32) -> bool {
         // SAFETY: Valid C callback.
@@ -455,6 +470,20 @@ impl RpcMedOps for CRpcOps {
         if let Some(f) = self.alloc_chan_abort_shadow {
             // SAFETY: Valid C callback.
             unsafe { f(self.ctx, shadow_hdl, u32::from(definitely_rejected)) };
+        }
+    }
+    fn alloc_chan_pre_protect_inst(&mut self, inst_base: u64) -> bool {
+        if let Some(f) = self.alloc_chan_pre_protect_inst {
+            // SAFETY: Valid C callback.
+            unsafe { f(self.ctx, inst_base) != 0 }
+        } else {
+            false
+        }
+    }
+    fn alloc_chan_rollback_inst(&mut self, inst_base: u64, definitely_rejected: bool) {
+        if let Some(f) = self.alloc_chan_rollback_inst {
+            // SAFETY: Valid C callback.
+            unsafe { f(self.ctx, inst_base, u32::from(definitely_rejected)) };
         }
     }
     fn is_shadowed_chan(&mut self, hc: u32, chan_ho: u32) -> bool {
@@ -690,7 +719,7 @@ impl RpcMedOps for CRpcOps {
         gpa: u64,
         pdb_sys: bool,
         mirror_dma: u64,
-    ) {
+    ) -> bool {
         // SAFETY: Valid C callback.
         unsafe {
             (self.set_pd_commit)(
@@ -702,7 +731,7 @@ impl RpcMedOps for CRpcOps {
                 gpa,
                 u32::from(pdb_sys),
                 mirror_dma,
-            );
+            ) == 0
         }
     }
     fn unset_pd_commit(&mut self, hc: u32, hvas: u32) {
@@ -710,6 +739,10 @@ impl RpcMedOps for CRpcOps {
         unsafe { (self.unset_pd_commit)(self.ctx, hc, hvas) };
     }
 }
+
+const _: () = assert!(
+    core::mem::size_of::<VgpuRpcMedOpsC>() == 41 * core::mem::size_of::<usize>()
+);
 
 /// Top-level Rust GSP-RM RPC mediator requiring full `RPC_MAX_CHAN_INSTS` (`256`) `inst_snap` capacity
 /// and an optional checked `UPDATE_BAR_PDE` callback to propagate BAR1 rejection errors to the guest.
@@ -759,6 +792,10 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v2(
     let c_cfg = unsafe { ptr::read(cfg) };
     // SAFETY: `ops` validated non-null and aligned.
     let c_ops = unsafe { ptr::read(ops) };
+    // P2-3b: Require pre-protect and rollback callbacks to be configured as a pair.
+    if c_ops.alloc_chan_pre_protect_inst.is_some() != c_ops.alloc_chan_rollback_inst.is_some() {
+        return VGPU_ERR_INVAL;
+    }
 
     let (
         Some(post_reply),
@@ -897,6 +934,9 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v2(
         lookup_tsg_eng_type: c_ops.lookup_tsg_eng_type,
         alloc_tsg_has_slot: c_ops.alloc_tsg_has_slot,
         alloc_host_inst: c_ops.alloc_host_inst,
+        remap_root_client_in: c_ops.remap_root_client_in,
+        alloc_chan_pre_protect_inst: c_ops.alloc_chan_pre_protect_inst,
+        alloc_chan_rollback_inst: c_ops.alloc_chan_rollback_inst,
     };
 
     // SAFETY: Caller guarantees `inst_snap` points to `RPC_MAX_CHAN_INSTS` (256) writable `u64`s.

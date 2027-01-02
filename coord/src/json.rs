@@ -125,20 +125,27 @@ impl<'a> Parser<'a> {
             } else if b < 0x80 {
                 out.push(char::from(b));
             } else {
-                // Re-decode valid UTF-8 multibyte sequence starting at `pos - 1`.
+                // F-7: O(1) bounded UTF-8 sequence decode (never scan the remainder of input).
+                let seq_len = match b {
+                    0xc2..=0xdf => 2usize,
+                    0xe0..=0xef => 3usize,
+                    0xf0..=0xf4 => 4usize,
+                    _ => return Err(CoordError::new("EINVAL", "invalid UTF-8 lead byte in JSON string")),
+                };
                 let start = self.pos.saturating_sub(1);
-                let rest = self
+                let end = start.saturating_add(seq_len);
+                let seq = self
                     .bytes
-                    .get(start..)
-                    .ok_or_else(|| CoordError::new("EINVAL", "invalid UTF-8 offset"))?;
-                let s = core::str::from_utf8(rest)
+                    .get(start..end)
+                    .ok_or_else(|| CoordError::new("EINVAL", "truncated UTF-8 in JSON string"))?;
+                let s = core::str::from_utf8(seq)
                     .map_err(|_| CoordError::new("EINVAL", "invalid UTF-8 in JSON string"))?;
                 let ch = s
                     .chars()
                     .next()
                     .ok_or_else(|| CoordError::new("EINVAL", "truncated UTF-8"))?;
                 out.push(ch);
-                self.pos = start.saturating_add(ch.len_utf8());
+                self.pos = end;
             }
         }
         Err(CoordError::new("EINVAL", "unterminated JSON string"))

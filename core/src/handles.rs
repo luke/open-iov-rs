@@ -15,10 +15,21 @@ use vstd::prelude::*;
 verus! {
 
 /// Fixed capacity of [`HandleMap`] (forwarded RM handles per map instance).
+/// Bounded to 4 under `#[cfg(kani)]` so CBMC verifies all FFI/ABI/isolation
+/// paths without unrolling 256-slot array updates (Verus proves full 256).
+#[cfg(not(kani))]
 pub const MAX_HANDLES: usize = 256;
+/// Kani-bounded capacity of [`HandleMap`].
+#[cfg(kani)]
+pub const MAX_HANDLES: usize = 4;
 
 /// Fixed capacity of [`TokenMap`] (work-submit doorbell tokens per map instance).
+/// Bounded to 4 under `#[cfg(kani)]` (Verus proves full 256).
+#[cfg(not(kani))]
 pub const MAX_TOKENS: usize = 256;
+/// Kani-bounded capacity of [`TokenMap`].
+#[cfg(kani)]
+pub const MAX_TOKENS: usize = 4;
 
 /// Sentinel zero owner (invalid for live guests; `VmId(0)` is reserved).
 pub const ZERO_OWNER: OwnerKey = OwnerKey {

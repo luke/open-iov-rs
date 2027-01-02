@@ -1000,6 +1000,7 @@ cmd_evict() {
     [[ -n "${uuid}" ]] || die "Usage: vgpu-rs-ctl.sh evict <uuid> [--json]"
     uuid="$(to_lower "${uuid}")"
     validate_uuid "${uuid}"
+    [[ -e "/sys/bus/mdev/drivers/vgpu_rs_mdev/${uuid}" ]] || die "mdev ${uuid} is not bound to vgpu_rs_mdev."
     local mpath="/sys/bus/mdev/devices/${uuid}"
     [[ -w "${mpath}/vram_evict" ]] || die "mdev ${uuid} does not expose writable vram_evict (is vgpu_rs >= 0.8.3 loaded?)."
     [[ "${json_out}" -eq 0 ]] && info "Evicting and physically scrubbing VRAM slice for mdev ${uuid}..."
@@ -1040,6 +1041,7 @@ cmd_resume() {
     [[ -n "${uuid}" ]] || die "Usage: vgpu-rs-ctl.sh resume <uuid> [--size <512m|1g|2g|4g|8g|MB>] [--json]"
     uuid="$(to_lower "${uuid}")"
     validate_uuid "${uuid}"
+    [[ -e "/sys/bus/mdev/drivers/vgpu_rs_mdev/${uuid}" ]] || die "mdev ${uuid} is not bound to vgpu_rs_mdev."
     local mpath="/sys/bus/mdev/devices/${uuid}"
     if [[ -n "${size_arg}" ]]; then
         local size_mb

@@ -299,7 +299,8 @@ static bool phys_bar0_ro_safe(bool is_v3, u32 off)
 		return true;
 	if (off >= 0x00100c00u && off < 0x00100c80u) /* NV_PFB_FBHUB non-fault config only */
 		return true;
-	if (off >= 0x00001000u && off < 0x00001800u) /* NV_PBUS identity/config */
+	if (off >= 0x00001000u && off < 0x00001800u &&
+	    off != 0x00001704u && off != 0x00001714u) /* NV_PBUS identity/config (excl. BAR0 window regs) */
 		return true;
 	if (off == 0x0008c300u) /* NV_XP_PL_CYA_1 PCIe link config (read-only) */
 		return true;
@@ -526,10 +527,12 @@ static int mdev_bind_doorbell_token(struct vgpu_rs_mdev *m, u32 guest_tok, u32 *
 			if (!rl_ok)
 				continue;
 			gchid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
-			if ((ch->flags & 0x200000u) && req_chid < VGPU_VM_CHID_STRIDE && gchid == req_chid)
+			/* Disallow unbanked fallback unconditionally (B-5): require guest-banked
+			 * channel flags (0x200000) and matching per-VM bank ChID. */
+			if (!(ch->flags & 0x200000u))
+				continue;
+			if (req_chid < VGPU_VM_CHID_STRIDE && gchid == req_chid)
 				matched_gchid = true;
-			else if (!is_v3 && !(ch->flags & 0x200000u) && ch->cid == req_chid)
-				matched_cid = true;
 			if (matched_gchid || matched_cid) {
 				u32 host_chid = matched_gchid ? (req_chid + vm_chid_off) : ch->cid;
 				u32 bound_host_tok;

@@ -14,8 +14,17 @@
 
 use vgpu_core::allowlist::{
     Action, PolicyMode, RPC_FN_FREE, RPC_FN_GET_GSP_STATIC_INFO, RPC_FN_GSP_RM_ALLOC,
-    RPC_FN_GSP_RM_CONTROL, classify_alloc_class, classify_rm_control, classify_rpc_fn,
-    decide_alloc_class, decide_rm_control, decide_rpc_fn,
+    RPC_FN_GSP_RM_CONTROL, classify_alloc_class, classify_internal_ctrl, classify_rm_control,
+    classify_rpc_fn, decide_alloc_class, decide_rm_control, decide_rpc_fn, engine_runlist_allowed,
+    is_foreign_root_handle,
+};
+use vgpu_core::ce_precopy::{PbHeader, decode_pb_header, decode_pb_header_shadow};
+use vgpu_core::gmmu_ga102::{
+    encode_sys_pde_big, encode_sys_pde4k, encode_vram_pde_big, encode_vram_pde4k,
+};
+use vgpu_core::rpc_med::{
+    CtrlLocalAction, classify_ctrl_local, validate_chan_inst_desc,
+    validate_guest_root_alloc_handle,
 };
 use vgpu_core::fbheap::{BLOCK_SIZE, BlockState, FbHeap, FbHeapError};
 use vgpu_core::gmmu::{Ap, addr4k, pte_ap, pte_kind};
@@ -652,11 +661,12 @@ fn rpc_privileged_controls_and_alloc_classes_denied_without_false_positives() {
         0x0080_180a, // DMA_SET_PTE_INFO
         0x0080_180f, // DMA_UPDATE_PDE_2
         0x0080_1810, // DMA_ENABLE_PRIVILEGED_RANGE
-        0x2080_110a, // FIFO_RUNLIST_SET_SCHED_POLICY
-        0x2080_1117, // FIFO_SET_CHANNEL_PROPERTIES
-        0x2080_1118, // FIFO_UPDATE_CHANNEL_INFO
-        0x2080_111a, // FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
-        0x2080_111b, // FIFO_DISABLE_USERMODE_CHANNELS
+        0x2080_110a, // FIFO_CHANNEL_PREEMPTIVE_REMOVAL
+        0x2080_110b, // FIFO_DISABLE_CHANNELS
+        0x2080_1117, // FIFO_DISABLE_USERMODE_CHANNELS
+        0x2080_1118, // FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
+        0x2080_111a, // FIFO_DISABLE_CHANNELS_FOR_KEY_ROTATION
+        0x2080_111b, // FIFO_DISABLE_CHANNELS_FOR_KEY_ROTATION_V2
         0x2080_2204, // RC_READ_VIRTUAL_MEM
     ] {
         assert_eq!(classify_ctrl_local(cmd), CtrlLocalAction::PrivilegedDenied, "cmd=0x{cmd:08x}");
@@ -664,7 +674,6 @@ fn rpc_privileged_controls_and_alloc_classes_denied_without_false_positives() {
     }
 
     // Legitimate Linux CUDA / Win11 queries MUST NOT be falsely denied!
-    assert_eq!(classify_ctrl_local(0x2080_110b), CtrlLocalAction::Forward);
     assert_eq!(classify_ctrl_local(0x0080_1809), CtrlLocalAction::Forward);
 
     // Verified privileged allocation classes MUST be DeniedPrivileged (never Other).
@@ -733,4 +742,87 @@ fn release_reacquire_relocatable_slice_requires_scrub_and_strict_gen() {
     rm.quarantine();
     assert_eq!(rm.reacquire_slice(19, 7, sl1), Err(ReleaseError::Quarantined));
     assert_eq!(rm.state, ReleaseState::Quarantined);
+}
+
+#[test]
+fn hardening_audit_core_regressions() {
+    // B-2: raw fn=66 / fn=82 denied; board-wide mutating controls denied on both local & internal paths.
+    assert_eq!(classify_rpc_fn(66), Action::Deny);
+    assert_eq!(classify_rpc_fn(82), Action::Deny);
+    for cmd in [
+        0x2080_0130u32,
+        0x2080_0134,
+        0x2080_0136,
+        0x2080_01a9,
+        0x2080_01aa,
+        0x2080_01ac,
+        0x2080_01ad,
+        0x2080_0a4a,
+        0x2080_0a9a,
+        0x2080_0aa0,
+        0x2080_0aa1,
+        0x2080_0ac2,
+        0x2080_110b,
+        0x2080_1115,
+        0x2080_1804,
+        0x2080_1805,
+        0x2080_182e,
+        0x2080_182f,
+        0x2080_200a,
+        0x2080_205b,
+        0x2080_206f,
+        0x2080_2092,
+        0x2080_2093,
+        0x2080_2a04,
+        0x2080_c501,
+        0x2080_d031,
+        0x2080_e001,
+        0x2080_e61e,
+    ] {
+        assert_ne!(classify_ctrl_local(cmd), CtrlLocalAction::Forward, "cmd=0x{cmd:08x}");
+        assert_eq!(classify_internal_ctrl(cmd), Action::Deny, "internal cmd=0x{cmd:08x}");
+    }
+
+    // B-3: ALLOC_ROOT(hc==0) and 0xc200xxxx denied; foreign root check covers 0xc1d0xxxx (unowned) & 0xc200xxxx.
+    assert_eq!(validate_guest_root_alloc_handle(0, 0xc1a1_0000, false), None);
+    assert_eq!(validate_guest_root_alloc_handle(0xc200_0001, 0xc1a1_0000, false), None);
+    assert_eq!(validate_guest_root_alloc_handle(0xc1d0_0001, 0xc1a1_0000, false), Some(0xc1a1_0001));
+    assert!(is_foreign_root_handle(0xc1d0_0002, false, 0xc1d0_0001, false));
+    assert!(!is_foreign_root_handle(0xc1d0_0001, false, 0xc1d0_0099, true));
+    assert!(is_foreign_root_handle(0xc200_0001, false, 0xc1d0_0099, true));
+
+    // B-5: runlist 0 forbidden for CE, NVDEC, and NVENC channels.
+    assert!(engine_runlist_allowed(0, false, false, true, false, false));
+    assert!(!engine_runlist_allowed(0, false, true, false, false, false));
+    assert!(!engine_runlist_allowed(0, false, false, false, true, false));
+    assert!(!engine_runlist_allowed(0, false, false, false, false, true));
+
+    // A-1: channel instance/ramfc alignment and bounds checks.
+    assert!(validate_chan_inst_desc(0, 0, false));
+    assert!(validate_chan_inst_desc(0x2000, 0x1000, false));
+    assert!(!validate_chan_inst_desc(0x2100, 0x1000, false));
+    assert!(!validate_chan_inst_desc(0x2000, 0x0800, false));
+    assert!(!validate_chan_inst_desc(0x2000, 0x11_0000, true));
+    assert!(!validate_chan_inst_desc(u64::MAX - 0x0fff, 0x2000, false));
+
+    // A-3: GMMU v2 PDE encoders strip reserved guest bits [63:52] and [7:4].
+    let dirty_guest = 0xfff0_0000_0000_00f8u64;
+    let pde4 = encode_sys_pde4k(dirty_guest, 0x0012_3400_0000);
+    assert_eq!(pde4 >> 52, 0);
+    assert_eq!((pde4 >> 4) & 0xf, 0);
+    let pdeb = encode_sys_pde_big(dirty_guest, 0x0012_3400_0500);
+    assert_eq!(pdeb >> 52, 0);
+    assert_eq!((pdeb >> 4) & 0xf, 0x5);
+    let vpde4 = encode_vram_pde4k(dirty_guest, true, 0x0012_3400_0000);
+    assert_eq!(vpde4 >> 52, 0);
+    assert_eq!((vpde4 >> 4) & 0xf, 0);
+    let vpdeb = encode_vram_pde_big(dirty_guest, 0x0012_3400_0700);
+    assert_eq!(vpdeb >> 52, 0);
+    assert_eq!((vpdeb >> 4) & 0xf, 0x7);
+
+    // B-9: EndSegment rejects non-zero bits [28:0].
+    assert_eq!(decode_pb_header(0xe000_0000), PbHeader::EndSegment);
+    assert_eq!(decode_pb_header(0xe000_0001), PbHeader::Invalid);
+    assert_eq!(decode_pb_header_shadow(0xe000_0000), PbHeader::EndSegment);
+    assert_eq!(decode_pb_header_shadow(0xe000_0001), PbHeader::Invalid);
 }

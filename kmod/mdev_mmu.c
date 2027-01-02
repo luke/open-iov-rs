@@ -834,6 +834,8 @@ u32 mdev_snapshot_inst_bases(struct vgpu_rs_mdev *m, u64 *dst, u32 cap)
 	u32 ci, cnt = 0;
 
 	spin_lock_irqsave(&m->pdb_lock, flags);
+	if (m->pending_inst_base && cnt < cap)
+		dst[cnt++] = m->pending_inst_base;
 	for (ci = 0; ci < m->chan_hi_water && cnt < cap; ci++) {
 		const struct vgpu_guest_chan *ch = &m->chans[ci];
 		if (!ch->active || ch->inst_is_sys || !ch->inst_base)
@@ -853,7 +855,8 @@ static int32_t mdev_read_guest_cb(void *ctx, uint64_t pa, uint32_t is_sys,
 
 u64 mdev_encode_sys_pde4k(u64 guest_pde, dma_addr_t child_dma)
 {
-	return (guest_pde & 0xfff00000000000f8ULL) | (1ULL << 3) | (2ULL << 1) |
+	(void)guest_pde;
+	return (1ULL << 3) | (2ULL << 1) |
 	       (((u64)child_dma >> 4) & 0x000fffffffffff00ULL);
 }
 
@@ -882,7 +885,7 @@ static int32_t mdev_vas_acquire_cb(void *ctx, uint64_t guest_pa, uint32_t is_sys
 	out_info->hash_valid = node->hash_valid ? 1u : 0u;
 	out_info->reserved_slot = node->reserved_slot;
 	out_info->reserved_slot_host_owned = node->reserved_slot_host_owned ? 1u : 0u;
-	out_info->pad = 0u;
+	out_info->split_state = (uint32_t)node->split_state;
 	out_info->last_hash = node->last_hash;
 	return 0;
 }
@@ -1021,12 +1024,8 @@ static void mdev_vas_prepin_v3_leaf_locked(struct vgpu_rs_mdev *m,
 
 	if (node->hash_valid) {
 		h = mdev_vas_table_hash_u64s(m->parent, entries, count);
-		if (lvl == 5u) {
-			if ((h & ~1ULL) == (node->last_hash & ~1ULL))
-				return;
-		} else if (h == node->last_hash) {
+		if (h == node->last_hash)
 			return;
-		}
 	}
 
 	if (lvl == 4u && count == 512u) {
@@ -1242,7 +1241,7 @@ static void mdev_vas_finish_cb(void *ctx, uint64_t hdl, uint64_t parent_hdl,
 			       uint32_t is_sys_node, uint32_t has_sys_desc,
 			       uint32_t set_hash, uint64_t new_hash,
 			       uint32_t hash_valid, uint32_t clear_child_dirty,
-			       uint32_t barrier)
+			       uint32_t barrier, uint32_t split_state)
 {
 	struct vgpu_rs_mdev *m = (struct vgpu_rs_mdev *)ctx;
 	struct vgpu_pt_node *node = (struct vgpu_pt_node *)(uintptr_t)hdl;
@@ -1255,6 +1254,7 @@ static void mdev_vas_finish_cb(void *ctx, uint64_t hdl, uint64_t parent_hdl,
 	if (set_hash) {
 		node->last_hash = new_hash;
 		node->hash_valid = (hash_valid != 0u);
+		node->split_state = (u8)split_state;
 		if (!hash_valid && m && m->vas_rec_root)
 			m->vas_rec_ok = false;
 	}
@@ -1410,14 +1410,8 @@ static bool mdev_vas_root_fast_verify_locked(struct vgpu_rs_mdev *m,
 		/* Verify against BOTH this root's snapshot expected_hash (catches
 		 * shared non-root PT swaps or snode_synth staleness caused by another
 		 * PD4 root) AND n->last_hash (catches live host table divergence). */
-		if (glvl == 5u) {
-			if ((h & ~1ULL) != (exp_h & ~1ULL) ||
-			    (h & ~1ULL) != (n->last_hash & ~1ULL))
-				return false;
-		} else {
-			if (h != exp_h || h != n->last_hash)
-				return false;
-		}
+		if (h != exp_h || h != n->last_hash)
+			return false;
 	}
 	return true;
 }
@@ -1650,8 +1644,7 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		return 0;
 
 	if (!pdb_valid) {
-		if (mdev_guest_mem_rw(m, ch->inst_base + 0x200u, ch->inst_is_sys,
-				      snap_pdb, 8, false))
+		if (mdev_read_chan_raw_pdb(m, ch->inst_base, ch->inst_is_sys, snap_pdb))
 			return -EIO;
 		pdb_lo = get_unaligned_le32(snap_pdb + 0);
 		pdb_hi = get_unaligned_le32(snap_pdb + 4);
@@ -2267,6 +2260,10 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 	int ret = 0;
 
 	mutex_lock(&m->chan_lock);
+	if (READ_ONCE(m->teardown_quarantined)) {
+		mutex_unlock(&m->chan_lock);
+		return -EIO;
+	}
 	if (m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) {
 		if (vgpu_fence_queue_take_overflow(m->fence_q, 1u))
 			mdev_mark_pt_full_resync(m);
@@ -2854,7 +2851,7 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		if (!inst_base || pdb_unset)
 			return -ENOENT;
 		if (!guest_pdb_valid) {
-			int rrc = mdev_guest_mem_rw(m, inst_base + 0x200u, inst_is_sys, pdb, 8, false);
+			int rrc = mdev_read_chan_raw_pdb(m, inst_base, inst_is_sys, (u8 *)pdb);
 			if (rrc)
 				return (rrc < 0 && rrc != -ENOENT) ? rrc : -EIO;
 		}
@@ -2967,7 +2964,7 @@ void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 	if (!inst_base || pdb_unset)
 		return;
 	if (!guest_pdb_valid) {
-		if (mdev_guest_mem_rw(m, inst_base + 0x200u, inst_is_sys, pdb, 8, false))
+		if (mdev_read_chan_raw_pdb(m, inst_base, inst_is_sys, (u8 *)pdb))
 			return;
 	}
 	target = pdb[0] & 3u;
@@ -3124,6 +3121,12 @@ int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			bool single_pg = (len <= 4096u &&
 					  (((pa ^ (pa + len - 1ULL)) & ~0xfffULL) == 0ULL));
 			spin_lock_irqsave(&m->pdb_lock, pflags);
+			if (m->pending_inst_base &&
+			    pa < m->pending_inst_base + 0x1000ULL &&
+			    pa + len > m->pending_inst_base) {
+				any_protected = true;
+				atomic_set(&m->pt_vram_dirty, 1);
+			}
 			if (!single_pg ||
 			    test_bit((unsigned long)((pa >> 12) & 0xfffULL), m->inst_pdb_bloom)) {
 				for (ci = 0; ci < m->chan_hi_water; ci++) {
@@ -3131,35 +3134,32 @@ int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 					u64 pdb_start;
 					if (!ch->active || ch->inst_is_sys || !ch->inst_base)
 						continue;
-					pdb_start = ch->inst_base + 0x200u;
-					if (pa < pdb_start + 8ULL && pa + len > pdb_start) {
+					/* Protect the entire 4 KiB channel instance block against raw
+					 * guest VRAM writes while preserving guest_pdb shadowing at +0x200. */
+					if (pa < ch->inst_base + 0x1000ULL &&
+					    pa + len > ch->inst_base) {
+						any_protected = true;
+						ch->inst_verify_gen++;
+						atomic_set(&m->pt_vram_dirty, 1);
+					}
+					pdb_start = ch->inst_base + VGPU_RAMIN_PDB_OFF;
+					if (pa < pdb_start + VGPU_RAMIN_PDB_SIZE &&
+					    pa + len > pdb_start) {
 						u64 ov_lo = max(pa, pdb_start);
-						u64 ov_hi = min(pa + len, pdb_start + 8ULL);
+						u64 ov_hi = min(pa + len, pdb_start + VGPU_RAMIN_PDB_SIZE);
 						u8 old_pdb[8];
 						memcpy(old_pdb, ch->guest_pdb, sizeof(old_pdb));
 						memcpy(ch->guest_pdb + (ov_lo - pdb_start),
 						       (const u8 *)buf + (ov_lo - pa),
 						       (size_t)(ov_hi - ov_lo));
-						/* Never allow raw guest bytes into physical inst+0x200 for any active channel (Astra T3 #6). */
-						any_protected = true;
 						if (memcmp(old_pdb, ch->guest_pdb, sizeof(old_pdb)) != 0) {
 							ch->mirror_installed = false;
-							ch->inst_verify_gen++;
 							ch->pdb_epoch++;
 							ch->pd3_cache_gen = 0;
 							atomic_inc(&m->va_tlb_gen);
 						}
 						ch->guest_pdb_valid = true;
 						ch->pdb_unset = false;
-						atomic_set(&m->pt_vram_dirty, 1);
-					}
-					/* Never allow raw guest bytes into NV_RAMIN_SC_PAGE_DIR_BASE(0..63)
-					 * at inst_base + 0x2a0..+0x69f via PRAMIN/BAR1 (Astra PR28 P0). */
-					if (pa < ch->inst_base + VGPU_RAMIN_SC_PDB_END &&
-					    pa + len > ch->inst_base + VGPU_RAMIN_SC_PDB_OFF) {
-						any_protected = true;
-						ch->inst_verify_gen++;
-						atomic_set(&m->pt_vram_dirty, 1);
 					}
 				}
 			}
@@ -3173,17 +3173,20 @@ int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						u64 cur = pa + off;
 						bool blocked = false;
 						spin_lock_irqsave(&m->pdb_lock, pflags);
-						for (ci = 0; ci < m->chan_hi_water; ci++) {
-							const struct vgpu_guest_chan *ch = &m->chans[ci];
-							u64 ps;
-							if (!ch->active || ch->inst_is_sys || !ch->inst_base)
-								continue;
-							ps = ch->inst_base + VGPU_RAMIN_PDB_OFF;
-							if ((cur >= ps && cur < ps + VGPU_RAMIN_PDB_SIZE) ||
-							    (cur >= ch->inst_base + VGPU_RAMIN_SC_PDB_OFF &&
-							     cur < ch->inst_base + VGPU_RAMIN_SC_PDB_END)) {
-								blocked = true;
-								break;
+						if (m->pending_inst_base &&
+						    cur >= m->pending_inst_base &&
+						    cur < m->pending_inst_base + 0x1000ULL) {
+							blocked = true;
+						} else {
+							for (ci = 0; ci < m->chan_hi_water; ci++) {
+								const struct vgpu_guest_chan *ch = &m->chans[ci];
+								if (!ch->active || ch->inst_is_sys || !ch->inst_base)
+									continue;
+								if (cur >= ch->inst_base &&
+								    cur < ch->inst_base + 0x1000ULL) {
+									blocked = true;
+									break;
+								}
 							}
 						}
 						spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -3224,6 +3227,7 @@ int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						    pa < (slice_size - 0x200000ULL) + 8ULL &&
 						    !READ_ONCE(m->slice_evicted) &&
 						    !READ_ONCE(m->evict_in_progress) &&
+						    !READ_ONCE(m->teardown_quarantined) &&
 						    READ_ONCE(m->slice_valid)) {
 							/* Legacy guest write to bar1PdeBase[0..7] clears cached BAR1 root
 							 * ONLY when bar1_pd3e was actually latched from bar1PdeBase (or
@@ -3264,27 +3268,37 @@ int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 				return vrc;
 			}
 			spin_lock_irqsave(&m->pdb_lock, pflags);
+			if (m->pending_inst_base &&
+			    pa < m->pending_inst_base + 0x1000ULL &&
+			    pa + len > m->pending_inst_base) {
+				u64 ov_lo = max(pa, m->pending_inst_base);
+				u64 ov_hi = min(pa + len, m->pending_inst_base + 0x1000ULL);
+				memset((u8 *)buf + (ov_lo - pa), 0, (size_t)(ov_hi - ov_lo));
+			}
 			if (!single_pg ||
 			    test_bit((unsigned long)((pa >> 12) & 0xfffULL), m->inst_pdb_bloom)) {
 				for (ci = 0; ci < m->chan_hi_water; ci++) {
 					const struct vgpu_guest_chan *ch = &m->chans[ci];
-					u64 pdb_start, sc_start;
+					u64 pdb_start;
 					if (!ch->active || ch->inst_is_sys || !ch->inst_base)
 						continue;
-					pdb_start = ch->inst_base + 0x200u;
-					if (ch->guest_pdb_valid &&
-					    pa < pdb_start + 8ULL && pa + len > pdb_start) {
-						u64 ov_lo = max(pa, pdb_start);
-						u64 ov_hi = min(pa + len, pdb_start + 8ULL);
-						memcpy((u8 *)buf + (ov_lo - pa),
-						       ch->guest_pdb + (ov_lo - pdb_start),
+					/* Redact entire 4 KiB channel instance block on raw reads,
+					 * then overlay the shadowed guest_pdb at +0x200..+0x208. */
+					if (pa < ch->inst_base + 0x1000ULL &&
+					    pa + len > ch->inst_base) {
+						u64 ov_lo = max(pa, ch->inst_base);
+						u64 ov_hi = min(pa + len, ch->inst_base + 0x1000ULL);
+						memset((u8 *)buf + (ov_lo - pa), 0,
 						       (size_t)(ov_hi - ov_lo));
 					}
-					sc_start = ch->inst_base + VGPU_RAMIN_SC_PDB_OFF;
-					if (pa < sc_start + VGPU_RAMIN_SC_PDB_SIZE && pa + len > sc_start) {
-						u64 ov_lo = max(pa, sc_start);
-						u64 ov_hi = min(pa + len, sc_start + VGPU_RAMIN_SC_PDB_SIZE);
-						memset((u8 *)buf + (ov_lo - pa), 0,
+					pdb_start = ch->inst_base + VGPU_RAMIN_PDB_OFF;
+					if (ch->guest_pdb_valid &&
+					    pa < pdb_start + VGPU_RAMIN_PDB_SIZE &&
+					    pa + len > pdb_start) {
+						u64 ov_lo = max(pa, pdb_start);
+						u64 ov_hi = min(pa + len, pdb_start + VGPU_RAMIN_PDB_SIZE);
+						memcpy((u8 *)buf + (ov_lo - pa),
+						       ch->guest_pdb + (ov_lo - pdb_start),
 						       (size_t)(ov_hi - ov_lo));
 					}
 				}
@@ -3300,6 +3314,37 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 		      void *buf, size_t len, bool write)
 {
 	return mdev_guest_mem_rw_gen(m, pa, is_sys, buf, len, write, false, 0ULL);
+}
+
+/* Narrow internal reader for a channel's initial NV_RAMIN_PAGE_DIR_BASE (+0x200..+0x208)
+ * before guest_pdb_valid is latched (P1-9). Guest-visible reads stay fully redacted. */
+int mdev_read_chan_raw_pdb(struct vgpu_rs_mdev *m, u64 inst_base, bool is_sys,
+			   u8 out_pdb[8])
+{
+	struct vgpu_rs_dev *d = m->parent;
+	u64 pa = inst_base + VGPU_RAMIN_PDB_OFF;
+	u64 slice_base, slice_size;
+	int vrc;
+
+	if (is_sys)
+		return mdev_guest_mem_rw(m, pa, true, out_pdb, VGPU_RAMIN_PDB_SIZE, false);
+	if (mdev_is_zero_fb(m))
+		return -EINVAL;
+	down_read(&m->inst_wr_sem);
+	if (READ_ONCE(m->slice_evicted) || !READ_ONCE(m->slice_valid)) {
+		up_read(&m->inst_wr_sem);
+		return -ENODEV;
+	}
+	slice_base = m->slice.base;
+	slice_size = m->slice.size;
+	if (!vgpu_range_ok(pa, VGPU_RAMIN_PDB_SIZE, slice_size) ||
+	    !mdev_fbheap_in_slice(d, &m->slice, slice_base + pa, VGPU_RAMIN_PDB_SIZE)) {
+		up_read(&m->inst_wr_sem);
+		return -ERANGE;
+	}
+	vrc = vgpu_rs_phys_vram_rw(d, slice_base + pa, out_pdb, VGPU_RAMIN_PDB_SIZE, false);
+	up_read(&m->inst_wr_sem);
+	return vrc;
 }
 
 struct vgpu_gmmu_walk_cb_ctx {
@@ -3448,6 +3493,8 @@ int mdev_bar_gmmu_walk(struct vgpu_rs_mdev *m, bool is_bar2, u64 va,
 		bool epoch_same;
 		int rc;
 
+		if (READ_ONCE(m->teardown_quarantined))
+			return -EIO;
 		spin_lock_irqsave(&m->bar_root_lock, rflags);
 		gen = (u32)atomic_read(&m->bar_tlb_gen);
 		snap_epoch = m->bar_root_epoch;
@@ -3458,6 +3505,8 @@ int mdev_bar_gmmu_walk(struct vgpu_rs_mdev *m, bool is_bar2, u64 va,
 					    out_pa, out_sys, &gen_changed);
 		if (gen_changed)
 			continue;
+		if (READ_ONCE(m->teardown_quarantined))
+			return -EIO;
 		spin_lock_irqsave(&m->bar_root_lock, rflags);
 		epoch_same = (m->bar_root_epoch == snap_epoch);
 		spin_unlock_irqrestore(&m->bar_root_lock, rflags);
@@ -3483,6 +3532,8 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m)
 	u64 e = 0, dual[2] = { 0, 0 }, pa = 0;
 	u32 j;
 
+	if (READ_ONCE(m->teardown_quarantined))
+		return 0ULL;
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	pd3e = m->bar1_pd3e;
 	b2 = m->bar2_pd3e;
@@ -3554,6 +3605,8 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m)
 	if (!cand)
 		return 0;
 
+	if (READ_ONCE(m->teardown_quarantined))
+		return 0ULL;
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	if (m->bar_root_epoch == snap_epoch && !m->bar1_revoked && m->bar1_pd3e == 0ULL) {
 		m->bar1_pd3e = cand;
@@ -4108,6 +4161,10 @@ static int mdev_sync_bar1_hw_locked(struct vgpu_rs_mdev *m,
 	unsigned long bflags, rflags;
 	bool was_synced, revoked;
 
+	if (READ_ONCE(m->teardown_quarantined)) {
+		(void)mdev_revoke_bar1_hw_locked(m, bslot);
+		return -EIO;
+	}
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	revoked = m->bar1_revoked;
 	spin_unlock_irqrestore(&m->bar_root_lock, rflags);
@@ -4373,6 +4430,12 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 	}
 
 	mutex_lock(&m->pt_lock);
+	if (READ_ONCE(m->teardown_quarantined)) {
+		if (has_hw)
+			(void)mdev_revoke_bar1_hw_locked(m, &bslot);
+		rc = -EIO;
+		goto out_unlock;
+	}
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	m->bar1_pd3e = entry;
 	m->bar1_pd3e_from_base = false;
@@ -4389,6 +4452,8 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 		} else {
 			rc = mdev_sync_bar1_hw_locked(m, &bslot, g_pd0, new_4k_bloom);
 			if (rc != 0) {
+				if (READ_ONCE(m->teardown_quarantined))
+					(void)mdev_revoke_bar1_hw_locked(m, &bslot);
 				spin_lock_irqsave(&m->bar_root_lock, rflags);
 				m->bar1_pd3e = 0ULL;
 				m->bar1_revoked = true;
@@ -4399,6 +4464,7 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 			}
 		}
 	}
+out_unlock:
 	mutex_unlock(&m->pt_lock);
 	kfree(g_pd0);
 	bitmap_free(new_4k_bloom);

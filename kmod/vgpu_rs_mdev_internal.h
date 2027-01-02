@@ -321,6 +321,7 @@ struct vgpu_rs_mdev {
 	bool rpc_alloc_untracked;  /* pin_lock-protected: submitted ALLOC ended ambiguously (transport err / short reply) */
 	bool root_alloc_ambiguous; /* pin_lock-protected: ALLOC_ROOT itself ended ambiguously (PR #4 M2) */
 	u64 rpc_alloc_tx_id;       /* pin_lock-protected: monotonic ALLOC transaction ID for scoped wait (Astra R9 #10) */
+	u64 rpc_alloc_untracked_tx_id; /* pin_lock-protected: immutable tx_id of active untracked ALLOC (P1-4) */
 	u32 rpc_alloc_host_hc;
 	u32 rpc_alloc_hp;
 	u32 rpc_alloc_ho;
@@ -333,6 +334,12 @@ struct vgpu_rs_mdev {
 	bool rpc_alloc_is_mem;     /* pin_lock-protected: active tx is RPC_FN_ALLOC_MEMORY (0x81) */
 	bool rpc_alloc_is_chan;    /* pin_lock-protected: active tx is channel GSP_RM_ALLOC */
 	bool rpc_free_inflight;    /* pin_lock-protected: active RPC_FN_FREE (wakes alloc_wq) */
+	bool rpc_pd_inflight;      /* pin_lock-protected: active SET/UNSET_PAGE_DIR (wakes alloc_wq) */
+	bool rpc_pd_prep_valid;    /* chan_lock-protected: true iff set_pd_prep succeeded for current RPC */
+	u32 rpc_pd_prep_slot;      /* chan_lock-protected: prepared set_pd3 slot when valid */
+	u64 rpc_pd_prep_gpa;       /* chan_lock-protected: prepared PD root GPA when valid */
+	bool rpc_pd_prep_is_sys;   /* chan_lock-protected: true iff prepared PD root is SYS */
+	bool rpc_pd_prep_unmapped; /* chan_lock-protected: set if dma_unmap overlapped rpc_pd_prep_gpa */
 	u64 unmap_inval_lo;        /* pin_lock-protected: active VFIO unmap invalidation window (Astra R8 #10) */
 	u64 unmap_inval_hi;
 	u64 unmap_raw_lo;          /* pin_lock-protected: raw VFIO unmap [iova, end) before run_rb widening */
@@ -522,6 +529,11 @@ struct vgpu_rs_mdev {
 		bool has_work_tok_notif_idx;
 	} chans[VGPU_MDEV_MAX_CHANS];
 	u32 chan_hi_water;                  /* pdb_lock & chan_lock monotonic high-water slot bound (<= ARRAY_SIZE(chans)) */
+	u64 pending_inst_base;              /* pdb_lock: pre-protected VID inst_base before GSP_RM_ALLOC completes */
+	u64 pending_inst_tx_id;             /* pdb_lock: originating rpc_alloc_tx_id for pending_inst_base (P1-4) */
+	u32 pending_inst_root;              /* pdb_lock: originating guest root handle for FREE reconciliation */
+	u32 pending_inst_ho;                /* pdb_lock: originating guest channel handle for FREE reconciliation */
+	bool pending_inst_protected;        /* pdb_lock: true iff mdev_protect_inst_base_ptes succeeded for pending_inst_base */
 	DECLARE_BITMAP(inst_pdb_bloom, 4096); /* pdb_lock monotonic bloom of 4K VRAM pages containing channel inst+0x200 */
 	struct {
 		bool active;
@@ -805,6 +817,7 @@ struct vgpu_pt_node {
 	s32 reserved_slot; /* >= 0: slot index owned by GSP-RM via 0x90f10106 */
 	bool reserved_slot_host_owned; /* true only while server-populated entry owns reserved_slot */
 	bool hash_valid;
+	u8 split_state; /* 0=none, 1=PT_BIG nosplit, 2=PT_BIG split */
 	u64 last_hash;
 	u64 hdma_min; /* pt_lock: sound bounding box of live SYS leaf host DMAs in cpu[] */
 	u64 hdma_max;
@@ -930,6 +943,8 @@ void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			  void *buf, size_t len, bool write,
 			  bool check_gen, u64 expected_gen);
+int mdev_read_chan_raw_pdb(struct vgpu_rs_mdev *m, u64 inst_base, bool is_sys,
+			   u8 out_pdb[8]);
 int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			     void *buf, size_t len, bool write);
 int mdev_gmmu_v2_walk_once(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
@@ -1031,6 +1046,8 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work);
 
 /* Defined in mdev_rpc.c */
 bool guest_free_all_root_clients(struct vgpu_rs_mdev *m);
+void mdev_reconcile_untracked_alloc(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
+				    bool is_root_free, bool match_tx, u64 tx_id);
 void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m, bool force_retry);
 int vgpu_rs_gsp_thread(void *data);
 void mdev_active_reg_update(struct vgpu_rs_dev *d, struct vgpu_rs_mdev *m, u32 new_vm_id);

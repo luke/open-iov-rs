@@ -42,11 +42,24 @@ pub const BLOCK_SIZE: u64 = WIN_2M;
 /// Maximum number of 2 MiB blocks under GMMU VER2 25-bit `ADDRESS_VID` (`2^37 / 2^21`).
 pub const MAX_BLOCKS: u32 = 0x1_0000;
 /// Fixed capacity of the per-VM live slice table (up to 32 active VMs per GPU, #101).
+/// Bounded under `#[cfg(kani)]` alongside `HEAP_MAX_BLOCKS_128G = 8` (Verus proves full 32).
+#[cfg(not(kani))]
 pub const MAX_SLICES: usize = 32;
+/// Kani-bounded slice table capacity.
+#[cfg(kani)]
+pub const MAX_SLICES: usize = 4;
 /// Fixed capacity of concurrent in-flight scrub operations.
+#[cfg(not(kani))]
 pub const MAX_SCRUB_OPS: usize = 8;
+/// Kani-bounded scrub table capacity.
+#[cfg(kani)]
+pub const MAX_SCRUB_OPS: usize = 2;
 /// Fixed capacity of the GSP-RM FBMEM allocation ledger.
+#[cfg(not(kani))]
 pub const MAX_RM_ALLOCS: usize = 64;
+/// Kani-bounded RM allocation ledger capacity.
+#[cfg(kani)]
+pub const MAX_RM_ALLOCS: usize = 4;
 
 /// Lifecycle state of one 2 MiB framebuffer block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

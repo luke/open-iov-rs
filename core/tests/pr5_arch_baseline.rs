@@ -171,10 +171,38 @@ fn ga102_profile_matches_baseline_exhaustively_and_none_fails_closed() {
         assert_eq!(profile_is_ce_class(ga102, cls), is_ce_class(cls));
         assert!(!profile_is_ce_class(None, cls));
 
-        assert_eq!(
-            profile_allowlist_alloc_class(ga102, cls),
-            classify_alloc_class(cls)
-        );
+        let base_act = classify_alloc_class(cls);
+        let prof_act = profile_allowlist_alloc_class(ga102, cls);
+        let is_guest_extra = matches!(
+            cls,
+            0x0005
+                | 0x00da
+                | 0x2081
+                | 0x5080
+                | 0x83de
+                | 0x902d
+                | 0x9068
+                | 0x9096
+                | 0xa140
+                | 0xb8b0
+                | 0xc361
+                | 0xc4b0
+                | 0xc4b7
+                | 0xc574
+                | 0xc6b0
+                | 0xc6b7
+                | 0xc797
+                | 0xc7b0
+                | 0xc7b7
+                | 0xc7d1
+                | 0xc7fa
+        ) || ((cls & 0xff) == 0xb5 && (0xc0b5..=0xc9b5).contains(&cls));
+        if is_guest_extra && base_act == Action::Deny {
+            // B-1 deny-by-default runtime allowlist widens only explicit guest classes (never privileged/display).
+            assert_eq!(prof_act, Action::Forward, "guest extra cls=0x{cls:04x}");
+        } else {
+            assert_eq!(prof_act, base_act, "cls=0x{cls:04x}");
+        }
         assert_eq!(profile_allowlist_alloc_class(None, cls), Action::Deny);
 
         assert_eq!(

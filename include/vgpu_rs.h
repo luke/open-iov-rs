@@ -900,7 +900,7 @@ struct vgpu_vas_pt_info {
     uint32_t hash_valid;
     int32_t  reserved_slot;
     uint32_t reserved_slot_host_owned;
-    uint32_t pad;
+    uint32_t split_state;
     uint64_t last_hash;
 };
 
@@ -908,7 +908,7 @@ typedef int32_t  (*vgpu_vas_acquire_fn)(void *ctx, uint64_t guest_pa, uint32_t i
 typedef int32_t  (*vgpu_vas_read_guest_fn)(void *ctx, uint64_t hdl, uint64_t *dst_u64, size_t count_u64);
 typedef uint64_t (*vgpu_vas_read_host_fn)(void *ctx, uint64_t hdl, size_t idx);
 typedef void     (*vgpu_vas_write_host_fn)(void *ctx, uint64_t hdl, size_t idx, uint64_t val);
-typedef void     (*vgpu_vas_finish_fn)(void *ctx, uint64_t hdl, uint64_t parent_hdl, uint32_t is_sys_node, uint32_t has_sys_desc, uint32_t set_hash, uint64_t new_hash, uint32_t hash_valid, uint32_t clear_child_dirty, uint32_t barrier);
+typedef void     (*vgpu_vas_finish_fn)(void *ctx, uint64_t hdl, uint64_t parent_hdl, uint32_t is_sys_node, uint32_t has_sys_desc, uint32_t set_hash, uint64_t new_hash, uint32_t hash_valid, uint32_t clear_child_dirty, uint32_t barrier, uint32_t split_state);
 typedef int32_t  (*vgpu_vas_pin_gpa_fn)(void *ctx, uint64_t gpa, uint64_t *out_dma, uint32_t *out_in_2m);
 typedef void     (*vgpu_vas_cond_resched_fn)(void *ctx);
 
@@ -1191,7 +1191,7 @@ struct vgpu_rpc_med_ops {
     uint32_t (*free_check_emul_golden)(void *ctx, uint32_t hr, uint32_t ho);
     void     (*free_commit)(void *ctx, uint32_t hr, uint32_t hp, uint32_t ho, uint32_t host_hr);
     int32_t  (*set_pd_prepare_and_mirror)(void *ctx, uint32_t hc, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, int32_t *out_slot, uint64_t *out_mirror_dma);
-    void     (*set_pd_commit)(void *ctx, int32_t slot_idx, uint32_t hc, uint32_t hd, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, uint64_t mirror_dma);
+    int32_t  (*set_pd_commit)(void *ctx, int32_t slot_idx, uint32_t hc, uint32_t hd, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, uint64_t mirror_dma);
     void     (*unset_pd_commit)(void *ctx, uint32_t hc, uint32_t hvas);
     int32_t  (*alloc_chan_prep_shadow)(void *ctx, uint32_t guest_gp_entries, uint64_t guest_inst_base, uint32_t guest_inst_is_sys, uint64_t guest_mthdbuf_sz, struct vgpu_chan_shadow_prep *out_prep);
     void     (*alloc_chan_abort_shadow)(void *ctx, uint64_t shadow_hdl, uint32_t definitely_rejected);
@@ -1199,6 +1199,9 @@ struct vgpu_rpc_med_ops {
     uint32_t (*lookup_tsg_eng_type)(void *ctx, uint32_t hc, uint32_t hp);
     uint32_t (*alloc_tsg_has_slot)(void *ctx);
     int32_t  (*alloc_host_inst)(void *ctx, uint64_t gpa, uint64_t sz, uint64_t *out_hdma);
+    uint32_t (*remap_root_client_in)(void *ctx, uint32_t guest_h);
+    uint32_t (*alloc_chan_pre_protect_inst)(void *ctx, uint64_t inst_base);
+    void     (*alloc_chan_rollback_inst)(void *ctx, uint64_t inst_base, uint32_t definitely_rejected);
 };
 
 typedef uint32_t (*vgpu_rpc_update_bar_pde_checked_fn)(void *ctx, uint32_t bar_type, uint64_t entry, uint64_t shift);

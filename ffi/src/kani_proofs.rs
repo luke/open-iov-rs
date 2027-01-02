@@ -2007,6 +2007,18 @@ unsafe extern "C" fn kani_rpc_set_pd_commit(
     _gpa: u64,
     _sys: u32,
     _dma: u64,
+) -> i32 {
+    if kani::any() { 0 } else { -5 }
+}
+
+unsafe extern "C" fn kani_rpc_pre_protect_inst(_ctx: *mut c_void, _inst_base: u64) -> u32 {
+    1
+}
+
+unsafe extern "C" fn kani_rpc_rollback_inst(
+    _ctx: *mut c_void,
+    _inst_base: u64,
+    _definitely_rejected: u32,
 ) {
 }
 
@@ -2056,6 +2068,9 @@ fn prove_mdev_handle_rpc_v2_abi_and_fail_closed() {
         lookup_tsg_eng_type: None,
         alloc_tsg_has_slot: None,
         alloc_host_inst: None,
+        remap_root_client_in: Some(kani_rpc_remap),
+        alloc_chan_pre_protect_inst: Some(kani_rpc_pre_protect_inst),
+        alloc_chan_rollback_inst: Some(kani_rpc_rollback_inst),
     };
     let mut cfg = VgpuRpcVmCfgC {
         vm_id: 1,
@@ -2106,6 +2121,26 @@ fn prove_mdev_handle_rpc_v2_abi_and_fail_closed() {
             VGPU_ERR_INVAL
         );
         ops.post_reply = Some(kani_rpc_post_reply);
+
+        // P2-3b: Both mismatched pre_protect/rollback callback directions fail closed.
+        ops.alloc_chan_rollback_inst = None;
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                &cfg, &ops, None, insts.as_mut_ptr(), 256, 999, 1,
+                req.as_ptr(), req.len(), tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_ERR_INVAL
+        );
+        ops.alloc_chan_pre_protect_inst = None;
+        ops.alloc_chan_rollback_inst = Some(kani_rpc_rollback_inst);
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                &cfg, &ops, None, insts.as_mut_ptr(), 256, 999, 1,
+                req.as_ptr(), req.len(), tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_ERR_INVAL
+        );
+        ops.alloc_chan_pre_protect_inst = Some(kani_rpc_pre_protect_inst);
 
         cfg.profile_id = VGPU_CHIP_PROFILE_NONE;
         assert_eq!(
@@ -2440,7 +2475,7 @@ unsafe extern "C" fn kani_vas_acquire(
                 hash_valid: 0,
                 reserved_slot: -1,
                 reserved_slot_host_owned: 0,
-                pad: 0,
+                split_state: 0,
                 last_hash: 0,
             },
         );
@@ -2470,6 +2505,7 @@ unsafe extern "C" fn kani_vas_finish(
     _h_valid: u32,
     _clr_cd: u32,
     _bar: u32,
+    _split_state: u32,
 ) {
 }
 unsafe extern "C" fn kani_vas_pin_gpa(
@@ -2697,7 +2733,7 @@ fn prove_tokenmap_storage_and_purge_isolation() {
 }
 
 #[kani::proof]
-#[kani::unwind(33)]
+#[kani::unwind(9)]
 fn prove_fbheap_ffi_init_build_and_avail() {
     assert_eq!(vgpu_fbheap_storage_size(), size_of::<VgpuFbHeap>());
     unsafe {
@@ -2716,7 +2752,7 @@ fn prove_fbheap_ffi_init_build_and_avail() {
 }
 
 #[kani::proof]
-#[kani::unwind(33)]
+#[kani::unwind(9)]
 fn prove_fbheap_ffi_scrub_and_avail() {
     unsafe {
         let mut h = VgpuFbHeap::built_for_kani();
@@ -2741,7 +2777,7 @@ fn prove_fbheap_ffi_scrub_and_avail() {
 }
 
 #[kani::proof]
-#[kani::unwind(33)]
+#[kani::unwind(9)]
 fn prove_fbheap_ffi_alloc_and_in_slice() {
     unsafe {
         assert_eq!(vgpu_fbheap_in_slice(ptr::null(), ptr::null(), 0, 4096), 0);
@@ -2772,7 +2808,7 @@ fn prove_fbheap_ffi_alloc_and_in_slice() {
 }
 
 #[kani::proof]
-#[kani::unwind(33)]
+#[kani::unwind(9)]
 fn prove_fbheap_ffi_release_slice() {
     unsafe {
         let (mut h, sh) = VgpuFbHeap::assigned_for_kani();

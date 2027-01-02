@@ -7,6 +7,9 @@
 
 static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stopped);
 static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh);
+static u32 mdev_remap_root_client_in(struct vgpu_rs_mdev *m, u32 gh);
+_Static_assert(sizeof(struct vgpu_rpc_med_ops) == 41 * sizeof(void *),
+	       "vgpu_rpc_med_ops ABI size mismatch");
 
 /* -------------------------------------------------------------------------
  * Guest RAM queue buffer helpers (via vfio_dma_rw + non-contiguous PTEs)
@@ -236,6 +239,7 @@ bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 		 * so clear any stale ambiguous ALLOC recovery record for session restart (Astra R10). */
 		mutex_lock(&m->pin_lock);
 		m->rpc_alloc_untracked = false;
+		m->rpc_alloc_untracked_tx_id = 0ULL;
 		mutex_unlock(&m->pin_lock);
 	}
 
@@ -250,7 +254,8 @@ bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 	 * PF golden capture DMA (`force_hw_stopped=false` retains any `fw_visible`
 	 * slot until `vgpu_rs_mdev_release_golden` confirms PF stop, Astra R5 #11). */
 	mutex_lock(&d->golden_lock);
-	if (!d->golden_ctx_done && m->vm_id != 0u && d->golden_owner_vm_id == m->vm_id) {
+	if (!d->golden_ctx_done && m->vm_id != 0u &&
+	    d->golden_owner_vm_id == m->vm_id && d->golden_owner_gen == m->generation) {
 		if (all_ok && !d->golden_quarantined) {
 			mdev_golden_reset_unlocked(d, false);
 		} else {
@@ -318,8 +323,10 @@ static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stop
 		}
 		d->golden_retired_cnt = 0u;
 	}
-	if (!any_retained)
+	if (!any_retained) {
 		d->golden_owner_vm_id = 0u;
+		d->golden_owner_gen = 0ULL;
+	}
 }
 
 static bool mdev_rpc_dispatch_allowed(struct vgpu_rs_mdev *m)
@@ -791,10 +798,15 @@ void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m, bool force_retry)
 			m->chans[k].token_query_failed = false;
 		if ((!m->chans[k].token_bound && (force_retry || !m->chans[k].token_query_failed)) ||
 		    (force_retry && m->chans[k].token_bound && rl == 0u && !m->chans[k].token_engine_bound)) {
-			u32 hhc = mdev_remap_handle_in(m, m->chans[k].hc);
-			bool was_bound = m->chans[k].token_bound;
-			bool ok = mdev_query_and_bind_token_force(m, &m->chans[k], hhc,
-								  force_retry || was_bound);
+			u32 hhc = mdev_remap_root_client_in(m, m->chans[k].hc);
+			bool was_bound;
+			bool ok;
+
+			if (!hhc)
+				continue;
+			was_bound = m->chans[k].token_bound;
+			ok = mdev_query_and_bind_token_force(m, &m->chans[k], hhc,
+							     force_retry || was_bound);
 			if (force_retry && was_bound && ok)
 				m->chans[k].token_engine_bound = true;
 		}
@@ -808,7 +820,7 @@ static bool mdev_is_internal_handle(struct vgpu_rs_dev *d, u32 gh)
 		      gh == d->static_info.h_internal_subdevice);
 }
 
-/* Reject any guest handle targeting another VM's or host's 0xc1dXxxxx root prefix (Verus policy). */
+/* Reject any guest handle targeting another VM's or host's 0xc1dX/0xc200xxxx root prefix (Verus policy). */
 static bool mdev_is_foreign_root_handle(struct vgpu_rs_mdev *m, u32 gh)
 {
 	struct vgpu_rs_dev *d = m->parent;
@@ -817,13 +829,28 @@ static bool mdev_is_foreign_root_handle(struct vgpu_rs_mdev *m, u32 gh)
 
 	if (!gh || is_int)
 		return false;
-	if (gh == d->host_client) {
+	if (((gh & 0xffff0000u) == 0xc1d00000u) || gh == d->host_client) {
 		u32 hh = 0;
 		mutex_lock(&m->map_lock);
 		owned = (vgpu_handlemap_lookup(m->hmap, m->vm_id, m->generation, gh, &hh, NULL) == VGPU_OK);
 		mutex_unlock(&m->map_lock);
 	}
 	return vgpu_policy_foreign_root_v1(gh, is_int ? 1u : 0u, d->host_client, owned ? 1u : 0u) != 0u;
+}
+
+/* Fail-closed root-client handle remap: requires an exact HandleMap hit (no pass-through). */
+static u32 mdev_remap_root_client_in(struct vgpu_rs_mdev *m, u32 gh)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	u32 hh = 0;
+	int rc;
+
+	if (!gh || mdev_is_internal_handle(d, gh))
+		return 0u;
+	mutex_lock(&m->map_lock);
+	rc = vgpu_handlemap_lookup(m->hmap, m->vm_id, m->generation, gh, &hh, NULL);
+	mutex_unlock(&m->map_lock);
+	return (rc == VGPU_OK) ? hh : 0u;
 }
 
 static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh)
@@ -896,6 +923,7 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 	struct vgpu_rs_mdev *m = vctx;
 	u32 res = 0;
 	size_t rlen = 0;
+	bool wp_published = false;
 	int rc;
 
 	if (fn_num == RPC_FN_GSP_RM_CONTROL) {
@@ -955,7 +983,8 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		mutex_unlock(&m->pin_lock);
 		mutex_lock(&m->parent->golden_lock);
 		if (!m->parent->golden_ctx_done && m->vm_id != 0u &&
-		    m->parent->golden_owner_vm_id == m->vm_id) {
+		    m->parent->golden_owner_vm_id == m->vm_id &&
+		    m->parent->golden_owner_gen == m->generation) {
 			u32 gk;
 			for (gk = 0; gk < 3u; gk++) {
 				if (m->parent->golden_bufs[gk].pf_cpu || m->parent->golden_bufs[gk].pf_vram_pa)
@@ -964,7 +993,8 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		}
 		mutex_unlock(&m->parent->golden_lock);
 	}
-	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
+	rc = vgpu_rs_host_raw_rpc_ex(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen,
+				     &wp_published);
 	{
 		bool may_mutate_ramin = false;
 
@@ -1001,9 +1031,11 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		}
 	}
 	if (rc != VGPU_OK) {
-		/* Pre-enqueue rejections (quarantined transport, device gone, invalid args)
-		 * never touch the GSP command ring; mark unsubmitted so bounce rollback runs. */
-		bool never_sent = (rc == VGPU_ERR_QUARANTINE || rc == -ENODEV ||
+		/* Pre-enqueue rejections (including any transport error before command
+		 * write_ptr publication) never touch the GSP command ring; normalize to
+		 * VGPU_ERR_PRE_SUBMIT_CANCELED so Rust rolls back cleanly (P1-3). */
+		bool never_sent = (!wp_published || rc == VGPU_ERR_PRE_SUBMIT_CANCELED ||
+				   rc == VGPU_ERR_QUARANTINE || rc == -ENODEV ||
 				   rc == VGPU_ERR_INVAL);
 
 		if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY ||
@@ -1027,7 +1059,9 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 			mutex_unlock(&m->pin_lock);
 		}
 		pr_warn("vgpu_rs[vm%u]: RPC fn=%u host_rpc rc=%d\n", m->vm_id, fn_num, rc);
-		return rc;
+		/* Normalize conclusively pre-enqueue failures so Rust classifies them as
+		 * NeverSubmitted rather than SubmittedUnknown (P1-3). */
+		return never_sent ? VGPU_ERR_PRE_SUBMIT_CANCELED : rc;
 	}
 	if (fn_num == RPC_FN_GSP_RM_ALLOC && tx_len >= 32u + 132u &&
 	    get_unaligned_le32(tx + 12u) == 0xc56fu &&
@@ -1105,6 +1139,97 @@ static int32_t mdev_rpc_static_snap_cb(void *vctx, uint8_t *rsp, size_t rsp_cap,
 static uint32_t mdev_rpc_remap_handle_cb(void *vctx, uint32_t gh)
 {
 	return mdev_remap_handle_in((struct vgpu_rs_mdev *)vctx, gh);
+}
+
+static uint32_t mdev_rpc_remap_root_client_cb(void *vctx, uint32_t gh)
+{
+	return mdev_remap_root_client_in((struct vgpu_rs_mdev *)vctx, gh);
+}
+
+static uint32_t mdev_rpc_alloc_chan_pre_protect_inst_cb(void *vctx, uint64_t inst_base)
+{
+	struct vgpu_rs_mdev *m = vctx;
+	unsigned long pflags;
+	u64 tx_id = 0ULL;
+	u32 p_root = 0u, p_ho = 0u;
+	int prot_rc;
+
+	if (!m || !inst_base || (inst_base & 0xfffULL) != 0ULL)
+		return 0u;
+	mutex_lock(&m->pin_lock);
+	tx_id = m->rpc_alloc_tx_id;
+	p_root = m->rpc_alloc_guest_hc;
+	p_ho = m->rpc_alloc_guest_ho;
+	mutex_unlock(&m->pin_lock);
+	down_write(&m->inst_wr_sem);
+	spin_lock_irqsave(&m->pdb_lock, pflags);
+	/* Never overwrite an unresolved pending instance reservation (P1-4). */
+	if (m->pending_inst_base != 0ULL) {
+		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		up_write(&m->inst_wr_sem);
+		return 0u;
+	}
+	m->pending_inst_base = inst_base;
+	m->pending_inst_tx_id = tx_id;
+	m->pending_inst_root = p_root;
+	m->pending_inst_ho = p_ho;
+	m->pending_inst_protected = false;
+	set_bit((unsigned long)((inst_base >> 12) & 0xfffULL), m->inst_pdb_bloom);
+	set_bit((unsigned long)(((inst_base + 0xfffULL) >> 12) & 0xfffULL), m->inst_pdb_bloom);
+	spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	up_write(&m->inst_wr_sem);
+
+	prot_rc = mdev_protect_inst_base_ptes(m, inst_base);
+	if (prot_rc != 0) {
+		bool cleared = false;
+
+		down_write(&m->inst_wr_sem);
+		spin_lock_irqsave(&m->pdb_lock, pflags);
+		if (m->pending_inst_base == inst_base) {
+			m->pending_inst_base = 0ULL;
+			m->pending_inst_tx_id = 0ULL;
+			m->pending_inst_root = 0u;
+			m->pending_inst_ho = 0u;
+			m->pending_inst_protected = false;
+			cleared = true;
+		}
+		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		up_write(&m->inst_wr_sem);
+		if (cleared)
+			mdev_invalidate_inst_base_ptes(m, inst_base);
+		return 0u;
+	}
+	spin_lock_irqsave(&m->pdb_lock, pflags);
+	if (m->pending_inst_base == inst_base)
+		m->pending_inst_protected = true;
+	spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	return 1u;
+}
+
+static void mdev_rpc_alloc_chan_rollback_inst_cb(void *vctx, uint64_t inst_base,
+						 uint32_t definitely_rejected)
+{
+	struct vgpu_rs_mdev *m = vctx;
+	unsigned long pflags;
+	bool cleared = false;
+
+	if (!m || !inst_base || definitely_rejected == 0u)
+		return;
+	down_write(&m->inst_wr_sem);
+	spin_lock_irqsave(&m->pdb_lock, pflags);
+	if (m->pending_inst_base == inst_base) {
+		m->pending_inst_base = 0ULL;
+		m->pending_inst_tx_id = 0ULL;
+		m->pending_inst_root = 0u;
+		m->pending_inst_ho = 0u;
+		m->pending_inst_protected = false;
+		cleared = true;
+	}
+	spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	up_write(&m->inst_wr_sem);
+	/* Restore leaf permissions only after definitive rejection (P1-3). */
+	if (cleared)
+		mdev_invalidate_inst_base_ptes(m, inst_base);
 }
 
 static uint32_t mdev_rpc_is_internal_cb(void *vctx, uint32_t gh)
@@ -1372,7 +1497,7 @@ static int32_t mdev_rpc_alloc_chan_prep_shadow_cb(void *vctx,
 	sc->owner_tx_id = m->rpc_alloc_tx_id;
 	sc->fw_unresolved = false;
 	mutex_unlock(&m->pin_lock);
-	sc->owner_host_root = sc->owner_root ? mdev_remap_handle_in(m, sc->owner_root) : 0u;
+	sc->owner_host_root = sc->owner_root ? mdev_remap_root_client_in(m, sc->owner_root) : 0u;
 
 	out_prep->shadow_hdl = (uint64_t)(uintptr_t)sc;
 	out_prep->gp_offset = VGPU_CE_SHADOW_GPFIFO_VA + (u64)sc->slot * VGPU_CE_SHADOW_SLOT_STRIDE;
@@ -1498,6 +1623,7 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 {
 	struct vgpu_rs_mdev *m = vctx;
 	struct vgpu_guest_chan *bound_ch = NULL;
+	bool pre_prot_ok = false;
 	u32 k;
 
 	mutex_lock(&m->chan_lock);
@@ -1646,9 +1772,18 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			if (k + 1u > m->chan_hi_water)
 				m->chan_hi_water = k + 1u;
 			if (!ch->inst_is_sys && ch->inst_base) {
-				set_bit((unsigned long)(((ch->inst_base + 0x200u) >> 12) & 0xfffULL),
+				if (m->pending_inst_base == ch->inst_base) {
+					pre_prot_ok = m->pending_inst_protected;
+					m->pending_inst_base = 0ULL;
+					m->pending_inst_tx_id = 0ULL;
+					m->pending_inst_root = 0u;
+					m->pending_inst_ho = 0u;
+					m->pending_inst_protected = false;
+				}
+				ch->inst_protected = pre_prot_ok;
+				set_bit((unsigned long)((ch->inst_base >> 12) & 0xfffULL),
 					m->inst_pdb_bloom);
-				set_bit((unsigned long)(((ch->inst_base + 0x69fu) >> 12) & 0xfffULL),
+				set_bit((unsigned long)(((ch->inst_base + 0xfffULL) >> 12) & 0xfffULL),
 					m->inst_pdb_bloom);
 			}
 			/* If this channel joins a TSG, GSP-RM may update sibling channels'
@@ -1679,9 +1814,9 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 	mutex_unlock(&m->chan_lock);
 
 	if (bound_ch) {
-		int prot_rc = 0;
+		int prot_rc = pre_prot_ok ? 0 : -1;
 
-		if (!info->inst_is_sys && info->inst_base)
+		if (!info->inst_is_sys && info->inst_base && !pre_prot_ok)
 			prot_rc = mdev_protect_inst_base_ptes(m, info->inst_base);
 		mutex_lock(&m->chan_lock);
 		if (bound_ch->active) {
@@ -1801,7 +1936,8 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 
 		mutex_lock(&d->golden_lock);
 		if (!d->golden_ctx_done && !d->golden_quarantined &&
-		    m->vm_id != 0u && d->golden_owner_vm_id == m->vm_id) {
+		    m->vm_id != 0u && d->golden_owner_vm_id == m->vm_id &&
+		    d->golden_owner_gen == m->generation) {
 			/* Only capture bid 10 (GLOBAL_BUNDLE_CB) and bid 11 (GLOBAL_PAGEPOOL);
 			 * bid 9 (PRIV_ACCESS_MAP) is zero on GA102 570.144 and never replayed. */
 			for (gk = 1u; gk < 3u; gk++) {
@@ -1922,7 +2058,8 @@ static void mdev_rpc_sgl_finish_cb(void *vctx, uint32_t cmd, uint32_t transport_
 	struct vgpu_singleton_slot *slot = (cmd == 0x20800afeu) ? &d->sgl_0afe : &d->sgl_0a9f;
 
 	mutex_lock(&d->singleton_lock);
-	if (m->vm_id != 0u && slot->owner_vm_id == m->vm_id && slot->state == VGPU_SGL_PENDING) {
+	if (m->vm_id != 0u && slot->owner_vm_id == m->vm_id &&
+	    slot->owner_gen == m->generation && slot->state == VGPU_SGL_PENDING) {
 		if (!transport_ok) {
 			slot->state = VGPU_SGL_QUARANTINED;
 		} else if (ctrl_status == 0u) {
@@ -1930,6 +2067,7 @@ static void mdev_rpc_sgl_finish_cb(void *vctx, uint32_t cmd, uint32_t transport_
 		} else {
 			slot->state = VGPU_SGL_UNCLAIMED;
 			slot->owner_vm_id = 0;
+			slot->owner_gen = 0;
 		}
 	}
 	mutex_unlock(&d->singleton_lock);
@@ -2159,7 +2297,8 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 			mutex_unlock(&d->golden_lock);
 			break;
 		}
-		if (d->golden_owner_vm_id == 0u || d->golden_owner_vm_id == m->vm_id) {
+		if (d->golden_owner_vm_id == 0u ||
+		    (d->golden_owner_vm_id == m->vm_id && d->golden_owner_gen == m->generation)) {
 			bool any_fw_vis = false;
 			u32 gk;
 
@@ -2181,6 +2320,7 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 				return VGPU_RPC_GOLDEN_TIMEOUT;
 			}
 			d->golden_owner_vm_id = m->vm_id;
+			d->golden_owner_gen = m->generation;
 			claimed = true;
 			mutex_unlock(&d->golden_lock);
 			break;
@@ -2240,7 +2380,8 @@ static int32_t mdev_rpc_golden_rec_cb(void *vctx, uint16_t bid, uint32_t is_sys,
 		rc = -EIO;
 		goto out_unlock;
 	}
-	if (!d->golden_ctx_done && m->vm_id != 0u && d->golden_owner_vm_id == m->vm_id) {
+	if (!d->golden_ctx_done && m->vm_id != 0u &&
+	    d->golden_owner_vm_id == m->vm_id && d->golden_owner_gen == m->generation) {
 		if (!sz || sz > (2ULL << 20)) {
 			rc = -EINVAL;
 			goto out_unlock;
@@ -2307,7 +2448,8 @@ static void mdev_rpc_golden_abort_cb(void *vctx, uint32_t firmware_visible)
 		mutex_unlock(&m->pin_lock);
 	}
 	mutex_lock(&d->golden_lock);
-	if (!d->golden_ctx_done && m->vm_id != 0u && d->golden_owner_vm_id == m->vm_id) {
+	if (!d->golden_ctx_done && m->vm_id != 0u &&
+	    d->golden_owner_vm_id == m->vm_id && d->golden_owner_gen == m->generation) {
 		if (firmware_visible != 0u) {
 			u32 gk;
 			/* Request was already sent to GSP-RM: mark all allocated capture slots
@@ -2536,6 +2678,60 @@ static bool mdev_parse_ctrl_bounce_owner(const struct vgpu_rs_mdev *m,
 	return false;
 }
 
+/* Reconcile pending channel instance reservations and untracked ambiguous ALLOC
+ * state under chan_lock (never holding pin_lock/inst_wr_sem/pdb_lock on entry). */
+void mdev_reconcile_untracked_alloc(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
+				    bool is_root_free, bool match_tx, u64 tx_id)
+{
+	u64 cleared_inst = 0ULL;
+	u64 matched_tx = 0ULL;
+	bool cleared_untracked = false;
+	unsigned long pflags;
+
+	mutex_lock(&m->pin_lock);
+	if (m->rpc_alloc_untracked) {
+		bool match = match_tx
+			? (m->rpc_alloc_untracked_tx_id == tx_id)
+			: (is_root_free
+				? (hr != 0u && m->rpc_alloc_guest_hc == hr)
+				: (hr != 0u && ho != 0u &&
+				   m->rpc_alloc_guest_hc == hr &&
+				   m->rpc_alloc_guest_ho == ho));
+		if (match) {
+			matched_tx = m->rpc_alloc_untracked_tx_id;
+			m->rpc_alloc_untracked = false;
+			m->rpc_alloc_untracked_tx_id = 0ULL;
+			cleared_untracked = true;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
+
+	down_write(&m->inst_wr_sem);
+	spin_lock_irqsave(&m->pdb_lock, pflags);
+	if (m->pending_inst_base != 0ULL) {
+		bool pmatch = match_tx
+			? (m->pending_inst_tx_id == tx_id)
+			: ((cleared_untracked && m->pending_inst_tx_id == matched_tx) ||
+			   (is_root_free
+				? (hr != 0u && m->pending_inst_root == hr)
+				: (hr != 0u && ho != 0u &&
+				   m->pending_inst_root == hr &&
+				   m->pending_inst_ho == ho)));
+		if (pmatch) {
+			cleared_inst = m->pending_inst_base;
+			m->pending_inst_base = 0ULL;
+			m->pending_inst_tx_id = 0ULL;
+			m->pending_inst_root = 0u;
+			m->pending_inst_ho = 0u;
+			m->pending_inst_protected = false;
+		}
+	}
+	spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	up_write(&m->inst_wr_sem);
+	if (cleared_inst)
+		mdev_invalidate_inst_base_ptes(m, cleared_inst);
+}
+
 static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				    uint32_t ho, uint32_t host_hr)
 {
@@ -2637,6 +2833,8 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			mdev_finalize_free_reclaim_locked(m, freed_host_cnt, &reclaim_bounces, &reclaim_aliases);
 		}
 		mdev_note_unresolved_shadow_stats_locked(m);
+		/* P1-4: Clear matching untracked ALLOC and pending instance reservation on confirmed root FREE. */
+		mdev_reconcile_untracked_alloc(m, hr, ho, true, false, 0ULL);
 		mutex_unlock(&m->chan_lock);
 	} else {
 		u32 freed_host_cnt = 0;
@@ -2749,6 +2947,8 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			mdev_finalize_free_reclaim_locked(m, freed_host_cnt, &reclaim_bounces, &reclaim_aliases);
 		}
 		mdev_note_unresolved_shadow_stats_locked(m);
+		/* P1-4: Clear matching untracked ALLOC and pending instance reservation on confirmed object FREE. */
+		mdev_reconcile_untracked_alloc(m, hr, ho, false, false, 0ULL);
 		mutex_unlock(&m->chan_lock);
 	}
 }
@@ -2763,6 +2963,14 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 	s32 slot_idx = -1;
 
 	mutex_lock(&m->chan_lock);
+	if (m->teardown_quarantined ||
+	    READ_ONCE(m->parent->pf_fatal_reset) ||
+	    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE)) {
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
+		mutex_unlock(&m->chan_lock);
+		return -EIO;
+	}
 	for (i = 0; i < ARRAY_SIZE(m->set_pd3); i++) {
 		if (m->set_pd3[i].active && m->set_pd3[i].hc == hc &&
 		    m->set_pd3[i].hvas == hvas) {
@@ -2773,6 +2981,8 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 			slot_idx = (s32)i;
 	}
 	if (slot_idx < 0) {
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_unlock(&m->chan_lock);
 		pr_warn("vgpu_rs[vm%u]: set_pd3 table full — rejecting SET_PAGE_DIR\n", m->vm_id);
 		return -ENOSPC;
@@ -2781,6 +2991,8 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 	if (mdev_mirror_pd3_root(m, gpa, pdb_sys != 0u, &mirror_dma, &vid_cnt, &sys_cnt)) {
 		if (m->pt_any_changed)
 			m->mmu_flush_pending = true;
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_unlock(&m->chan_lock);
 		pr_warn("vgpu_rs[vm%u]: SET_PAGE_DIR mirror failed gpa=0x%llx sys=%u\n",
 			m->vm_id, gpa, pdb_sys);
@@ -2790,6 +3002,8 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 		if (mdev_flush_phys_mmu(m->parent) != 0) {
 			m->mmu_flush_pending = true;
 			m->teardown_quarantined = true;
+			m->rpc_pd_prep_valid = false;
+			m->rpc_pd_prep_unmapped = false;
 			mutex_unlock(&m->chan_lock);
 			pr_err("vgpu_rs[vm%u]: SET_PAGE_DIR MMU flush failed — rejecting publication\n",
 			       m->vm_id);
@@ -2797,22 +3011,116 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 		}
 		m->mmu_flush_pending = false;
 	}
+	m->rpc_pd_prep_slot = (u32)slot_idx;
+	m->rpc_pd_prep_gpa = gpa;
+	m->rpc_pd_prep_is_sys = (pdb_sys != 0u);
+	m->rpc_pd_prep_unmapped = false;
+	m->rpc_pd_prep_valid = true;
 	mutex_unlock(&m->chan_lock);
 	*out_slot = slot_idx;
 	*out_mirror_dma = mirror_dma;
 	return 0;
 }
 
-static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc, uint32_t hd,
-				      uint32_t hvas, uint64_t gpa, uint32_t pdb_sys,
-				      uint64_t mirror_dma)
+static int32_t mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc, uint32_t hd,
+					 uint32_t hvas, uint64_t gpa, uint32_t pdb_sys,
+					 uint64_t mirror_dma)
 {
 	struct vgpu_rs_mdev *m = vctx;
 	u32 ci;
 
 	if (slot_idx < 0 || (u32)slot_idx >= ARRAY_SIZE(m->set_pd3))
-		return;
+		return -EINVAL;
 	mutex_lock(&m->chan_lock);
+	/* P1-5c: Never repopulate set_pd3 after quarantine/escalation closes admission. */
+	if (m->teardown_quarantined ||
+	    READ_ONCE(m->parent->pf_fatal_reset) ||
+	    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE) ||
+	    !m->rpc_pd_prep_valid ||
+	    m->rpc_pd_prep_slot != (u32)slot_idx) {
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
+		mutex_unlock(&m->chan_lock);
+		return -EIO;
+	}
+	/* If a concurrent VFIO dma_unmap overlapped the prepared SYS PD root page itself
+	 * while SET_PAGE_DIR was in flight, its host mirror root page was already zeroed
+	 * and MMU-flushed. Clear set_pd3 + matching channel PDBs, revert firmware with
+	 * synchronous host UNSET_PAGE_DIR (quarantining if UNSET fails), and return error
+	 * so the guest never sees NV_OK. Unrelated dma_unmaps already scrubbed any
+	 * overlapping child PTEs in m->pt_list + flushed the physical MMU under chan_lock
+	 * and may commit consistently. */
+	if (pdb_sys != 0u && m->rpc_pd_prep_unmapped) {
+		u32 host_hc, host_hd;
+		bool unset_ok = false;
+		bool ramin_ok = true;
+
+		m->set_pd3[slot_idx].active = false;
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
+		for (ci = 0; ci < m->chan_hi_water; ci++) {
+			struct vgpu_guest_chan *ch = &m->chans[ci];
+			unsigned long pflags;
+
+			if (!ch->active || ch->hc != hc || ch->h_vaspace != hvas)
+				continue;
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			ch->guest_pdb_valid = false;
+			ch->mirror_installed = false;
+			ch->inst_verify_gen++;
+			ch->pdb_unset = true;
+			memset(ch->guest_pdb, 0, sizeof(ch->guest_pdb));
+			ch->mirror_pd3_dma = 0;
+			ch->pdb_epoch++;
+			ch->pd3_cache_gen = 0;
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			if (ch->shadow && ch->shadow->hw_inst_cpu) {
+				mdev_ramin_mem_invalidate_pdbs(ch->shadow->hw_inst_cpu,
+							       PAGE_SIZE, true);
+			} else if (ch->hw_inst_cpu &&
+				   ch->hw_inst_sz >= VGPU_RAMIN_PDB_OFF + VGPU_RAMIN_PDB_SIZE) {
+				mdev_ramin_mem_invalidate_pdbs(ch->hw_inst_cpu,
+							       ch->hw_inst_sz, true);
+			} else if (!ch->inst_is_sys && ch->inst_base && m->parent) {
+				if (mdev_ramin_vram_update_pdbs(m, ch->inst_base, NULL, true) != 0)
+					ramin_ok = false;
+			}
+		}
+		atomic_inc(&m->va_tlb_gen);
+		mutex_unlock(&m->chan_lock);
+
+		host_hc = mdev_remap_root_client_in(m, hc);
+		host_hd = mdev_remap_handle_in(m, hd);
+		if (host_hc && host_hd && m->parent) {
+			u8 unset_req[16];
+			u8 unset_rsp[32];
+			u32 unset_res = 0x1fu;
+			size_t unset_rlen = sizeof(unset_rsp);
+
+			put_unaligned_le32(host_hc, unset_req + 0u);
+			put_unaligned_le32(host_hd, unset_req + 4u);
+			put_unaligned_le32(hvas, unset_req + 8u);
+			put_unaligned_le32(0u, unset_req + 12u);
+			if (vgpu_rs_host_raw_rpc(m->parent, RPC_FN_UNSET_PAGE_DIR,
+						 unset_req, sizeof(unset_req),
+						 &unset_res, unset_rsp, sizeof(unset_rsp),
+						 &unset_rlen) == 0 &&
+			    unset_res == 0u)
+				unset_ok = true;
+		}
+		if (!unset_ok || !ramin_ok) {
+			mutex_lock(&m->chan_lock);
+			if (m->rel_fsm)
+				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+			m->teardown_quarantined = true;
+			mutex_unlock(&m->chan_lock);
+		}
+		pr_warn_ratelimited("vgpu_rs[vm%u]: stale SYS SET_PAGE_DIR commit rejected (root unmapped, unset_ok=%d ramin_ok=%d)\n",
+				    m->vm_id, unset_ok ? 1 : 0, ramin_ok ? 1 : 0);
+		return -EIO;
+	}
+	m->rpc_pd_prep_valid = false;
+	m->rpc_pd_prep_unmapped = false;
 	m->set_pd3[slot_idx].hc = hc;
 	m->set_pd3[slot_idx].hd = hd;
 	m->set_pd3[slot_idx].hvas = hvas;
@@ -2859,6 +3167,7 @@ static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc,
 	atomic_inc(&m->va_tlb_gen);
 	atomic_set(&m->pt_vram_dirty, 1);
 	mutex_unlock(&m->chan_lock);
+	return 0;
 }
 
 static void mdev_rpc_unset_pd_commit_cb(void *vctx, uint32_t hc, uint32_t hvas)
@@ -2959,6 +3268,9 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		.lookup_tsg_eng_type = mdev_rpc_lookup_tsg_eng_type_cb,
 		.alloc_tsg_has_slot = mdev_rpc_alloc_tsg_has_slot_cb,
 		.alloc_host_inst = mdev_rpc_alloc_host_inst_cb,
+		.remap_root_client_in = mdev_rpc_remap_root_client_cb,
+		.alloc_chan_pre_protect_inst = mdev_rpc_alloc_chan_pre_protect_inst_cb,
+		.alloc_chan_rollback_inst = mdev_rpc_alloc_chan_rollback_inst_cb,
 	};
 
 	struct vgpu_alloc_mem_entry *pending_am = NULL;
@@ -2972,6 +3284,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	u32 dup_tsg_eng_type = 0u;
 	u32 dup_hc = 0, dup_hp = 0, dup_ho = 0, dup_hcs = 0, dup_hos = 0;
 	bool track_free = (fn == RPC_FN_FREE);
+	bool track_pd = (fn == RPC_FN_SET_PAGE_DIR || fn == RPC_FN_UNSET_PAGE_DIR);
 
 	atomic_set(&m->pt_vram_dirty, 1);
 	m->rpc_count++;
@@ -2997,7 +3310,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			dup_blocked = true;
 		mutex_unlock(&m->pin_lock);
 		if (!dup_blocked) {
-			u32 host_hos = mdev_remap_handle_in(m, dup_hos);
+			u32 host_hos = mdev_remap_root_client_in(m, dup_hos);
 			for (k = 0; k < ARRAY_SIZE(m->root_clients); k++) {
 				if (m->root_clients[k] != 0u &&
 				    (m->root_clients[k] == dup_hos ||
@@ -3073,14 +3386,27 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	}
 	if (track_free) {
 		for (;;) {
-			mutex_lock(&m->pin_lock);
-			if (!m->unmap_inval_active) {
-				m->rpc_free_inflight = true;
+			bool rejected = false;
+
+			/* P1-5c: Revalidate admission under chan_lock -> pin_lock when arming FREE. */
+			mutex_lock(&m->chan_lock);
+			if (m->teardown_quarantined ||
+			    READ_ONCE(m->parent->pf_fatal_reset) ||
+			    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE)) {
+				rejected = true;
+				mutex_unlock(&m->chan_lock);
+			} else {
+				mutex_lock(&m->pin_lock);
+				if (!m->unmap_inval_active) {
+					m->rpc_free_inflight = true;
+					mutex_unlock(&m->pin_lock);
+					mutex_unlock(&m->chan_lock);
+					break;
+				}
 				mutex_unlock(&m->pin_lock);
-				break;
+				mutex_unlock(&m->chan_lock);
 			}
-			mutex_unlock(&m->pin_lock);
-			if (kthread_should_stop() ||
+			if (rejected || kthread_should_stop() ||
 			    wait_event_timeout(m->alloc_wq,
 					       !READ_ONCE(m->unmap_inval_active) ||
 					       kthread_should_stop(),
@@ -3089,6 +3415,23 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 				return;
 			}
 		}
+	}
+	if (track_pd) {
+		/* P1-5c: Serialize standalone SET/UNSET_PAGE_DIR admission and drain accounting. */
+		mutex_lock(&m->chan_lock);
+		if (m->teardown_quarantined ||
+		    READ_ONCE(m->parent->pf_fatal_reset) ||
+		    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE)) {
+			mutex_unlock(&m->chan_lock);
+			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+			return;
+		}
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
+		mutex_lock(&m->pin_lock);
+		m->rpc_pd_inflight = true;
+		mutex_unlock(&m->pin_lock);
+		mutex_unlock(&m->chan_lock);
 	}
 	if (track_alloc_mem || track_dup_mem) {
 		bool full = false;
@@ -3112,8 +3455,16 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	    track_dup_tsg || track_dup_other) {
 		bool reject_ambig = false;
 
-		if (track_dup_mem || fn == RPC_FN_GSP_RM_ALLOC)
-			mutex_lock(&m->chan_lock);
+		/* Always serialize admission check with inflight flag publication (P1-5c). */
+		mutex_lock(&m->chan_lock);
+		if (m->teardown_quarantined ||
+		    READ_ONCE(m->parent->pf_fatal_reset) ||
+		    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE)) {
+			mutex_unlock(&m->chan_lock);
+			kfree(pending_am);
+			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+			return;
+		}
 		mutex_lock(&m->pin_lock);
 		/* Reject further ALLOCs while one ambiguous transaction exists so its
 		 * object identity (host_hc, hp, ho), tx_id, and pin ranges stay immutable
@@ -3181,8 +3532,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			m->rpc_alloc_inflight = true;
 		}
 		mutex_unlock(&m->pin_lock);
-		if (track_dup_mem || fn == RPC_FN_GSP_RM_ALLOC)
-			mutex_unlock(&m->chan_lock);
+		mutex_unlock(&m->chan_lock);
 		if (reject_ambig) {
 			kfree(pending_am);
 			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
@@ -3195,6 +3545,13 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		bool ctrl_dup_shared = false;
 
 		mutex_lock(&m->chan_lock);
+		if (m->teardown_quarantined ||
+		    READ_ONCE(m->parent->pf_fatal_reset) ||
+		    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE)) {
+			mutex_unlock(&m->chan_lock);
+			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+			return;
+		}
 		if (has_owner) {
 			u32 tk;
 			ctrl_owner_hc = ctrl_hc;
@@ -3214,6 +3571,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 				}
 			}
 		}
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_lock(&m->pin_lock);
 		m->rpc_alloc_tx_id++;
 		m->rpc_ctrl_bounce_tx_id = m->rpc_alloc_tx_id;
@@ -3242,6 +3601,16 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	    mdev_is_zero_fb(m) && fn == RPC_FN_GSP_RM_CONTROL && payload_len >= 40u &&
 	    get_unaligned_le32(payload + 8u) == 0x20801360u)
 		m->gb10b_carveout_seen = true;
+	if (track_pd) {
+		mutex_lock(&m->chan_lock);
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
+		mutex_lock(&m->pin_lock);
+		m->rpc_pd_inflight = false;
+		mutex_unlock(&m->pin_lock);
+		mutex_unlock(&m->chan_lock);
+		wake_up_all(&m->alloc_wq);
+	}
 	if (track_free) {
 		mutex_lock(&m->pin_lock);
 		m->rpc_free_inflight = false;
@@ -3277,6 +3646,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		} else if (m->rpc_alloc_submitted && !m->rpc_alloc_definitely_rejected &&
 			   m->rpc_alloc_ambiguous_reply) {
 			mark_dup_shared = true;
+			if (!m->rpc_alloc_untracked)
+				m->rpc_alloc_untracked_tx_id = m->rpc_alloc_tx_id;
 			m->rpc_alloc_untracked = true;
 		}
 		if (!track_dup_mem) {
@@ -3360,6 +3731,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			m->rpc_alloc_committed = true;
 		} else if (m->rpc_alloc_submitted && !m->rpc_alloc_definitely_rejected &&
 			   m->rpc_alloc_ambiguous_reply) {
+			if (!m->rpc_alloc_untracked)
+				m->rpc_alloc_untracked_tx_id = m->rpc_alloc_tx_id;
 			m->rpc_alloc_untracked = true;
 		}
 		if (commit_am) {
@@ -3438,8 +3811,11 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		    (m->rpc_alloc_ambiguous_reply || is_tracked_alloc)) {
 			if (alloc_hcls == 0u || !parent_root_tracked)
 				m->root_alloc_ambiguous = true;
-			if (m->rpc_alloc_pin_cnt > 0u || m->rpc_alloc_pin_ovf || !parent_root_tracked)
+			if (m->rpc_alloc_pin_cnt > 0u || m->rpc_alloc_pin_ovf || !parent_root_tracked) {
+				if (!m->rpc_alloc_untracked)
+					m->rpc_alloc_untracked_tx_id = m->rpc_alloc_tx_id;
 				m->rpc_alloc_untracked = true;
+			}
 		}
 		/* Roll back uncommitted 0FB host-owned inst/ramfc coherent buffers when
 		 * the ALLOC was never submitted or definitively rejected by firmware. */
@@ -3559,6 +3935,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			if (!bounce_rb && !bounce_ambig)
 				m->rpc_ctrl_bounce_inflight = false;
 		}
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_unlock(&m->pin_lock);
 		mutex_unlock(&m->chan_lock);
 		if (bounce_tx_id && (bounce_rb || bounce_ambig)) {
@@ -3676,10 +4054,14 @@ static bool guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 					if (payload_len >= m->split_rem || elem_count < 16u) {
 						size_t first_len = min_t(size_t, m->split_first_len,
 									 VGPU_RX_BUF_SIZE - GSPRM_RECORD_PAYLOAD_OFF);
-						size_t rem = (m->split_first_len + m->split_exp_rem) - first_len;
+						size_t total_exp = (m->split_exp_rem <= SIZE_MAX - m->split_first_len)
+							? (m->split_first_len + m->split_exp_rem) : first_len;
+						size_t rem = (total_exp > first_len) ? (total_exp - first_len) : 0u;
 						size_t hdr_len = (m->split_fn == RPC_FN_GSP_RM_CONTROL) ? ctrl_hdr : 32u;
 						bool bidir = (m->split_fn == RPC_FN_GSP_RM_CONTROL);
 						u32 seq = m->split_seq;
+						const u32 max_cont_chunks = 256u;
+						u32 cont_chunks = 0u;
 						m->split_rem = 0;
 						/* Bidirectional >64K RPCs (GSP_RM_CONTROL) require lead + CONTINUATION_RECORDs;
 						 * non-bidirectional >64K RPCs (GSP_RM_ALLOC) take a single lead record. */
@@ -3692,9 +4074,16 @@ static bool guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 										     m->rpc_rsp_buf,
 										     bidir ? first_len : min_t(size_t, hdr_len, first_len)) == 0 &&
 							    bidir) {
-								while (rem > 0 && !kthread_should_stop()) {
+								while (rem > 0 && cont_chunks < max_cont_chunks &&
+								       !kthread_should_stop() &&
+								       !READ_ONCE(m->gsp_pause_req) &&
+								       READ_ONCE(m->reset_req_gen) <= READ_ONCE(m->reset_done_gen) &&
+								       READ_ONCE(m->queue_linked)) {
 									size_t chunk = min_t(size_t, rem, first_len);
+									if (chunk == 0u)
+										break;
 									seq++;
+									cont_chunks++;
 									memset(m->rpc_rsp_buf, 0, chunk);
 									if (guest_post_status_record(m, RPC_FN_CONTINUATION, 0u,
 												     seq, m->rpc_rsp_buf, chunk) != 0)

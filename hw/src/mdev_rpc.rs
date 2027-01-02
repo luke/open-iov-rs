@@ -23,15 +23,16 @@ use vgpu_core::allowlist::{
     Action, PolicyMode, classify_deferred_icmd, classify_internal_ctrl, decide_rpc_fn,
 };
 use vgpu_core::arch::{
-    SupportedProfile, profile_chan_requests_phys_ce, profile_classify_alloc_kind,
-    profile_shadow_chan_child_allowed, profile_va_range_in_domain,
+    SupportedProfile, profile_allowlist_alloc_class, profile_chan_requests_phys_ce,
+    profile_classify_alloc_kind, profile_shadow_chan_child_allowed, profile_va_range_in_domain,
 };
 use vgpu_core::gmmu_ga102::va_overlaps_shadow_hole;
 use vgpu_core::rpc_med::{
     AllocClassKind, CtrlLocalAction, STATIC_INFO_MIN_LEN,
     classify_ctrl_local, compute_guest_work_token, enforce_chan_alloc_flags, patch_gsp_static_info,
     patch_pci_bar1_info, remap_chan_chid, remap_chan_upg, validate_alloc_mem_bounds,
-    validate_guest_root_alloc_handle, validate_promote_bounds, validate_rpc_fb_buf,
+    validate_chan_inst_desc, validate_guest_root_alloc_handle, validate_promote_bounds,
+    validate_rpc_fb_buf,
 };
 use vgpu_core::types::VramSlice;
 
@@ -195,6 +196,11 @@ pub trait RpcMedOps {
     /// Remap a guest handle into host namespace (`None` if foreign/unmapped).
     fn remap_handle_in(&mut self, guest_h: u32) -> Option<u32>;
 
+    /// Fail-closed root client handle remap requiring a `HandleMap` hit (B-3).
+    fn remap_root_client_in(&mut self, guest_h: u32) -> Option<u32> {
+        self.remap_handle_in(guest_h)
+    }
+
     /// Return `true` iff `h` is a host-internal GSP handle (`hInternalClient/Device/Subdevice`).
     fn is_internal_handle(&mut self, h: u32) -> bool;
 
@@ -248,6 +254,16 @@ pub trait RpcMedOps {
     /// - `definitely_rejected == false`: ambiguous outcome (retain until confirmed
     ///   VM-local isolation or confirmed PF stop).
     fn alloc_chan_abort_shadow(&mut self, _shadow_hdl: u64, _definitely_rejected: bool) {}
+
+    /// A-2: Record `inst_base` as pending and downgrade any overlapping writable
+    /// VID leaf PTEs / BAR1 EPT mappings to RO BEFORE forwarding `GSP_RM_ALLOC`.
+    fn alloc_chan_pre_protect_inst(&mut self, _inst_base: u64) -> bool {
+        true
+    }
+
+    /// A-2: Roll back a pre-protected `inst_base` when `GSP_RM_ALLOC` fails.
+    /// `definitely_rejected == false` retains protection for ambiguous outcomes.
+    fn alloc_chan_rollback_inst(&mut self, _inst_base: u64, _definitely_rejected: bool) {}
 
     /// Returns `true` iff `(hc, hp)` refers to an active shadowed physical-CE channel
     /// (used to reject binding non-CE engines onto a shadowed physical-CE channel).
@@ -350,6 +366,8 @@ pub trait RpcMedOps {
     ) -> Option<(i32, u64)>;
 
     /// Commit `set_pd3` slot after GSP accepts `SET_PAGE_DIR`.
+    /// Returns `false` if commit was suppressed (e.g. quarantine or concurrent unmap of
+    /// the prepared SYS PD root), in which case the mediator fails the reply closed.
     fn set_pd_commit(
         &mut self,
         slot_idx: i32,
@@ -359,7 +377,7 @@ pub trait RpcMedOps {
         gpa: u64,
         pdb_sys: bool,
         mirror_dma: u64,
-    );
+    ) -> bool;
 
     /// Retire matching `set_pd3` entries after GSP accepts `UNSET_PAGE_DIR` (`fn = 79`).
     fn unset_pd_commit(&mut self, hc: u32, hvas: u32);
@@ -452,6 +470,22 @@ fn remap_guest_non_internal<O: RpcMedOps>(ops: &mut O, h: u32) -> Option<u32> {
     }
     let rh = ops.remap_handle_in(h)?;
     if rh == 0 { None } else { Some(rh) }
+}
+
+/// Fail-closed root-client handle remap requiring an explicit `HandleMap` hit (B-3).
+fn remap_root_non_internal<O: RpcMedOps>(ops: &mut O, h: u32) -> Option<u32> {
+    if h == 0 || ops.is_internal_handle(h) {
+        return None;
+    }
+    let rh = ops.remap_root_client_in(h)?;
+    if rh == 0 { None } else { Some(rh) }
+}
+
+fn ranges_overlap_checked(a_base: u64, a_sz: u64, b_base: u64, b_sz: u64) -> bool {
+    let (Some(a_end), Some(b_end)) = (a_base.checked_add(a_sz), b_base.checked_add(b_sz)) else {
+        return true;
+    };
+    a_base < b_end && b_base < a_end
 }
 
 /// Translate one 24-byte `NV_MEMORY_DESC_PARAMS` in place (`replaces mdev_translate_mem_desc`),
@@ -895,6 +929,16 @@ fn handle_rm_alloc<O: RpcMedOps>(
         post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
         return;
     }
+    // B-1: Deny-by-default profile-aware allowlist for unlisted `AllocClassKind::Other` classes.
+    if kind == AllocClassKind::Other
+        && profile_allowlist_alloc_class(Some(cfg.profile), hcls) == Action::Deny
+    {
+        if tx_slice.len() >= 20 {
+            let _ = wr_u32(tx_slice, 16, NV_ERR_NOT_SUPPORTED);
+        }
+        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_NOT_SUPPORTED, rpc_seq, tx_slice);
+        return;
+    }
 
     let mut host_hc = hc;
     let mut saved_dev_share: u32 = 0;
@@ -911,6 +955,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
     let mut patched_cflags = false;
     let mut shadow_hdl: u64 = 0;
     let mut host_inst_dma: u64 = 0;
+    let mut pre_protected_inst: u64 = 0;
     let mut saved_descs = [[0u8; 24]; 6];
 
     if kind == AllocClassKind::Root {
@@ -939,7 +984,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
         }
     } else {
         let (Some(rhc), Some(rhp)) = (
-            remap_guest_non_internal(ops, hc),
+            remap_root_non_internal(ops, hc),
             remap_guest_non_internal(ops, hp),
         ) else {
             ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
@@ -983,7 +1028,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
                 }
                 saved_ret_hc = rd_u32(tx_slice, 32).unwrap_or(0);
                 if saved_ret_hc != 0 {
-                    let Some(rh) = remap_guest_non_internal(ops, saved_ret_hc) else {
+                    let Some(rh) = remap_root_non_internal(ops, saved_ret_hc) else {
                         post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
                         return;
                     };
@@ -998,7 +1043,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
                 saved_ev_hc = rd_u32(tx_slice, 32).unwrap_or(0);
                 saved_ev_src = rd_u32(tx_slice, 36).unwrap_or(0);
                 if saved_ev_hc != 0 {
-                    let Some(rh) = remap_guest_non_internal(ops, saved_ev_hc) else {
+                    let Some(rh) = remap_root_non_internal(ops, saved_ev_hc) else {
                         post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
                         return;
                     };
@@ -1147,6 +1192,8 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     .first()
                     .and_then(|d| rd_u64(d, 8))
                     .unwrap_or(0);
+                let saved_inst_is_sys =
+                    saved_descs.first().and_then(|d| rd_u32(d, 16)) == Some(1);
                 let is_zero_fb = cfg.profile == SupportedProfile::Gb10DgxSpark;
 
                 k = 0;
@@ -1231,7 +1278,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
                         let orig_ap = rd_u32(dp, 16).unwrap_or(0);
                         if orig_base == 0 && orig_sz == 0 {
                             // Empty descriptor allowed (e.g. optional ramfcMem).
-                        } else if orig_ap != 1 || orig_base == 0 || orig_sz == 0 || orig_sz > 0x10_0000 {
+                        } else if orig_ap != 1 || !validate_chan_inst_desc(orig_base, orig_sz, true) {
                             post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
                             return;
                         } else if k == 2
@@ -1255,22 +1302,61 @@ fn handle_rm_alloc<O: RpcMedOps>(
                             let _ = wr_u32(dp, 20, 0);
                         }
                     } else {
-                        // Non-shadowed discrete channel instanceMem (k == 0): when guest-supplied
-                        // (orig_sz > 0), MUST have a non-zero guest FB offset and >= 4 KiB size
-                        // because inst_base == 0 is the "absent" sentinel across every Astra C1 /
-                        // PDB guard. Empty descriptors (orig_base == 0 && orig_sz == 0) remain
-                        // allowed so GSP-RM allocates host-private instanceMem.
-                        if k == 0 && shadow_hdl == 0 {
-                            let orig_base = rd_u64(dp, 0).unwrap_or(0);
-                            let orig_sz = rd_u64(dp, 8).unwrap_or(0);
-                            if (orig_base != 0 && orig_sz == 0)
-                                || (orig_sz != 0 && (orig_base == 0 || orig_sz < 0x1000u64))
+                        // A-1 & B-4: Non-shadowed discrete channel instanceMem (k == 0) must be
+                        // empty or non-zero, 4 KiB-aligned, and >= 4 KiB. FBMEM ramfcMem (k == 2)
+                        // must be empty or match (base == saved_inst_base && size <= saved_inst_sz).
+                        // Descriptors k = 1, 3, 4, 5 must not overlap saved_inst_base.
+                        let orig_base = rd_u64(dp, 0).unwrap_or(0);
+                        let orig_sz = rd_u64(dp, 8).unwrap_or(0);
+                        let orig_ap = rd_u32(dp, 16).unwrap_or(0);
+                        let is_matched_ramfc = shadow_hdl == 0
+                            && k == 2
+                            && orig_ap == 2
+                            && !saved_inst_is_sys
+                            && saved_inst_base != 0
+                            && orig_base == saved_inst_base
+                            && orig_sz > 0
+                            && orig_sz <= saved_inst_sz;
+                        if k == 0 && shadow_hdl == 0 && !validate_chan_inst_desc(orig_base, orig_sz, false) {
+                            post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
+                            return;
+                        }
+                        if k == 2
+                            && shadow_hdl == 0
+                            && orig_ap == 2
+                            && !(orig_base == 0 && orig_sz == 0)
+                            && !is_matched_ramfc
+                        {
+                            post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
+                            return;
+                        }
+                        let mut inst_cnt = ops.snapshot_insts(inst_snap);
+                        if shadow_hdl == 0
+                            && k >= 1
+                            && !is_matched_ramfc
+                            && !saved_inst_is_sys
+                            && saved_inst_base != 0
+                        {
+                            if orig_ap == 2
+                                && orig_sz > 0
+                                && ranges_overlap_checked(
+                                    orig_base,
+                                    orig_sz,
+                                    saved_inst_base,
+                                    saved_inst_sz,
+                                )
                             {
                                 post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
                                 return;
                             }
+                            if let Some(slot) = inst_snap.get_mut(inst_cnt) {
+                                *slot = saved_inst_base;
+                                inst_cnt = inst_cnt.saturating_add(1);
+                            } else {
+                                post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
+                                return;
+                            }
                         }
-                        let inst_cnt = ops.snapshot_insts(inst_snap);
                         if !translate_mem_desc(cfg, ops, inst_snap, inst_cnt, dp) {
                             if shadow_hdl != 0 {
                                 ops.alloc_chan_abort_shadow(shadow_hdl, true);
@@ -1280,6 +1366,14 @@ fn handle_rm_alloc<O: RpcMedOps>(
                         }
                     }
                     k = k.saturating_add(1);
+                }
+                // A-2: Protect inst_base PTEs BEFORE forwarding GSP_RM_ALLOC to firmware.
+                if shadow_hdl == 0 && !saved_inst_is_sys && saved_inst_base != 0 {
+                    if !ops.alloc_chan_pre_protect_inst(saved_inst_base) {
+                        post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
+                        return;
+                    }
+                    pre_protected_inst = saved_inst_base;
                 }
             }
             AllocClassKind::EngineGr
@@ -1313,12 +1407,18 @@ fn handle_rm_alloc<O: RpcMedOps>(
                 // free shadow storage cleanly with ZERO ambiguity/PF escalation.
                 ops.alloc_chan_abort_shadow(shadow_hdl, true);
             }
+            if pre_protected_inst != 0 {
+                ops.alloc_chan_rollback_inst(pre_protected_inst, true);
+            }
             post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
         }
         RpcRawResult::SubmittedUnknown => {
             if shadow_hdl != 0 {
                 ops.alloc_chan_abort_shadow(shadow_hdl, false);
+            }
+            if pre_protected_inst != 0 {
+                ops.alloc_chan_rollback_inst(pre_protected_inst, false);
             }
             post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
@@ -1328,6 +1428,9 @@ fn handle_rm_alloc<O: RpcMedOps>(
     let Some(rsp_slice) = rsp.get_mut(..rsp_len) else {
         if shadow_hdl != 0 {
             ops.alloc_chan_abort_shadow(shadow_hdl, false);
+        }
+        if pre_protected_inst != 0 {
+            ops.alloc_chan_rollback_inst(pre_protected_inst, false);
         }
         ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
         return;
@@ -1344,6 +1447,9 @@ fn handle_rm_alloc<O: RpcMedOps>(
         if rpc_res != 0 {
             if shadow_hdl != 0 {
                 ops.alloc_chan_abort_shadow(shadow_hdl, true);
+            }
+            if pre_protected_inst != 0 {
+                ops.alloc_chan_rollback_inst(pre_protected_inst, true);
             }
             let inner = rd_u32(rsp_slice, 16).unwrap_or(rpc_res);
             let rej_len = req.len().min(rsp.len());
@@ -1362,12 +1468,18 @@ fn handle_rm_alloc<O: RpcMedOps>(
             if shadow_hdl != 0 {
                 ops.alloc_chan_abort_shadow(shadow_hdl, false);
             }
+            if pre_protected_inst != 0 {
+                ops.alloc_chan_rollback_inst(pre_protected_inst, false);
+            }
             post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
         };
         if inner_status != 0 {
             if shadow_hdl != 0 {
                 ops.alloc_chan_abort_shadow(shadow_hdl, true);
+            }
+            if pre_protected_inst != 0 {
+                ops.alloc_chan_rollback_inst(pre_protected_inst, true);
             }
             let rej_len = req.len().min(rsp.len());
             if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
@@ -1384,6 +1496,9 @@ fn handle_rm_alloc<O: RpcMedOps>(
         if rsp_slice.len() < 32 + 296 {
             if shadow_hdl != 0 {
                 ops.alloc_chan_abort_shadow(shadow_hdl, false);
+            }
+            if pre_protected_inst != 0 {
+                ops.alloc_chan_rollback_inst(pre_protected_inst, false);
             }
             post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
@@ -1592,14 +1707,17 @@ fn handle_rm_control<O: RpcMedOps>(
         CtrlLocalAction::Forward => {}
     }
 
-    if ops.is_internal_handle(hc) && classify_internal_ctrl(cmd) != Action::Forward {
+    let hc_is_internal = ops.is_internal_handle(hc);
+    if hc_is_internal && classify_internal_ctrl(cmd) != Action::Forward {
         ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_NOT_SUPPORTED, rpc_seq, req);
         return;
     }
     let host_hc = if hc == 0 {
         0
+    } else if hc_is_internal {
+        hc
     } else {
-        match ops.remap_handle_in(hc) {
+        match ops.remap_root_client_in(hc) {
             Some(v) if v != 0 => v,
             _ => {
                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
@@ -1618,6 +1736,31 @@ fn handle_rm_control<O: RpcMedOps>(
             }
         }
     };
+
+    // R570 rpc_gsp_rm_control_v03_00 has a 24-byte header; R580 (580.178.04 on GB10)
+    // adds rmctrlFlags(4) + rmctrlAccessRight(4) + reserved0(8) -> 40-byte header.
+    let ctrl_hdr: usize = if cfg.profile == SupportedProfile::Gb10DgxSpark {
+        40
+    } else {
+        24
+    };
+    let def_body: usize = ctrl_hdr.saturating_add(24);
+    // R570: { u64 physAddr } @ ctrl_hdr+0; R580: { u8 bInit, pad[7], u64 physAddr } @ ctrl_hdr+8.
+    let rusd_off: usize = if cfg.profile == SupportedProfile::Gb10DgxSpark {
+        ctrl_hdr.saturating_add(8)
+    } else {
+        ctrl_hdr
+    };
+
+    // B-6: Validate minimum payload length BEFORE acquiring PF-wide singleton slot.
+    if cmd == 0x2080_0afe && (!cfg.has_rusd || tx_slice.len() < rusd_off.saturating_add(8)) {
+        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    if cmd == 0x2080_0a9f && tx_slice.len() < ctrl_hdr {
+        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
 
     // Transactional global singletons (0x20800afe / 0x20800a9f).
     let mut sgl_claimed = false;
@@ -1640,15 +1783,6 @@ fn handle_rm_control<O: RpcMedOps>(
 
     let _ = wr_u32(tx_slice, 0, host_hc);
     let _ = wr_u32(tx_slice, 4, host_ho);
-
-    // R570 rpc_gsp_rm_control_v03_00 has a 24-byte header; R580 (580.178.04 on GB10)
-    // adds rmctrlFlags(4) + rmctrlAccessRight(4) + reserved0(8) -> 40-byte header.
-    let ctrl_hdr: usize = if cfg.profile == SupportedProfile::Gb10DgxSpark {
-        40
-    } else {
-        24
-    };
-    let def_body: usize = ctrl_hdr.saturating_add(24);
 
     let mut saved_vas = [VasReserveLevel::default(); 6];
     let mut saved_vas_sz = [0u64; 6];
@@ -2287,12 +2421,6 @@ fn handle_rm_control<O: RpcMedOps>(
     }
 
     // 5. INIT_USER_SHARED_DATA (0x20800afe) -> host-owned DMA page (Astra M1)
-    // R570: { u64 physAddr } @ ctrl_hdr+0; R580: { u8 bInit, pad[7], u64 physAddr } @ ctrl_hdr+8.
-    let rusd_off: usize = if cfg.profile == SupportedProfile::Gb10DgxSpark {
-        ctrl_hdr.saturating_add(8)
-    } else {
-        ctrl_hdr
-    };
     if cmd == 0x2080_0afe {
         if !cfg.has_rusd || tx_slice.len() < rusd_off.saturating_add(8) {
             if sgl_claimed {
@@ -2418,18 +2546,30 @@ fn handle_rm_control<O: RpcMedOps>(
         tx_slice
     };
 
-    let Some((mut rpc_res, rsp_len_raw)) =
-        ops.host_raw_rpc(RPC_FN_GSP_RM_CONTROL, send_slice, rsp)
-    else {
-        if cmd == 0x2080_012b {
-            ops.ctrl_golden_promote_abort(true);
-        }
-        if sgl_claimed {
-            ops.ctrl_singleton_finish(cmd, false, 0xdead);
-        }
-        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
-        return;
-    };
+    let (mut rpc_res, rsp_len_raw) =
+        match ops.host_raw_rpc_ex(RPC_FN_GSP_RM_CONTROL, send_slice, rsp) {
+            RpcRawResult::Replied(res, len) => (res, len),
+            RpcRawResult::NeverSubmitted => {
+                if cmd == 0x2080_012b {
+                    ops.ctrl_golden_promote_abort(false);
+                }
+                if sgl_claimed {
+                    ops.ctrl_singleton_finish(cmd, true, NV_ERR_GENERIC);
+                }
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+            RpcRawResult::SubmittedUnknown => {
+                if cmd == 0x2080_012b {
+                    ops.ctrl_golden_promote_abort(true);
+                }
+                if sgl_claimed {
+                    ops.ctrl_singleton_finish(cmd, false, 0xdead);
+                }
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+        };
     let mut rsp_len = rsp_len_raw.min(rsp.len());
     if r620_guest_psz != 0 {
         let need_host = ctrl_hdr.saturating_add(r620_host_psz);
@@ -2499,14 +2639,19 @@ fn handle_rm_control<O: RpcMedOps>(
         ops.ctrl_golden_promote_abort(true);
     }
     if sgl_claimed {
+        // B-6 / C-2: Distinguish clean firmware rejections (outer error or complete
+        // inner error) from truncated/ambiguous replies (`rpc_res == 0 && len < 16`).
+        let sgl_transport_ok = rsp_slice.len() >= 16 || rpc_res != 0;
         let sgl_st = if ctrl_ok {
             0
+        } else if rpc_res != 0 {
+            rpc_res
         } else if ctrl_st != 0 {
             ctrl_st
         } else {
-            rpc_res.max(1)
+            0xdead
         };
-        ops.ctrl_singleton_finish(cmd, rpc_res == 0 && rsp_slice.len() >= 16, sgl_st);
+        ops.ctrl_singleton_finish(cmd, sgl_transport_ok, sgl_st);
     }
 
     // Restore guest-visible handles and addresses in response.
@@ -2515,8 +2660,8 @@ fn handle_rm_control<O: RpcMedOps>(
         let _ = wr_u32(rsp_slice, 4, ho);
     }
     if cmd == 0x0080_1813 && saved_spd_slot >= 0 {
-        if ctrl_ok {
-            ops.set_pd_commit(
+        if ctrl_ok
+            && !ops.set_pd_commit(
                 saved_spd_slot,
                 hc,
                 ho,
@@ -2524,7 +2669,12 @@ fn handle_rm_control<O: RpcMedOps>(
                 saved_spd_gpa,
                 saved_spd_sys,
                 saved_spd_mirror,
-            );
+            )
+        {
+            if rsp_slice.len() >= 16 {
+                let _ = wr_u32(rsp_slice, 12, NV_ERR_GENERIC);
+            }
+            rpc_res = NV_ERR_GENERIC;
         }
         if rsp_slice.len() >= ctrl_hdr.saturating_add(32) {
             let _ = wr_u64(rsp_slice, ctrl_hdr, saved_spd_gpa);
@@ -2741,9 +2891,9 @@ fn handle_dup_object<O: RpcMedOps>(
         return;
     }
     let (Some(r_hc), Some(r_hp), Some(r_hcs), Some(r_hos)) = (
-        remap_guest_non_internal(ops, hc),
+        remap_root_non_internal(ops, hc),
         remap_guest_non_internal(ops, hp),
-        remap_guest_non_internal(ops, hcs),
+        remap_root_non_internal(ops, hcs),
         remap_guest_non_internal(ops, hos),
     ) else {
         ops.post_reply(RPC_FN_DUP_OBJECT, NV_ERR_GENERIC, rpc_seq, req);
@@ -2800,7 +2950,7 @@ fn handle_free<O: RpcMedOps>(
         return;
     };
     let (Some(host_hr), Some(host_hp), Some(host_ho)) = (
-        remap_guest_non_internal(ops, hr),
+        remap_root_non_internal(ops, hr),
         remap_guest_non_internal(ops, hp),
         remap_guest_non_internal(ops, ho),
     ) else {
@@ -2878,7 +3028,7 @@ fn handle_set_page_dir<O: RpcMedOps>(
     let ap = pflags & 3u32;
     let pdb_sys = ap == 1 || ap == 2;
     let (Some(r_hc), Some(r_hd)) = (
-        remap_guest_non_internal(ops, hc),
+        remap_root_non_internal(ops, hc),
         remap_guest_non_internal(ops, hd),
     ) else {
         ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
@@ -2910,12 +3060,13 @@ fn handle_set_page_dir<O: RpcMedOps>(
         let _ = wr_u32(tx_slice, 44, 0);
     }
 
-    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_SET_PAGE_DIR, tx_slice, rsp) else {
+    let Some((mut rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_SET_PAGE_DIR, tx_slice, rsp)
+    else {
         ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
-    if rpc_res == 0 {
-        ops.set_pd_commit(slot_idx, hc, hd, hvas, gpa, pdb_sys, mirror_dma);
+    if rpc_res == 0 && !ops.set_pd_commit(slot_idx, hc, hd, hvas, gpa, pdb_sys, mirror_dma) {
+        rpc_res = NV_ERR_GENERIC;
     }
     let rsp_len = rsp_len_raw.min(rsp.len());
     if let Some(rsp_slice) = rsp.get_mut(..rsp_len) {
@@ -2947,7 +3098,7 @@ fn handle_unset_page_dir<O: RpcMedOps>(
         return;
     };
     let (Some(r_hc), Some(r_hd)) = (
-        remap_guest_non_internal(ops, hc),
+        remap_root_non_internal(ops, hc),
         remap_guest_non_internal(ops, hd),
     ) else {
         ops.post_reply(RPC_FN_UNSET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
@@ -3225,7 +3376,8 @@ mod tests {
             _gpa: u64,
             _pdb_sys: bool,
             _mirror_dma: u64,
-        ) {
+        ) -> bool {
+            true
         }
         fn unset_pd_commit(&mut self, _hc: u32, _hvas: u32) {}
     }
@@ -3433,7 +3585,8 @@ mod tests {
             _gpa: u64,
             _pdb_sys: bool,
             _mirror_dma: u64,
-        ) {
+        ) -> bool {
+            true
         }
         fn unset_pd_commit(&mut self, _hc: u32, _hvas: u32) {}
     }
@@ -3495,7 +3648,9 @@ mod tests {
             assert_eq!(ops.engine_posts, expect_post);
         }
 
-        // 3. Singleton CTRL (0x20800afe): outer failure MUST NOT report ok/0 to singleton_finish (Astra #5).
+        // 3. Singleton CTRL (0x20800afe): clean firmware rejection (outer_res=0x1f, full reply)
+        //    reports transport_ok=true with non-zero status so the singleton returns to UNCLAIMED
+        //    instead of permanently quarantining the PF (B-6/C-2). Truncated replies report transport_ok=false.
         let mut sgl_req = [0u8; 32];
         let _ = wr_u32(&mut sgl_req, 0, 0x0001_0001);
         let _ = wr_u32(&mut sgl_req, 4, 0x0002_0001);
@@ -3507,13 +3662,28 @@ mod tests {
             free_commits: 0,
             engine_posts: 0,
             sgl_finishes: 0,
-            last_sgl_ok: true,
+            last_sgl_ok: false,
             last_sgl_st: 0,
         };
         mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 12, &sgl_req, &mut tx, &mut rsp);
         assert_eq!(ops.sgl_finishes, 1);
-        assert!(!ops.last_sgl_ok);
+        assert!(ops.last_sgl_ok);
         assert_ne!(ops.last_sgl_st, 0);
+
+        let mut ops_trunc = StatusRpcOps {
+            outer_res: 0,
+            inner_st: 0,
+            reply_len: 8,
+            free_commits: 0,
+            engine_posts: 0,
+            sgl_finishes: 0,
+            last_sgl_ok: true,
+            last_sgl_st: 0,
+        };
+        mdev_handle_rpc_v2(&cfg, &mut ops_trunc, &mut insts, RPC_FN_GSP_RM_CONTROL, 13, &sgl_req, &mut tx, &mut rsp);
+        assert_eq!(ops_trunc.sgl_finishes, 1);
+        assert!(!ops_trunc.last_sgl_ok);
+        assert_ne!(ops_trunc.last_sgl_st, 0);
 
         // 4. Astra R2 #11: PROMOTE_CTX with an invalid VID buffer overlapping a channel's
         //    inst_base MUST be rejected BEFORE ctrl_golden_promote_try is ever called!
@@ -3646,7 +3816,8 @@ mod tests {
                     _g: u64,
                     _s: bool,
                     _d: u64,
-                ) {
+                ) -> bool {
+                    true
                 }
                 fn unset_pd_commit(&mut self, _hc: u32, _hv: u32) {}
             }
@@ -3816,7 +3987,7 @@ mod tests {
                 fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
                 fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
                 fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
                 fn unset_pd_commit(&mut self, _: u32, _: u32) {}
             }
             let mut ch_tx = [0u8; 512];
@@ -4041,7 +4212,7 @@ mod tests {
             fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
             fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
             fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
             fn unset_pd_commit(&mut self, _: u32, _: u32) {}
         }
 
@@ -4138,7 +4309,12 @@ mod tests {
                 assert_eq!(ops5.replied_res, 0, "class 0x{cls:x} should be allowed on shadowed chan");
                 assert_eq!(ops5.raw_calls, 1);
             } else {
-                assert_eq!(ops5.replied_res, NV_ERR_GENERIC, "class 0x{cls:x} MUST be rejected on shadowed chan");
+                let want_res = if cls == 0xbeef {
+                    NV_ERR_NOT_SUPPORTED
+                } else {
+                    NV_ERR_GENERIC
+                };
+                assert_eq!(ops5.replied_res, want_res, "class 0x{cls:x} MUST be rejected on shadowed chan");
                 assert_eq!(ops5.prep_calls, 0, "denied class 0x{cls:x} must do ZERO shadow preps");
                 assert_eq!(ops5.raw_calls, 0, "denied class 0x{cls:x} must issue ZERO firmware calls");
             }
@@ -4370,7 +4546,7 @@ mod tests {
                 fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
                 fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
                 fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
                 fn unset_pd_commit(&mut self, _: u32, _: u32) {}
             }
 
@@ -4493,7 +4669,7 @@ mod tests {
             fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
             fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
             fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
             fn unset_pd_commit(&mut self, _: u32, _: u32) {}
         }
 
@@ -4711,7 +4887,7 @@ mod tests {
             fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
             fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
             fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
             fn unset_pd_commit(&mut self, _: u32, _: u32) {}
         }
 
@@ -4864,7 +5040,7 @@ mod tests {
                 fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
                 fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
                 fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
                 fn unset_pd_commit(&mut self, _: u32, _: u32) {}
             }
 
@@ -5064,7 +5240,7 @@ mod tests {
             fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> {
                 None
             }
-            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
             fn unset_pd_commit(&mut self, _: u32, _: u32) {}
         }
 
@@ -5228,6 +5404,231 @@ mod tests {
         let before_fwd = ops.fwd_calls;
         mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 13, &req_ch, &mut tx_ch, &mut rsp_ch);
         assert_eq!(ops.fwd_calls, before_fwd, "discrete FBMEM instanceMem.base == 0 must never be forwarded");
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
+    }
+
+    #[test]
+    fn hardening_audit_rpc_regressions() {
+        struct AuditOps {
+            events: [&'static str; 8],
+            event_cnt: usize,
+            pre_protect_ok: bool,
+            fail_raw_res: u32,
+            sgl_tries: usize,
+            raw_calls: usize,
+            last_res: u32,
+            rolled_back_rejected: Option<bool>,
+        }
+        impl AuditOps {
+            fn push_ev(&mut self, e: &'static str) {
+                if let Some(slot) = self.events.get_mut(self.event_cnt) {
+                    *slot = e;
+                    self.event_cnt = self.event_cnt.saturating_add(1);
+                }
+            }
+            fn evs(&self) -> &[&'static str] {
+                self.events.get(..self.event_cnt).unwrap_or(&[])
+            }
+            fn clear_evs(&mut self) {
+                self.event_cnt = 0;
+            }
+        }
+        impl RpcMedOps for AuditOps {
+            fn post_reply(&mut self, _f: u32, r: u32, _s: u32, _p: &[u8]) {
+                self.last_res = r;
+            }
+            fn host_raw_rpc(&mut self, _f: u32, _tx: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+                self.push_ev("raw");
+                self.raw_calls = self.raw_calls.saturating_add(1);
+                if rsp.len() >= 20 {
+                    let _ = wr_u32(rsp, 16, self.fail_raw_res);
+                }
+                Some((self.fail_raw_res, rsp.len().min(64)))
+            }
+            fn copy_static_info_snapshot(&mut self, _r: &mut [u8]) -> Option<usize> {
+                None
+            }
+            fn remap_handle_in(&mut self, gh: u32) -> Option<u32> {
+                Some(gh)
+            }
+            fn remap_root_client_in(&mut self, gh: u32) -> Option<u32> {
+                if gh == 0xc1d0_0001 { Some(0xc1a1_0001) } else { None }
+            }
+            fn is_internal_handle(&mut self, _h: u32) -> bool {
+                false
+            }
+            fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+                Some(gpa + 0x10_0000_0000)
+            }
+            fn pin_contig_or_dma(&mut self, gpa: u64, _sz: u64) -> Option<u64> {
+                Some(gpa + 0x10_0000_0000)
+            }
+            fn snapshot_insts(&mut self, _out: &mut [u64]) -> usize {
+                0
+            }
+            fn on_update_bar_pde(&mut self, _bar_type: u32, _entry: u64, _shift: u64) {}
+            fn on_unload_guest(&mut self) -> bool {
+                true
+            }
+            fn alloc_root_has_slot(&mut self) -> bool {
+                true
+            }
+            fn alloc_root_commit(&mut self, _g: u32, _h: u32, _cls: u32) -> bool {
+                true
+            }
+            fn alloc_chan_has_slot(&mut self) -> bool {
+                true
+            }
+            fn alloc_chan_commit(&mut self, _info: &ChanAllocCommit) {}
+            fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32, _eng_type: u32) {}
+            fn alloc_engine_pre(&mut self, _hc: u32, _hp: u32, _ho: u32, _hcls: u32) -> EnginePreAction {
+                EnginePreAction::Forward
+            }
+            fn alloc_engine_post(&mut self, _hc: u32, _hp: u32, _host_hc: u32, _hcls: u32) {}
+            fn alloc_chan_pre_protect_inst(&mut self, _inst_base: u64) -> bool {
+                self.push_ev("pre_protect");
+                self.pre_protect_ok
+            }
+            fn alloc_chan_rollback_inst(&mut self, _inst_base: u64, definitely_rejected: bool) {
+                self.push_ev("rollback");
+                self.rolled_back_rejected = Some(definitely_rejected);
+            }
+            fn ctrl_singleton_acquire(&mut self, _cmd: u32) -> SingletonClaim {
+                self.sgl_tries = self.sgl_tries.saturating_add(1);
+                SingletonClaim::Claimed
+            }
+            fn ctrl_singleton_finish(&mut self, _cmd: u32, _ok: bool, _ctrl_st: u32) {}
+            fn ctrl_vas_copy_reserved_pdes(&mut self, _va_lo: u64, _levels: &mut [VasReserveLevel]) -> bool {
+                true
+            }
+            fn ctrl_golden_promote_try(&mut self, _ch_ho: u32, _entries: &[PromoteEntryMeta]) -> GoldenPromoteAction {
+                GoldenPromoteAction::ProceedForward
+            }
+            fn ctrl_golden_promote_record(&mut self, _b: u16, _s: bool, _g: u64, _d: u64, _z: u64) -> Option<u64> {
+                None
+            }
+            fn ctrl_golden_promote_abort(&mut self, _fw_vis: bool) {}
+            fn ctrl_sync_vas(&mut self, _force_dirty: bool) {}
+            fn ctrl_query_unbound_tokens(&mut self) {}
+            fn ctrl_bind_work_token(&mut self, _hc: u32, _ho: u32, t: u32) -> Option<u32> {
+                Some(t)
+            }
+            fn free_check_emul_golden(&mut self, _hr: u32, _ho: u32) -> bool {
+                false
+            }
+            fn free_commit(&mut self, _hr: u32, _hp: u32, _ho: u32, _host_hr: u32) {}
+            fn set_pd_prepare_and_mirror(&mut self, _hc: u32, _hvas: u32, _gpa: u64, _sys: bool) -> Option<(i32, u64)> {
+                None
+            }
+            fn set_pd_commit(&mut self, _s: i32, _hc: u32, _hd: u32, _hvas: u32, _gpa: u64, _sys: bool, _dma: u64) -> bool { true }
+            fn unset_pd_commit(&mut self, _hc: u32, _hvas: u32) {}
+        }
+
+        let cfg = RpcVmCfg {
+            profile: SupportedProfile::Ga102Rtx3090,
+            vm_id: 1,
+            handle_prefix: 0xc1a1_0000,
+            slice: VramSlice { base: 0x1000_0000, size: 0x0800_0000 },
+            guest_bar1_bytes: 0x1000_0000,
+            has_rusd: false,
+            rusd_dma: 0,
+            gb10b_carveout_seen: false,
+        };
+        let mut insts = [0u64; RPC_MAX_CHAN_INSTS];
+        let mut tx = [0u8; 32 + 296];
+        let mut rsp = [0u8; 32 + 296];
+
+        // A-1 & B-4: unaligned instanceMem, overlapping userdMem, and mismatched FBMEM ramfcMem rejected.
+        let base_chan = || {
+            let mut r = [0u8; 32 + 296];
+            let _ = wr_u32(&mut r, 0, 0xc1d0_0001);
+            let _ = wr_u32(&mut r, 4, 0x0080_0001);
+            let _ = wr_u32(&mut r, 8, 0x2222_0002);
+            let _ = wr_u32(&mut r, 12, 0xc56f);
+            let _ = wr_u64(&mut r, 32 + 144, 0x2000);
+            let _ = wr_u64(&mut r, 32 + 144 + 8, 0x1000);
+            let _ = wr_u32(&mut r, 32 + 144 + 16, 2); // ADDR_FBMEM
+            r
+        };
+        let mut r_unalign = base_chan();
+        let _ = wr_u64(&mut r_unalign, 32 + 144, 0x2100);
+        let mut ops = AuditOps {
+            events: [""; 8],
+            event_cnt: 0,
+            pre_protect_ok: true,
+            fail_raw_res: 0,
+            sgl_tries: 0,
+            raw_calls: 0,
+            last_res: 0,
+            rolled_back_rejected: None,
+        };
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 1, &r_unalign, &mut tx, &mut rsp);
+        assert_eq!(ops.raw_calls, 0);
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
+
+        // userdMem (k=1, offset 168) overlapping instanceMem [0x2000..0x3000).
+        let mut r_ov = base_chan();
+        let _ = wr_u64(&mut r_ov, 32 + 168, 0x2000);
+        let _ = wr_u64(&mut r_ov, 32 + 168 + 8, 0x1000);
+        let _ = wr_u32(&mut r_ov, 32 + 168 + 16, 2);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 2, &r_ov, &mut tx, &mut rsp);
+        assert_eq!(ops.raw_calls, 0);
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
+
+        // ramfcMem (k=2, offset 192) mismatched FBMEM base.
+        let mut r_ramfc = base_chan();
+        let _ = wr_u64(&mut r_ramfc, 32 + 192, 0x4000);
+        let _ = wr_u64(&mut r_ramfc, 32 + 192 + 8, 0x1000);
+        let _ = wr_u32(&mut r_ramfc, 32 + 192 + 16, 2);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 3, &r_ramfc, &mut tx, &mut rsp);
+        assert_eq!(ops.raw_calls, 0);
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
+
+        // A-2: pre_protect_inst runs strictly before raw RPC, and rollback runs on firmware rejection.
+        let r_ok = base_chan();
+        ops.fail_raw_res = NV_ERR_GENERIC;
+        ops.clear_evs();
+        ops.rolled_back_rejected = None;
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 4, &r_ok, &mut tx, &mut rsp);
+        assert_eq!(ops.evs(), &["pre_protect", "raw", "rollback"]);
+        assert_eq!(ops.rolled_back_rejected, Some(true));
+
+        // Failed pre_protect aborts before firmware RPC.
+        ops.clear_evs();
+        ops.pre_protect_ok = false;
+        ops.raw_calls = 0;
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 5, &r_ok, &mut tx, &mut rsp);
+        assert_eq!(ops.evs(), &["pre_protect"]);
+        assert_eq!(ops.raw_calls, 0);
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
+
+        // B-1: unlisted alloc class rejected with NV_ERR_NOT_SUPPORTED.
+        let mut r_cls = [0u8; 32];
+        let _ = wr_u32(&mut r_cls, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut r_cls, 4, 0x0080_0001);
+        let _ = wr_u32(&mut r_cls, 8, 0x3333_0001);
+        let _ = wr_u32(&mut r_cls, 12, 0xbeef);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 6, &r_cls, &mut tx, &mut rsp);
+        assert_eq!(ops.raw_calls, 0);
+        assert_eq!(ops.last_res, NV_ERR_NOT_SUPPORTED);
+
+        // B-3: unmapped root handle fails closed (remap_root_client_in returns None).
+        let mut r_ctrl = [0u8; 24];
+        let _ = wr_u32(&mut r_ctrl, 0, 0x9999_0001);
+        let _ = wr_u32(&mut r_ctrl, 4, 0x0080_0001);
+        let _ = wr_u32(&mut r_ctrl, 8, 0x2080_0101);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 7, &r_ctrl, &mut tx, &mut rsp);
+        assert_eq!(ops.raw_calls, 0);
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
+
+        // B-6: short singleton payload rejected BEFORE ctrl_singleton_acquire.
+        let mut r_sgl = [0u8; 24];
+        let _ = wr_u32(&mut r_sgl, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut r_sgl, 4, 0x0080_0001);
+        let _ = wr_u32(&mut r_sgl, 8, 0x2080_0afe);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 8, &r_sgl, &mut tx, &mut rsp);
+        assert_eq!(ops.sgl_tries, 0);
+        assert_eq!(ops.raw_calls, 0);
         assert_eq!(ops.last_res, NV_ERR_GENERIC);
     }
 }

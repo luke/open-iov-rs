@@ -47,11 +47,18 @@ struct vgpu_ce_shadow_snap_gpe {
 	u32 rel_off_dw;
 };
 
+struct vgpu_ce_shadow_quarantine {
+	spinlock_t lock;
+	struct list_head list;
+	size_t bytes;
+};
+
 struct vgpu_ce_shadow_chan {
 	struct list_head lnode;
 	struct pci_dev *pdev;
 	atomic_t *vm_quota_cnt;
 	atomic_t *pf_quota_cnt;
+	struct vgpu_ce_shadow_quarantine *quarantine;
 
 	/* Verus-verified CeShadowRing opaque state (aligned kmalloc). */
 	void *ring;
@@ -147,9 +154,9 @@ struct vgpu_ce_shadow_chan {
 	size_t total_dma_bytes;
 };
 
-/* Global PF-wide shadow channel quota & telemetry helpers. */
+/* Global PF-wide shadow channel quota & per-PF quarantine telemetry helpers. */
 u32 vgpu_ce_shadow_pf_active_count(void);
-size_t vgpu_ce_shadow_quarantined_bytes(void);
+size_t vgpu_ce_shadow_quarantined_bytes(struct vgpu_ce_shadow_quarantine *q);
 
 struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc(struct pci_dev *pdev,
 						 atomic_t *vm_quota_cnt,
@@ -197,10 +204,12 @@ void vgpu_ce_shadow_clear_shared_guest_vas(bool is_v3,
 /* Free ONLY after confirmed hardware isolation (calls vgpu_ce_shadow_reset_isolated_v1(1)). */
 void vgpu_ce_shadow_free_isolated(struct vgpu_ce_shadow_chan *sc);
 
-/* Transfer to persistent module-lifetime quarantine owner on failed PF stop. */
-void vgpu_ce_shadow_quarantine_handoff(struct vgpu_ce_shadow_chan *sc);
+/* Transfer to persistent per-PF quarantine owner on failed PF stop. */
+void vgpu_ce_shadow_quarantine_handoff(struct vgpu_ce_shadow_quarantine *q,
+				       struct vgpu_ce_shadow_chan *sc);
 #ifdef VGPU_FAULT_TEST
-void vgpu_ce_shadow_test_reclaim_quarantined(struct pci_dev *pdev);
+void vgpu_ce_shadow_test_reclaim_quarantined(struct vgpu_ce_shadow_quarantine *q,
+					     struct pci_dev *pdev);
 #endif
 
 /* Read/write helpers for non-contiguous 4 KiB coherent PB and GPFIFO pages. */
