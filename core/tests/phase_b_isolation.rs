@@ -791,8 +791,10 @@ fn hardening_audit_core_regressions() {
     assert!(!is_foreign_root_handle(0xc1d0_0001, false, 0xc1d0_0099, true));
     assert!(is_foreign_root_handle(0xc200_0001, false, 0xc1d0_0099, true));
 
-    // B-5: runlist 0 forbidden for CE, NVDEC, and NVENC channels.
+    // B-5: runlist 0 allows GR0 and GR0+GRCE channels, and forbids pure async CE, NVDEC, and NVENC.
     assert!(engine_runlist_allowed(0, false, false, true, false, false));
+    assert!(engine_runlist_allowed(0, false, true, true, false, false));
+    assert!(!engine_runlist_allowed(0, true, true, true, false, false));
     assert!(!engine_runlist_allowed(0, false, true, false, false, false));
     assert!(!engine_runlist_allowed(0, false, false, false, true, false));
     assert!(!engine_runlist_allowed(0, false, false, false, false, true));

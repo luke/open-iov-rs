@@ -4081,12 +4081,22 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	if (rc)
 		return rc;
 
-	/* Load firmware through an ephemeral module-owned virtual device rather
+	/* Load firmware through an ephemeral per-PF virtual device rather
 	 * than `&d->pdev->dev` so Linux's firmware loader (`fw_add_devm_name`)
 	 * never leaves devres nodes on `d->pdev->dev.devres_head` after unload
 	 * (Linux 7.0 `really_probe()` rejects rebinding `vfio-pci`/`nvidia` with
-	 * `Resources present before probing` if `pdev->dev.devres_head` is non-empty). */
-	fw_dev = root_device_register(KBUILD_MODNAME "_fw");
+	 * `Resources present before probing` if `pdev->dev.devres_head` is non-empty),
+	 * and per-BDF naming avoids sysfs collisions across PFs/variants. */
+	{
+		char *fw_dev_name = kasprintf(GFP_KERNEL,
+					      KBUILD_MODNAME "_fw_%04x_%02x_%02x_%u",
+					      pci_domain_nr(d->pdev->bus), d->pdev->bus->number,
+					      PCI_SLOT(d->pdev->devfn), PCI_FUNC(d->pdev->devfn));
+		if (!fw_dev_name)
+			return -ENOMEM;
+		fw_dev = root_device_register(fw_dev_name);
+		kfree(fw_dev_name);
+	}
 	if (IS_ERR(fw_dev)) {
 		rc = PTR_ERR(fw_dev);
 		fw_dev = NULL;

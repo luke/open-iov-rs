@@ -310,18 +310,18 @@ struct vgpu_rs_mdev {
 	bool teardown_quarantined;
 	struct vgpu_release_fsm *rel_fsm;
 	struct vgpu_fence_queue *fence_q;
+	struct vgpu_set_pd_table *set_pd_tbl;  /* chan_lock-protected: Verus-verified SET_PAGE_DIR FSM */
+	struct vgpu_rpc_admission *rpc_adm;    /* pin_lock-protected: Verus-verified RPC admission/untracked FSM */
+	atomic_t rpc_adm_mask;                 /* lockless mirror of rpc_adm bits for wait_event_timeout */
 	u64 fence_overlay_seq[16]; /* exact overlay owner_seq per fence_q slot (Astra R6 #8) */
 	bool fence_unapplied_pt[16]; /* unapplied-PT obligation per fence_q slot (Astra PR4 R4) */
-	bool rpc_alloc_inflight;   /* pin_lock-protected: active RPC_FN_GSP_RM_ALLOC (Astra R7/R8 #10) */
 	bool rpc_alloc_canceled;   /* pin_lock-protected: canceled by overlapping unmap before submit */
 	bool rpc_alloc_submitted;  /* pin_lock-protected: ALLOC currently in host_raw_rpc */
 	bool rpc_alloc_committed;  /* pin_lock-protected: channel published via alloc_chan_commit */
 	bool rpc_alloc_definitely_rejected; /* pin_lock-protected: firmware explicitly rejected ALLOC */
 	bool rpc_alloc_ambiguous_reply; /* pin_lock-protected: ALLOC transport error or truncated <20B reply */
-	bool rpc_alloc_untracked;  /* pin_lock-protected: submitted ALLOC ended ambiguously (transport err / short reply) */
 	bool root_alloc_ambiguous; /* pin_lock-protected: ALLOC_ROOT itself ended ambiguously (PR #4 M2) */
 	u64 rpc_alloc_tx_id;       /* pin_lock-protected: monotonic ALLOC transaction ID for scoped wait (Astra R9 #10) */
-	u64 rpc_alloc_untracked_tx_id; /* pin_lock-protected: immutable tx_id of active untracked ALLOC (P1-4) */
 	u32 rpc_alloc_host_hc;
 	u32 rpc_alloc_hp;
 	u32 rpc_alloc_ho;
@@ -333,18 +333,10 @@ struct vgpu_rs_mdev {
 	u64 rpc_alloc_max_gpa;
 	bool rpc_alloc_is_mem;     /* pin_lock-protected: active tx is RPC_FN_ALLOC_MEMORY (0x81) */
 	bool rpc_alloc_is_chan;    /* pin_lock-protected: active tx is channel GSP_RM_ALLOC */
-	bool rpc_free_inflight;    /* pin_lock-protected: active RPC_FN_FREE (wakes alloc_wq) */
-	bool rpc_pd_inflight;      /* pin_lock-protected: active SET/UNSET_PAGE_DIR (wakes alloc_wq) */
-	bool rpc_pd_prep_valid;    /* chan_lock-protected: true iff set_pd_prep succeeded for current RPC */
-	u32 rpc_pd_prep_slot;      /* chan_lock-protected: prepared set_pd3 slot when valid */
-	u64 rpc_pd_prep_gpa;       /* chan_lock-protected: prepared PD root GPA when valid */
-	bool rpc_pd_prep_is_sys;   /* chan_lock-protected: true iff prepared PD root is SYS */
-	bool rpc_pd_prep_unmapped; /* chan_lock-protected: set if dma_unmap overlapped rpc_pd_prep_gpa */
 	u64 unmap_inval_lo;        /* pin_lock-protected: active VFIO unmap invalidation window (Astra R8 #10) */
 	u64 unmap_inval_hi;
 	u64 unmap_raw_lo;          /* pin_lock-protected: raw VFIO unmap [iova, end) before run_rb widening */
 	u64 unmap_raw_hi;
-	bool unmap_inval_active;
 	wait_queue_head_t alloc_wq;
 	wait_queue_head_t reconcile_wq;
 	u32 ce_reconcile_pending;  /* chan_lock-protected: active post-CE overlay-detach reconciliations (Astra R8 #8) */
@@ -557,16 +549,7 @@ struct vgpu_rs_mdev {
 	struct work_struct shadow_rescan_work;
 	bool rescan_work_stop;
 
-	/* Tracked SET_PAGE_DIRECTORY VAS roots (UVM / user VASes populated after SET_PAGE_DIR) */
-	struct {
-		bool active;
-		u32 hc;
-		u32 hd;
-		u32 hvas;
-		u64 gpa;
-		bool is_sys;
-		u64 mirror_dma;
-	} set_pd3[64];
+	/* Tracked SET_PAGE_DIRECTORY VAS roots live in Verus-verified m->set_pd_tbl. */
 
 	/* Tracked RPC_FN_ALLOC_MEMORY (0x81 SYSMEM) objects for VFIO dma_unmap retirement */
 	struct list_head alloc_mem_list; /* protected by chan_lock */
@@ -649,7 +632,6 @@ struct vgpu_rs_mdev {
 	u32 rpc_alloc_guest_hp;                  /* protected by pin_lock: guest parent of active ALLOC */
 	u32 rpc_alloc_guest_ho;                  /* protected by pin_lock: guest object of active ALLOC */
 	bool rpc_alloc_parent_dup_shared;        /* protected by pin_lock: parent TSG is dup-shared */
-	bool rpc_ctrl_bounce_inflight;           /* protected by pin_lock: active CONTROL that may alloc bounce DMA */
 	bool rpc_ctrl_bounce_dup_shared;         /* protected by pin_lock: target TSG is dup-shared */
 	bool rpc_ctrl_bounce_owner_is_chan;      /* protected by pin_lock: target object is a guest channel */
 	bool rpc_ctrl_bounce_canceled;           /* protected by pin_lock: canceled by overlapping unmap before submit */
@@ -1403,5 +1385,72 @@ static inline void mdev_ramin_mem_invalidate_pdbs(void *cpu, size_t sz,
 
 int mdev_ramin_vram_update_pdbs(struct vgpu_rs_mdev *m, u64 inst_base,
 				const u32 new_pdb[2], bool invalidate);
+
+/* Lockless wait-queue mirror of Verus-verified m->rpc_adm (updated solely under pin_lock). */
+#define VGPU_RPC_ADM_BIT_ALLOC       BIT(0)
+#define VGPU_RPC_ADM_BIT_CTRL        BIT(1)
+#define VGPU_RPC_ADM_BIT_FREE        BIT(2)
+#define VGPU_RPC_ADM_BIT_PD          BIT(3)
+#define VGPU_RPC_ADM_BIT_UNMAP_INVAL BIT(4)
+#define VGPU_RPC_ADM_INFLIGHT_MASK   (VGPU_RPC_ADM_BIT_ALLOC | VGPU_RPC_ADM_BIT_CTRL | \
+				      VGPU_RPC_ADM_BIT_FREE | VGPU_RPC_ADM_BIT_PD)
+
+static inline void mdev_rpc_adm_sync_mask_locked(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rpc_adm_status st;
+	int mask = 0;
+
+	if (!m->rpc_adm || vgpu_rpc_adm_status(m->rpc_adm, &st) != VGPU_OK)
+		return;
+	if (st.alloc_inflight)
+		mask |= VGPU_RPC_ADM_BIT_ALLOC;
+	if (st.ctrl_inflight)
+		mask |= VGPU_RPC_ADM_BIT_CTRL;
+	if (st.free_inflight)
+		mask |= VGPU_RPC_ADM_BIT_FREE;
+	if (st.pd_inflight)
+		mask |= VGPU_RPC_ADM_BIT_PD;
+	if (st.unmap_inval_active)
+		mask |= VGPU_RPC_ADM_BIT_UNMAP_INVAL;
+	atomic_set(&m->rpc_adm_mask, mask);
+}
+
+static inline bool mdev_rpc_alloc_inflight(const struct vgpu_rs_mdev *m)
+{
+	return (atomic_read(&m->rpc_adm_mask) & VGPU_RPC_ADM_BIT_ALLOC) != 0;
+}
+
+static inline bool mdev_rpc_ctrl_inflight(const struct vgpu_rs_mdev *m)
+{
+	return (atomic_read(&m->rpc_adm_mask) & VGPU_RPC_ADM_BIT_CTRL) != 0;
+}
+
+static inline bool mdev_rpc_free_inflight(const struct vgpu_rs_mdev *m)
+{
+	return (atomic_read(&m->rpc_adm_mask) & VGPU_RPC_ADM_BIT_FREE) != 0;
+}
+
+static inline bool mdev_rpc_pd_inflight(const struct vgpu_rs_mdev *m)
+{
+	return (atomic_read(&m->rpc_adm_mask) & VGPU_RPC_ADM_BIT_PD) != 0;
+}
+
+static inline bool mdev_rpc_unmap_inval_active(const struct vgpu_rs_mdev *m)
+{
+	return (atomic_read(&m->rpc_adm_mask) & VGPU_RPC_ADM_BIT_UNMAP_INVAL) != 0;
+}
+
+static inline bool mdev_rpc_all_drained(const struct vgpu_rs_mdev *m)
+{
+	return (atomic_read(&m->rpc_adm_mask) & VGPU_RPC_ADM_INFLIGHT_MASK) == 0;
+}
+
+static inline bool mdev_admission_open_locked(const struct vgpu_rs_mdev *m)
+{
+	return !m->teardown_quarantined &&
+	       m->parent &&
+	       !READ_ONCE(m->parent->pf_fatal_reset) &&
+	       (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
+}
 
 #endif /* _VGPU_RS_MDEV_INTERNAL_H_ */

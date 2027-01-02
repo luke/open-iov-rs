@@ -54,6 +54,7 @@ pub mod kind;
 pub mod leaf;
 pub mod range;
 pub mod release;
+pub mod rpc_ctrl;
 pub mod rpc_med;
 pub mod submission;
 pub mod types;

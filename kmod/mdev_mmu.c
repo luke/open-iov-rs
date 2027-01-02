@@ -57,7 +57,7 @@ static int mdev_meta_pin_acquire(struct vgpu_rs_mdev *m, u64 gpa,
 	int rc;
 
 	mutex_lock(&m->pin_lock);
-	if (m->unmap_inval_active &&
+	if (mdev_rpc_unmap_inval_active(m) &&
 	    mdev_interval_overlaps(iova, iova + PAGE_SIZE,
 				   m->unmap_inval_lo, m->unmap_inval_hi)) {
 		mutex_unlock(&m->pin_lock);
@@ -2404,14 +2404,20 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 			}
 		}
 	}
-	for (i = 0; i < ARRAY_SIZE(m->set_pd3); i++) {
-		if (m->set_pd3[i].active) {
+	if (m->set_pd_tbl) {
+		u32 pd_cap = vgpu_set_pd_capacity();
+		for (i = 0; i < pd_cap; i++) {
+			struct vgpu_set_pd_slot sl;
 			u32 vc = 0, sc = 0;
 			bool seen = false;
+			u64 new_dma = 0;
 			int mrc;
+
+			if (vgpu_set_pd_get(m->set_pd_tbl, i, &sl) != 1)
+				continue;
 			for (j = 0; j < done_cnt; j++) {
-				if (m->vas_sync_done.pa[j] == m->set_pd3[i].gpa &&
-				    m->vas_sync_done.is_sys[j] == m->set_pd3[i].is_sys) {
+				if (m->vas_sync_done.pa[j] == sl.gpa &&
+				    m->vas_sync_done.is_sys[j] == (sl.is_sys != 0u)) {
 					seen = true;
 					break;
 				}
@@ -2419,15 +2425,18 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 			if (seen)
 				continue;
 			if (done_cnt < ARRAY_SIZE(m->vas_sync_done.pa)) {
-				m->vas_sync_done.pa[done_cnt] = m->set_pd3[i].gpa;
-				m->vas_sync_done.is_sys[done_cnt] = m->set_pd3[i].is_sys;
+				m->vas_sync_done.pa[done_cnt] = sl.gpa;
+				m->vas_sync_done.is_sys[done_cnt] = (sl.is_sys != 0u);
 				m->vas_sync_done.shadow_synced[done_cnt] = false;
 				done_cnt++;
 			}
-			mrc = mdev_mirror_pd3_root(m, m->set_pd3[i].gpa, m->set_pd3[i].is_sys,
-						   &m->set_pd3[i].mirror_dma, &vc, &sc);
+			new_dma = sl.mirror_dma;
+			mrc = mdev_mirror_pd3_root(m, sl.gpa, sl.is_sys != 0u,
+						   &new_dma, &vc, &sc);
 			if (mrc != 0)
 				ret = mrc;
+			else
+				(void)vgpu_set_pd_update_mirror_dma(m->set_pd_tbl, i, new_dma);
 		}
 	}
 	any_changed = m->pt_any_changed;
@@ -2674,14 +2683,9 @@ int mdev_sync_vas_for_invalidate(struct vgpu_rs_mdev *m, u64 inv_pa, bool inv_sy
 			match_cnt++;
 		}
 	}
-	for (i = 0; i < ARRAY_SIZE(m->set_pd3); i++) {
-		if (m->set_pd3[i].active &&
-		    m->set_pd3[i].gpa == inv_pa &&
-		    m->set_pd3[i].is_sys == inv_sys) {
-			match_set_pd3 = (int)i;
-			break;
-		}
-	}
+	if (m->set_pd_tbl)
+		match_set_pd3 = vgpu_set_pd_find_by_root(m->set_pd_tbl, inv_pa,
+							 inv_sys ? 1u : 0u);
 
 	if (match_cnt == 0u && match_set_pd3 < 0) {
 		/* BAR2/BAR3 or unreferenced VAS invalidation: nothing to mirror. */
@@ -2769,12 +2773,16 @@ int mdev_sync_vas_for_invalidate(struct vgpu_rs_mdev *m, u64 inv_pa, bool inv_sy
 			if (rc == 0 && inst_updated)
 				mdev_tu102_record_preempt_locked(m, &preempt_cnt, ch->hc, ch->hp);
 		}
-		if (!synced_inv_root && match_set_pd3 >= 0) {
+		if (!synced_inv_root && match_set_pd3 >= 0 && m->set_pd_tbl) {
 			u32 vc = 0, sc = 0;
+			u64 new_dma = 0;
 			int mrc = mdev_mirror_pd3_root(m, inv_pa, inv_sys,
-						       &m->set_pd3[match_set_pd3].mirror_dma, &vc, &sc);
+						       &new_dma, &vc, &sc);
 			if (mrc != 0)
 				ret = mrc;
+			else
+				(void)vgpu_set_pd_update_mirror_dma(m->set_pd_tbl,
+								    (u32)match_set_pd3, new_dma);
 		}
 	}
 	if (m->pt_any_changed) {

@@ -943,7 +943,7 @@ void mdev_rpc_note_alloc_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 l
 	u32 k;
 
 	lockdep_assert_held(&m->pin_lock);
-	if (!m || !m->rpc_alloc_inflight || !len)
+	if (!m || !mdev_rpc_alloc_inflight(m) || !len)
 		return;
 	if (gpa + len < gpa) {
 		m->rpc_alloc_pin_ovf = true;
@@ -989,7 +989,7 @@ void mdev_rpc_note_ctrl_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 le
 	u32 k;
 
 	lockdep_assert_held(&m->pin_lock);
-	if (!m || !m->rpc_ctrl_bounce_inflight || !len)
+	if (!m || !mdev_rpc_ctrl_inflight(m) || !len)
 		return;
 	if (gpa + len < gpa) {
 		m->rpc_ctrl_pin_ovf = true;
@@ -1027,7 +1027,7 @@ bool mdev_rpc_ctrl_overlaps_locked(const struct vgpu_rs_mdev *m, u64 rel_lo, u64
 	u32 k;
 
 	lockdep_assert_held(&m->pin_lock);
-	if (!m || !m->rpc_ctrl_bounce_inflight)
+	if (!m || !mdev_rpc_ctrl_inflight(m))
 		return false;
 	if (m->rpc_ctrl_pin_ovf)
 		return true;
@@ -1146,7 +1146,7 @@ bool mdev_rpc_alloc_overlaps_locked(const struct vgpu_rs_mdev *m, u64 u_lo, u64 
 {
 	u32 k;
 
-	if (!m || !m->rpc_alloc_inflight)
+	if (!m || !mdev_rpc_alloc_inflight(m))
 		return false;
 	if (m->rpc_alloc_pin_ovf)
 		return true;

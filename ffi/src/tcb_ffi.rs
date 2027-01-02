@@ -24,16 +24,23 @@ use vgpu_core::bar1_rebar::{
     rebar_slot_pd0_location, rebar_slot_pt_pool_offsets,
 };
 use vgpu_core::release::{ReleaseError, ReleaseMachine, ReleaseState};
+use vgpu_core::rpc_ctrl::{
+    MAX_SET_PD3, RpcAdmissionState, SetPdCommitOutcome, SetPdSlot, SetPdTable,
+};
 use vgpu_core::submission::{
     Bar1SyncState, ChannelLifecycle, ChannelSubmitState, DoorbellTicket, FenceProgress, FenceQueue,
     MAX_FENCE_DIRTY_PAGES, MAX_PENDING_FENCES, PendingFence, evaluate_fence_progress,
 };
 use vgpu_core::types::{Generation, OwnerKey, VmId, VramSlice};
 
-use crate::{VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_INVAL, VGPU_ERR_QUARANTINE, VGPU_OK};
+use crate::{
+    VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_ERR_QUARANTINE, VGPU_OK,
+};
 
 const VGPU_RELEASE_MAGIC: u32 = 0x5647_524c; // "VGRL"
 const VGPU_FENCEQ_MAGIC: u32 = 0x5647_4651; // "VGFQ"
+const VGPU_SETPD_MAGIC: u32 = 0x5647_5044; // "VGPD"
+const VGPU_RPCADM_MAGIC: u32 = 0x5647_5241; // "VGRA"
 
 // ---------------------------------------------------------------------------
 // 1. Verus-verified ReleaseMachine FFI
@@ -1400,4 +1407,804 @@ pub extern "C" fn vgpu_host_video_allow_disp_rpc_v1(is_ctrl: u32, id: u32) -> u3
     } else {
         u32::from(is_host_display_ctrl(id))
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Verus-verified SetPdTable & RpcAdmissionState FFI (Phase 2 control-plane)
+// ---------------------------------------------------------------------------
+
+pub const VGPU_SET_PD_COMMITTED: u32 = 0;
+pub const VGPU_SET_PD_REJECTED_CLOSED: u32 = 1;
+pub const VGPU_SET_PD_REJECTED_ROOT_UNMAPPED: u32 = 2;
+
+/// Opaque caller-allocated storage for Verus [`SetPdTable`].
+#[repr(C)]
+pub struct VgpuSetPdTable {
+    magic: u32,
+    tbl: SetPdTable,
+}
+
+/// C-ABI snapshot of a single active `set_pd3` entry.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VgpuSetPdSlotC {
+    pub hc: u32,
+    pub hd: u32,
+    pub hvas: u32,
+    pub is_sys: u32,
+    pub gpa: u64,
+    pub mirror_dma: u64,
+}
+
+/// Opaque caller-allocated storage for Verus [`RpcAdmissionState`].
+#[repr(C)]
+pub struct VgpuRpcAdmission {
+    magic: u32,
+    state: RpcAdmissionState,
+}
+
+/// C-ABI snapshot of an active ambiguous/untracked ALLOC record.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VgpuRpcUntrackedC {
+    pub tx_id: u64,
+    pub guest_hc: u32,
+    pub host_hc: u32,
+    pub hp: u32,
+    pub ho: u32,
+}
+
+/// C-ABI snapshot of [`RpcAdmissionState`] inflight/drain/quarantine flags.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VgpuRpcAdmStatusC {
+    pub tx_seq: u64,
+    pub active_alloc_tx_id: u64,
+    pub active_ctrl_tx_id: u64,
+    pub all_drained: u32,
+    pub alloc_inflight: u32,
+    pub ctrl_inflight: u32,
+    pub free_inflight: u32,
+    pub pd_inflight: u32,
+    pub untracked_active: u32,
+    pub quarantined: u32,
+    pub unmap_inval_active: u32,
+}
+
+const _: () = assert!(
+    size_of::<VgpuSetPdSlotC>() == 32 && core::mem::align_of::<VgpuSetPdSlotC>() == 8
+);
+const _: () = assert!(
+    size_of::<VgpuRpcUntrackedC>() == 24 && core::mem::align_of::<VgpuRpcUntrackedC>() == 8
+);
+const _: () = assert!(
+    size_of::<VgpuRpcAdmStatusC>() == 56 && core::mem::align_of::<VgpuRpcAdmStatusC>() == 8
+);
+const _: () = assert!(core::mem::align_of::<VgpuSetPdTable>() <= 8);
+const _: () = assert!(core::mem::align_of::<VgpuRpcAdmission>() <= 8);
+
+unsafe fn set_pd_mut<'a>(p: *mut VgpuSetPdTable) -> Result<&'a mut VgpuSetPdTable, i32> {
+    if p.is_null() || !p.is_aligned() {
+        return Err(VGPU_ERR_INVAL);
+    }
+    // SAFETY: Caller guarantees initialized `VgpuSetPdTable`; checked non-null and aligned.
+    let s = unsafe { &mut *p };
+    if s.magic != VGPU_SETPD_MAGIC {
+        return Err(VGPU_ERR_INVAL);
+    }
+    Ok(s)
+}
+
+unsafe fn set_pd_ref<'a>(p: *const VgpuSetPdTable) -> Result<&'a VgpuSetPdTable, i32> {
+    if p.is_null() || !p.is_aligned() {
+        return Err(VGPU_ERR_INVAL);
+    }
+    // SAFETY: Caller guarantees initialized `VgpuSetPdTable`; checked non-null and aligned.
+    let s = unsafe { &*p };
+    if s.magic != VGPU_SETPD_MAGIC {
+        return Err(VGPU_ERR_INVAL);
+    }
+    Ok(s)
+}
+
+unsafe fn rpc_adm_mut<'a>(p: *mut VgpuRpcAdmission) -> Result<&'a mut VgpuRpcAdmission, i32> {
+    if p.is_null() || !p.is_aligned() {
+        return Err(VGPU_ERR_INVAL);
+    }
+    // SAFETY: Caller guarantees initialized `VgpuRpcAdmission`; checked non-null and aligned.
+    let s = unsafe { &mut *p };
+    if s.magic != VGPU_RPCADM_MAGIC {
+        return Err(VGPU_ERR_INVAL);
+    }
+    Ok(s)
+}
+
+unsafe fn rpc_adm_ref<'a>(p: *const VgpuRpcAdmission) -> Result<&'a VgpuRpcAdmission, i32> {
+    if p.is_null() || !p.is_aligned() {
+        return Err(VGPU_ERR_INVAL);
+    }
+    // SAFETY: Caller guarantees initialized `VgpuRpcAdmission`; checked non-null and aligned.
+    let s = unsafe { &*p };
+    if s.magic != VGPU_RPCADM_MAGIC {
+        return Err(VGPU_ERR_INVAL);
+    }
+    Ok(s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_set_pd_storage_size() -> usize {
+    size_of::<VgpuSetPdTable>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_set_pd_capacity() -> u32 {
+    u32::try_from(MAX_SET_PD3).unwrap_or(0)
+}
+
+/// Initializes a caller-allocated [`VgpuSetPdTable`].
+///
+/// # Safety
+/// `storage` must point to at least [`vgpu_set_pd_storage_size`] aligned writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_init(storage: *mut VgpuSetPdTable) -> i32 {
+    if storage.is_null() || !storage.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `storage` validated non-null and aligned.
+    unsafe {
+        ptr::write(
+            storage,
+            VgpuSetPdTable {
+                magic: VGPU_SETPD_MAGIC,
+                tbl: SetPdTable::new(),
+            },
+        );
+    }
+    VGPU_OK
+}
+
+/// Begins `SET_PAGE_DIR` staging and returns the chosen slot in `out_slot`.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable` and `out_slot` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_begin_prep(
+    tbl: *mut VgpuSetPdTable,
+    admission_open: u32,
+    hc: u32,
+    hvas: u32,
+    gpa: u64,
+    is_sys: u32,
+    out_slot: *mut i32,
+) -> i32 {
+    if out_slot.is_null() || !out_slot.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    let Some(idx) = s
+        .tbl
+        .begin_prep(admission_open != 0, hc, hvas, gpa, is_sys != 0)
+    else {
+        return if s.tbl.quarantined || admission_open == 0 {
+            VGPU_ERR_DENIED
+        } else {
+            VGPU_ERR_BUF_TOO_SMALL
+        };
+    };
+    let Ok(slot_i32) = i32::try_from(idx) else {
+        s.tbl.abort_prep();
+        return VGPU_ERR_INVAL;
+    };
+    // SAFETY: `out_slot` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_slot, slot_i32);
+    }
+    VGPU_OK
+}
+
+/// Aborts any staged `SET_PAGE_DIR` preparation without modifying active slots.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_abort_prep(tbl: *mut VgpuSetPdTable) -> i32 {
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.tbl.abort_prep();
+    VGPU_OK
+}
+
+/// Notes a `VFIO_DMA_UNMAP` over `[rel_lo, rel_hi)`, deactivating overlapping active SYS slots
+/// and marking any overlapping prepared SYS root as unmapped.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_note_dma_unmap(
+    tbl: *mut VgpuSetPdTable,
+    rel_lo: u64,
+    rel_hi: u64,
+) -> u32 {
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return 0;
+    };
+    s.tbl.note_dma_unmap(rel_lo, rel_hi)
+}
+
+/// Commits a prepared `SET_PAGE_DIR` slot after firmware acceptance.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_commit(
+    tbl: *mut VgpuSetPdTable,
+    admission_open: u32,
+    slot_idx: i32,
+    hc: u32,
+    hd: u32,
+    hvas: u32,
+    gpa: u64,
+    is_sys: u32,
+    mirror_dma: u64,
+) -> u32 {
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return VGPU_SET_PD_REJECTED_CLOSED;
+    };
+    let Ok(idx) = u32::try_from(slot_idx) else {
+        s.tbl.abort_prep();
+        return VGPU_SET_PD_REJECTED_CLOSED;
+    };
+    match s.tbl.commit(
+        admission_open != 0,
+        idx,
+        hc,
+        hd,
+        hvas,
+        gpa,
+        is_sys != 0,
+        mirror_dma,
+    ) {
+        SetPdCommitOutcome::Committed => VGPU_SET_PD_COMMITTED,
+        SetPdCommitOutcome::RejectedClosed => VGPU_SET_PD_REJECTED_CLOSED,
+        SetPdCommitOutcome::RejectedRootUnmapped => VGPU_SET_PD_REJECTED_ROOT_UNMAPPED,
+    }
+}
+
+/// Deactivates slots matching `(hc, hvas)`.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_unset(tbl: *mut VgpuSetPdTable, hc: u32, hvas: u32) -> i32 {
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.tbl.unset(hc, hvas);
+    VGPU_OK
+}
+
+/// Deactivates all slots owned by root client `hc`.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_purge_root(tbl: *mut VgpuSetPdTable, hc: u32) -> i32 {
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.tbl.purge_root(hc);
+    VGPU_OK
+}
+
+/// Deactivates slots owned by `hc` matching `hvas == ho || hd == ho`.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_purge_object(
+    tbl: *mut VgpuSetPdTable,
+    hc: u32,
+    ho: u32,
+) -> i32 {
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.tbl.purge_object(hc, ho);
+    VGPU_OK
+}
+
+/// Quarantines the `SetPdTable` and clears all active slots and staging.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_quarantine(tbl: *mut VgpuSetPdTable) -> i32 {
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.tbl.quarantine_and_clear();
+    VGPU_OK
+}
+
+/// Resets the `SetPdTable` for a clean VM session restart.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_reset(tbl: *mut VgpuSetPdTable) -> i32 {
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.tbl.reset_for_reacquire();
+    VGPU_OK
+}
+
+/// Copies an active slot snapshot into `out_slot`, returning `1` if active, `0` if inactive.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable` and `out_slot` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_get(
+    tbl: *const VgpuSetPdTable,
+    idx: u32,
+    out_slot: *mut VgpuSetPdSlotC,
+) -> i32 {
+    if out_slot.is_null() || !out_slot.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `set_pd_ref` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_ref(tbl) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    let Ok(i) = usize::try_from(idx) else {
+        return 0;
+    };
+    let Some(SetPdSlot {
+        hc,
+        hd,
+        hvas,
+        is_sys,
+        gpa,
+        mirror_dma,
+        ..
+    }) = s.tbl.get_slot(i)
+    else {
+        return 0;
+    };
+    // SAFETY: `out_slot` validated non-null and aligned.
+    unsafe {
+        ptr::write(
+            out_slot,
+            VgpuSetPdSlotC {
+                hc,
+                hd,
+                hvas,
+                is_sys: u32::from(is_sys),
+                gpa,
+                mirror_dma,
+            },
+        );
+    }
+    1
+}
+
+/// Finds the first active slot matching `(gpa, is_sys)`, returning its index or `-1`.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_find_by_root(
+    tbl: *const VgpuSetPdTable,
+    gpa: u64,
+    is_sys: u32,
+) -> i32 {
+    // SAFETY: `set_pd_ref` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_ref(tbl) }) else {
+        return -1;
+    };
+    match s.tbl.find_by_root(gpa, is_sys != 0) {
+        Some(idx) => i32::try_from(idx).unwrap_or(-1),
+        None => -1,
+    }
+}
+
+/// Updates the host `mirror_dma` recorded on active slot `idx`.
+///
+/// # Safety
+/// `tbl` must be an initialized `VgpuSetPdTable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_set_pd_update_mirror_dma(
+    tbl: *mut VgpuSetPdTable,
+    idx: u32,
+    mirror_dma: u64,
+) -> i32 {
+    // SAFETY: `set_pd_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { set_pd_mut(tbl) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    let Ok(i) = usize::try_from(idx) else {
+        return VGPU_ERR_INVAL;
+    };
+    if s.tbl.update_mirror_dma(i, mirror_dma) {
+        VGPU_OK
+    } else {
+        VGPU_ERR_INVAL
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_rpc_adm_storage_size() -> usize {
+    size_of::<VgpuRpcAdmission>()
+}
+
+/// Initializes a caller-allocated [`VgpuRpcAdmission`].
+///
+/// # Safety
+/// `storage` must point to at least [`vgpu_rpc_adm_storage_size`] aligned writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_init(storage: *mut VgpuRpcAdmission) -> i32 {
+    if storage.is_null() || !storage.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `storage` validated non-null and aligned.
+    unsafe {
+        ptr::write(
+            storage,
+            VgpuRpcAdmission {
+                magic: VGPU_RPCADM_MAGIC,
+                state: RpcAdmissionState::new(),
+            },
+        );
+    }
+    VGPU_OK
+}
+
+/// Admits an ALLOC/DUP transaction, writing its monotonic `tx_id` to `out_tx_id`.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission` and `out_tx_id` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_begin_alloc(
+    adm: *mut VgpuRpcAdmission,
+    admission_open: u32,
+    out_tx_id: *mut u64,
+) -> i32 {
+    if out_tx_id.is_null() || !out_tx_id.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    let Some(tx_id) = s.state.begin_alloc(admission_open != 0) else {
+        return VGPU_ERR_DENIED;
+    };
+    // SAFETY: `out_tx_id` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_tx_id, tx_id);
+    }
+    VGPU_OK
+}
+
+/// Ends an in-flight ALLOC transaction matching `tx_id`.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_end_alloc(adm: *mut VgpuRpcAdmission, tx_id: u64) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    if s.state.end_alloc(tx_id) {
+        VGPU_OK
+    } else {
+        VGPU_ERR_INVAL
+    }
+}
+
+/// Records an immutable ambiguous ALLOC transaction identity until reconciled.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_note_ambiguous(
+    adm: *mut VgpuRpcAdmission,
+    tx_id: u64,
+    guest_hc: u32,
+    host_hc: u32,
+    hp: u32,
+    ho: u32,
+) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    if s.state.note_alloc_ambiguous(tx_id, guest_hc, host_hc, hp, ho) {
+        VGPU_OK
+    } else {
+        VGPU_ERR_DENIED
+    }
+}
+
+/// Reconciles an active ambiguous ALLOC record on confirmed FREE or tx_id match.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_reconcile_untracked(
+    adm: *mut VgpuRpcAdmission,
+    client_h: u32,
+    obj_h: u32,
+    is_root: u32,
+    by_tx: u32,
+    tx_id: u64,
+) -> u32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return 0;
+    };
+    u32::from(
+        s.state
+            .reconcile_untracked(client_h, obj_h, is_root != 0, by_tx != 0, tx_id),
+    )
+}
+
+/// Clears any unresolved ambiguous ALLOC record after confirmed full root teardown.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_clear_untracked(adm: *mut VgpuRpcAdmission) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.state.clear_untracked_on_root_teardown();
+    VGPU_OK
+}
+
+/// Reads the active ambiguous ALLOC record into `out_info`, returning `1` if active.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission` and `out_info` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_get_untracked(
+    adm: *const VgpuRpcAdmission,
+    out_info: *mut VgpuRpcUntrackedC,
+) -> u32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return 0;
+    }
+    // SAFETY: `rpc_adm_ref` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_ref(adm) }) else {
+        return 0;
+    };
+    if !s.state.untracked_active {
+        return 0;
+    }
+    // SAFETY: `out_info` validated non-null and aligned.
+    unsafe {
+        ptr::write(
+            out_info,
+            VgpuRpcUntrackedC {
+                tx_id: s.state.untracked_tx_id,
+                guest_hc: s.state.untracked_guest_hc,
+                host_hc: s.state.untracked_host_hc,
+                hp: s.state.untracked_hp,
+                ho: s.state.untracked_ho,
+            },
+        );
+    }
+    1
+}
+
+/// Admits a `GSP_RM_CONTROL` bounce transaction, writing its monotonic `tx_id` to `out_tx_id`.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission` and `out_tx_id` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_begin_ctrl(
+    adm: *mut VgpuRpcAdmission,
+    admission_open: u32,
+    out_tx_id: *mut u64,
+) -> i32 {
+    if out_tx_id.is_null() || !out_tx_id.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    let Some(tx_id) = s.state.begin_ctrl(admission_open != 0) else {
+        return VGPU_ERR_DENIED;
+    };
+    // SAFETY: `out_tx_id` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_tx_id, tx_id);
+    }
+    VGPU_OK
+}
+
+/// Ends an in-flight `GSP_RM_CONTROL` bounce transaction matching `tx_id`.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_end_ctrl(adm: *mut VgpuRpcAdmission, tx_id: u64) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    if s.state.end_ctrl(tx_id) {
+        VGPU_OK
+    } else {
+        VGPU_ERR_INVAL
+    }
+}
+
+/// Admits an `RPC_FN_FREE` transaction when admission is open and no unmap window is active.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_begin_free(
+    adm: *mut VgpuRpcAdmission,
+    admission_open: u32,
+) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    if s.state.begin_free(admission_open != 0) {
+        VGPU_OK
+    } else {
+        VGPU_ERR_DENIED
+    }
+}
+
+/// Ends an in-flight `RPC_FN_FREE` transaction.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_end_free(adm: *mut VgpuRpcAdmission) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.state.end_free();
+    VGPU_OK
+}
+
+/// Admits a standalone `SET/UNSET_PAGE_DIR` transaction.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_begin_pd(
+    adm: *mut VgpuRpcAdmission,
+    admission_open: u32,
+) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    if s.state.begin_pd(admission_open != 0) {
+        VGPU_OK
+    } else {
+        VGPU_ERR_DENIED
+    }
+}
+
+/// Ends an in-flight standalone `SET/UNSET_PAGE_DIR` transaction.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_end_pd(adm: *mut VgpuRpcAdmission) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.state.end_pd();
+    VGPU_OK
+}
+
+/// Sets whether a `VFIO_DMA_UNMAP` invalidation window is currently active.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_set_unmap_inval(
+    adm: *mut VgpuRpcAdmission,
+    active: u32,
+) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.state.set_unmap_inval(active != 0);
+    VGPU_OK
+}
+
+/// Quarantines admission permanently for the current VM session without clearing inflight flags.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_quarantine(adm: *mut VgpuRpcAdmission) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    s.state.quarantine();
+    VGPU_OK
+}
+
+/// Resets admission state for a clean VM session restart iff all RPCs are drained.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_reset(adm: *mut VgpuRpcAdmission) -> i32 {
+    // SAFETY: `rpc_adm_mut` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_mut(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    if s.state.reset_for_reacquire() {
+        VGPU_OK
+    } else {
+        VGPU_ERR_DENIED
+    }
+}
+
+/// Snapshots inflight/drain/quarantine flags into `out_status`.
+///
+/// # Safety
+/// `adm` must be an initialized `VgpuRpcAdmission` and `out_status` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_adm_status(
+    adm: *const VgpuRpcAdmission,
+    out_status: *mut VgpuRpcAdmStatusC,
+) -> i32 {
+    if out_status.is_null() || !out_status.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `rpc_adm_ref` validates nullity, alignment, and magic.
+    let Ok(s) = (unsafe { rpc_adm_ref(adm) }) else {
+        return VGPU_ERR_INVAL;
+    };
+    // SAFETY: `out_status` validated non-null and aligned.
+    unsafe {
+        ptr::write(
+            out_status,
+            VgpuRpcAdmStatusC {
+                tx_seq: s.state.tx_seq,
+                active_alloc_tx_id: s.state.active_alloc_tx_id,
+                active_ctrl_tx_id: s.state.active_ctrl_tx_id,
+                all_drained: u32::from(s.state.all_rpcs_drained()),
+                alloc_inflight: u32::from(s.state.alloc_inflight),
+                ctrl_inflight: u32::from(s.state.ctrl_inflight),
+                free_inflight: u32::from(s.state.free_inflight),
+                pd_inflight: u32::from(s.state.pd_inflight),
+                untracked_active: u32::from(s.state.untracked_active),
+                quarantined: u32::from(s.state.quarantined),
+                unmap_inval_active: u32::from(s.state.unmap_inval_active),
+            },
+        );
+    }
+    VGPU_OK
 }

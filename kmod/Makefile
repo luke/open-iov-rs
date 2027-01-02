@@ -113,7 +113,21 @@ SYMS := \
 	vgpu_boot_booter_load_tu102 vgpu_boot_teardown_tu102 \
 	vgpu_host_video_classify_bar0_page_v1 vgpu_host_video_needs_4k_guard_v1 \
 	vgpu_host_video_validate_vram_v1 vgpu_host_video_relocate_fb_v1 \
-	vgpu_host_video_allow_disp_rpc_v1
+	vgpu_host_video_allow_disp_rpc_v1 \
+	vgpu_set_pd_storage_size vgpu_set_pd_capacity vgpu_set_pd_init \
+	vgpu_set_pd_begin_prep vgpu_set_pd_abort_prep vgpu_set_pd_note_dma_unmap \
+	vgpu_set_pd_commit vgpu_set_pd_unset vgpu_set_pd_purge_root \
+	vgpu_set_pd_purge_object vgpu_set_pd_quarantine vgpu_set_pd_reset \
+	vgpu_set_pd_get vgpu_set_pd_find_by_root vgpu_set_pd_update_mirror_dma \
+	vgpu_rpc_adm_storage_size vgpu_rpc_adm_init \
+	vgpu_rpc_adm_begin_alloc vgpu_rpc_adm_end_alloc \
+	vgpu_rpc_adm_note_ambiguous vgpu_rpc_adm_reconcile_untracked \
+	vgpu_rpc_adm_clear_untracked vgpu_rpc_adm_get_untracked \
+	vgpu_rpc_adm_begin_ctrl vgpu_rpc_adm_end_ctrl \
+	vgpu_rpc_adm_begin_free vgpu_rpc_adm_end_free \
+	vgpu_rpc_adm_begin_pd vgpu_rpc_adm_end_pd \
+	vgpu_rpc_adm_set_unmap_inval vgpu_rpc_adm_quarantine \
+	vgpu_rpc_adm_reset vgpu_rpc_adm_status
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -182,7 +196,21 @@ TCB_SYMS := \
 	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1 \
 	vgpu_host_video_classify_bar0_page_v1 vgpu_host_video_needs_4k_guard_v1 \
 	vgpu_host_video_validate_vram_v1 vgpu_host_video_relocate_fb_v1 \
-	vgpu_host_video_allow_disp_rpc_v1
+	vgpu_host_video_allow_disp_rpc_v1 \
+	vgpu_set_pd_storage_size vgpu_set_pd_capacity vgpu_set_pd_init \
+	vgpu_set_pd_begin_prep vgpu_set_pd_abort_prep vgpu_set_pd_note_dma_unmap \
+	vgpu_set_pd_commit vgpu_set_pd_unset vgpu_set_pd_purge_root \
+	vgpu_set_pd_purge_object vgpu_set_pd_quarantine vgpu_set_pd_reset \
+	vgpu_set_pd_get vgpu_set_pd_find_by_root vgpu_set_pd_update_mirror_dma \
+	vgpu_rpc_adm_storage_size vgpu_rpc_adm_init \
+	vgpu_rpc_adm_begin_alloc vgpu_rpc_adm_end_alloc \
+	vgpu_rpc_adm_note_ambiguous vgpu_rpc_adm_reconcile_untracked \
+	vgpu_rpc_adm_clear_untracked vgpu_rpc_adm_get_untracked \
+	vgpu_rpc_adm_begin_ctrl vgpu_rpc_adm_end_ctrl \
+	vgpu_rpc_adm_begin_free vgpu_rpc_adm_end_free \
+	vgpu_rpc_adm_begin_pd vgpu_rpc_adm_end_pd \
+	vgpu_rpc_adm_set_unmap_inval vgpu_rpc_adm_quarantine \
+	vgpu_rpc_adm_reset vgpu_rpc_adm_status
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
