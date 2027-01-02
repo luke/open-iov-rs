@@ -297,10 +297,17 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		memset(m->tsgs, 0, sizeof(m->tsgs));
 		/* Keep set_pd_tbl quarantined across teardown/unpin and NEVER reset
 		 * rpc_adm here: failed root teardown must retain unresolved untracked
-		 * ALLOC ownership evidence, and a concurrent VFIO DMA unmap must never
-		 * have unmap_inval_active cleared prematurely (Astra R2-01, R2-02). */
+		 * ALLOC ownership evidence and quarantine rpc_adm explicitly (preserving
+		 * untracked identity per Verus spec), while never clearing
+		 * unmap_inval_active prematurely (Astra R2-01, R2-02). */
 		if (m->set_pd_tbl)
 			(void)vgpu_set_pd_quarantine(m->set_pd_tbl);
+		if (m->teardown_quarantined && m->rpc_adm) {
+			mutex_lock(&m->pin_lock);
+			(void)vgpu_rpc_adm_quarantine(m->rpc_adm);
+			mdev_rpc_adm_sync_mask_locked(m);
+			mutex_unlock(&m->pin_lock);
+		}
 		mdev_alloc_mem_clear_all_locked(m);
 		if (m->fence_q)
 			(void)vgpu_fence_queue_reset(m->fence_q);
