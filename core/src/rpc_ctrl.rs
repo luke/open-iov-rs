@@ -69,6 +69,28 @@ pub fn page_overlaps(gpa: u64, lo: u64, hi: u64) -> (r: bool)
     }
 }
 
+/// Pure spec: whether `slot` is an active SYS root overlapping `[rel_lo, rel_hi)`.
+pub open spec fn spec_slot_unmapped(slot: SetPdSlot, rel_lo: u64, rel_hi: u64) -> bool {
+    slot.active && slot.is_sys && spec_page_overlaps(slot.gpa, rel_lo, rel_hi)
+}
+
+/// Pure spec: number of slots in `slots[0..n]` satisfying `spec_slot_unmapped`.
+pub open spec fn spec_unmapped_prefix_count(
+    slots: Seq<SetPdSlot>,
+    n: int,
+    rel_lo: u64,
+    rel_hi: u64,
+) -> int
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else {
+        spec_unmapped_prefix_count(slots, n - 1, rel_lo, rel_hi)
+            + if spec_slot_unmapped(slots[n - 1], rel_lo, rel_hi) { 1int } else { 0int }
+    }
+}
+
 /// One tracked `SET_PAGE_DIR` root binding for `(hc, hvas)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetPdSlot {
@@ -241,6 +263,7 @@ impl SetPdTable {
         let mut i: usize = 0;
         while i < MAX_SET_PD3
             invariant
+                admission_open,
                 0 <= i <= MAX_SET_PD3,
                 free_idx <= MAX_SET_PD3,
                 free_idx < MAX_SET_PD3 ==> !self.slots@[free_idx as int].active,
@@ -282,8 +305,9 @@ impl SetPdTable {
 
     /// Handles a VFIO DMA unmap of `[rel_lo, rel_hi)`:
     /// - Deactivates every active SYS slot whose 4 KiB root page overlaps `[rel_lo, rel_hi)`.
+    /// - Preserves every unaffected slot pointwise.
     /// - Marks any in-flight prepared SYS root as `unmapped = true` if it overlaps `[rel_lo, rel_hi)`.
-    /// Returns the number of deactivated active slots.
+    /// Returns the exact number of deactivated active slots.
     pub fn note_dma_unmap(&mut self, rel_lo: u64, rel_hi: u64) -> (deactivated: u32)
         requires
             old(self).wf(),
@@ -291,10 +315,15 @@ impl SetPdTable {
             final(self).wf(),
             final(self).quarantined == old(self).quarantined,
             (deactivated as usize) <= MAX_SET_PD3,
+            (deactivated as int)
+                == spec_unmapped_prefix_count(old(self).slots@, MAX_SET_PD3 as int, rel_lo, rel_hi),
             forall|k: int| 0 <= k < MAX_SET_PD3 ==> (
                 !(final(self).slots@[k].active && final(self).slots@[k].is_sys
                     && spec_page_overlaps(final(self).slots@[k].gpa, rel_lo, rel_hi))
             ),
+            forall|k: int| 0 <= k < MAX_SET_PD3
+                && !spec_slot_unmapped(old(self).slots@[k], rel_lo, rel_hi)
+                ==> final(self).slots@[k] == old(self).slots@[k],
             forall|k: int| 0 <= k < MAX_SET_PD3 ==> (
                 final(self).slots@[k].active ==> (
                     old(self).slots@[k].active
@@ -318,6 +347,8 @@ impl SetPdTable {
             invariant
                 0 <= i <= MAX_SET_PD3,
                 (count as usize) <= i,
+                (count as int)
+                    == spec_unmapped_prefix_count(old(self).slots@, i as int, rel_lo, rel_hi),
                 self.wf(),
                 self.quarantined == old(self).quarantined,
                 self.prep == old(self).prep,
@@ -325,6 +356,9 @@ impl SetPdTable {
                     self.slots@[k].active && self.slots@[k].is_sys
                     && spec_page_overlaps(self.slots@[k].gpa, rel_lo, rel_hi)
                 ),
+                forall|k: int| 0 <= k < (i as int)
+                    && !spec_slot_unmapped(old(self).slots@[k], rel_lo, rel_hi)
+                    ==> self.slots@[k] == old(self).slots@[k],
                 forall|k: int| 0 <= k < (i as int) ==> (
                     self.slots@[k].active ==> (
                         old(self).slots@[k].active
@@ -716,6 +750,16 @@ pub open spec fn spec_untracked_matches(
         }
 }
 
+/// Pure spec: two admission snapshots carry the exact same untracked-ALLOC identity.
+pub open spec fn spec_same_untracked(a: RpcAdmissionState, b: RpcAdmissionState) -> bool {
+    a.untracked_active == b.untracked_active
+        && a.untracked_tx_id == b.untracked_tx_id
+        && a.untracked_guest_hc == b.untracked_guest_hc
+        && a.untracked_host_hc == b.untracked_host_hc
+        && a.untracked_hp == b.untracked_hp
+        && a.untracked_ho == b.untracked_ho
+}
+
 impl RpcAdmissionState {
     /// Structural well-formedness invariant preserved by every transition.
     pub open spec fn wf(&self) -> bool {
@@ -814,7 +858,12 @@ impl RpcAdmissionState {
         ensures
             final(self).wf(),
             ok <==> (old(self).alloc_inflight && old(self).active_alloc_tx_id == tx_id),
-            ok ==> (!final(self).alloc_inflight && final(self).active_alloc_tx_id == 0),
+            ok ==> (
+                !final(self).alloc_inflight
+                && final(self).active_alloc_tx_id == 0
+                && spec_same_untracked(*final(self), *old(self))
+                && final(self).quarantined == old(self).quarantined
+            ),
             !ok ==> (*final(self) == *old(self)),
     {
         if !self.alloc_inflight || self.active_alloc_tx_id != tx_id {
@@ -948,6 +997,7 @@ impl RpcAdmissionState {
                     && final(self).tx_seq == id
                     && final(self).ctrl_inflight
                     && final(self).active_ctrl_tx_id == id
+                    && spec_same_untracked(*final(self), *old(self))
                 }
                 None => *final(self) == *old(self),
             },
@@ -1049,6 +1099,8 @@ impl RpcAdmissionState {
         ensures
             final(self).wf(),
             final(self).unmap_inval_active == active,
+            final(self).quarantined == old(self).quarantined,
+            spec_same_untracked(*final(self), *old(self)),
     {
         self.unmap_inval_active = active;
     }
@@ -1065,11 +1117,14 @@ impl RpcAdmissionState {
             final(self).ctrl_inflight == old(self).ctrl_inflight,
             final(self).free_inflight == old(self).free_inflight,
             final(self).pd_inflight == old(self).pd_inflight,
+            spec_same_untracked(*final(self), *old(self)),
     {
         self.quarantined = true;
     }
 
-    /// Resets admission state for a clean VM restart iff all RPCs are drained.
+    /// Resets admission state for a clean VM restart iff all locally tracked RPC
+    /// classes are drained (caller is still responsible for confirming external
+    /// teardown prerequisites such as doorbell drain and root-client free).
     pub fn reset_for_reacquire(&mut self) -> (ok: bool)
         requires
             old(self).wf(),
@@ -1095,9 +1150,9 @@ impl RpcAdmissionState {
     }
 }
 
-/// Proof lemma: once `SetPdTable` is quarantined, neither `begin_prep` nor `commit`
-/// can ever activate any slot.
-proof fn lemma_set_pd_quarantine_blocks_all(s: SetPdTable)
+/// Proof lemma: any well-formed quarantined `SetPdTable` has no valid preparation
+/// and no active slots.
+proof fn lemma_set_pd_quarantined_is_empty(s: SetPdTable)
     requires
         s.wf(),
         s.quarantined,
@@ -1107,9 +1162,9 @@ proof fn lemma_set_pd_quarantine_blocks_all(s: SetPdTable)
 {
 }
 
-/// Proof lemma: while `untracked_active` holds, its immutable transaction identity
-/// is strictly positive and bounded by `tx_seq`.
-proof fn lemma_untracked_blocks_alloc_admission(s: RpcAdmissionState)
+/// Proof lemma: while `untracked_active` holds on a well-formed `RpcAdmissionState`,
+/// its transaction identity is strictly positive and bounded by `tx_seq`.
+proof fn lemma_untracked_tx_id_positive_and_bounded(s: RpcAdmissionState)
     requires
         s.wf(),
         s.untracked_active,

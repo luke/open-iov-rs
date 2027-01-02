@@ -28,8 +28,8 @@ use core::ptr;
 
 use vgpu_ffi::{
     VGPU_CHIP_PROFILE_AD102_RTX4090, VGPU_CHIP_PROFILE_GA102_RTX3090,
-    VGPU_CHIP_PROFILE_GB10_DGX_SPARK, VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_ERR_DENIED,
-    VGPU_ERR_INVAL, VGPU_OK, VGPU_SET_PD_COMMITTED, VGPU_SET_PD_REJECTED_CLOSED,
+    VGPU_CHIP_PROFILE_GB10_DGX_SPARK, VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_ERR_BUF_TOO_SMALL,
+    VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK, VGPU_SET_PD_COMMITTED, VGPU_SET_PD_REJECTED_CLOSED,
     VGPU_SET_PD_REJECTED_ROOT_UNMAPPED, VgpuChanAllocCommitC, VgpuPromoteEntryMetaC,
     VgpuRpcAdmStatusC, VgpuRpcAdmission, VgpuRpcMedOpsC, VgpuRpcUntrackedC, VgpuRpcVmCfgC,
     VgpuSetPdSlotC, VgpuSetPdTable, VgpuVasReserveLevelC, vgpu_mdev_handle_rpc_v2,
@@ -696,6 +696,50 @@ fn fuzz_set_pd_table_and_rpc_admission_model_check() {
         } else {
             assert_eq!(active, 0);
         }
+    }
+
+    // Explicit full-64-slot capacity boundary, duplicate-key reuse, and selective unmap (T-02).
+    unsafe {
+        assert_eq!(vgpu_set_pd_reset(pd), VGPU_OK);
+        let mut s = -1i32;
+        for i in 0..64u32 {
+            let hc = 0x1000 + i;
+            let hvas = 0x2000 + i;
+            let gpa = 0x10_0000 + u64::from(i) * 0x2000;
+            let is_sys = u32::from(i % 2 == 0);
+            assert_eq!(vgpu_set_pd_begin_prep(pd, 1, hc, hvas, gpa, is_sys, &raw mut s), VGPU_OK);
+            assert_eq!(s, i as i32);
+            assert_eq!(
+                vgpu_set_pd_commit(pd, 1, s, hc, 0x3000 + i, hvas, gpa, is_sys, 0x50_0000 + gpa),
+                VGPU_SET_PD_COMMITTED
+            );
+        }
+        // Table is full (64/64 active): new distinct key must be denied with -ENOSPC.
+        assert_eq!(
+            vgpu_set_pd_begin_prep(pd, 1, 0x9999, 0x8888, 0x90_0000, 1, &raw mut s),
+            VGPU_ERR_BUF_TOO_SMALL
+        );
+        // Existing key (slot 10) must still reuse slot 10 cleanly.
+        assert_eq!(
+            vgpu_set_pd_begin_prep(pd, 1, 0x100a, 0x200a, 0x99_0000, 1, &raw mut s),
+            VGPU_OK
+        );
+        assert_eq!(s, 10);
+        assert_eq!(
+            vgpu_set_pd_commit(pd, 1, s, 0x100a, 0x300a, 0x200a, 0x99_0000, 1, 0xaa_0000),
+            VGPU_SET_PD_COMMITTED
+        );
+        // Selective unmap of [0x10_0000, 0x12_0000) covers indices 0..16 -> 8 even slots minus slot 10 (moved to 0x99_0000) = 7 SYS slots.
+        assert_eq!(vgpu_set_pd_note_dma_unmap(pd, 0x10_0000, 0x12_0000), 7);
+        let mut active_cnt = 0u32;
+        for i in 0..64u32 {
+            let mut got = VgpuSetPdSlotC::default();
+            if vgpu_set_pd_get(pd, i, &raw mut got) == 1 {
+                active_cnt += 1;
+            }
+        }
+        assert_eq!(active_cnt, 57);
+        assert_eq!(vgpu_set_pd_reset(pd), VGPU_OK);
     }
 
     // 5,000-step model check on VgpuRpcAdmission.

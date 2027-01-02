@@ -3409,6 +3409,59 @@ fn prove_set_pd_table_ffi_lifecycle_and_unmap() {
     }
 }
 
+/// Phase 2 Kani proof (T-01): `VgpuSetPdTable` full 4-slot capacity saturation,
+/// duplicate-key slot reuse, and selective SYS vs VID DMA unmap preservation.
+#[kani::proof]
+#[kani::unwind(6)]
+fn prove_set_pd_table_ffi_capacity_and_duplicate_key() {
+    use core::mem::MaybeUninit;
+    use crate::tcb_ffi::{
+        VGPU_SET_PD_COMMITTED, VgpuSetPdSlotC, VgpuSetPdTable, vgpu_set_pd_begin_prep,
+        vgpu_set_pd_commit, vgpu_set_pd_get, vgpu_set_pd_init, vgpu_set_pd_note_dma_unmap,
+    };
+
+    let mut storage = MaybeUninit::<VgpuSetPdTable>::zeroed();
+    let tp = storage.as_mut_ptr();
+    let mut slot: i32 = -1;
+    let mut info = VgpuSetPdSlotC::default();
+    unsafe {
+        assert_eq!(vgpu_set_pd_init(tp), VGPU_OK);
+        // Populate all 4 slots (2 SYS, 2 VID) with distinct (hc, hvas).
+        let mut idx = 0u32;
+        while idx < 4 {
+            let hc = 0x10 + idx;
+            let hvas = 0x100 + idx;
+            let gpa = 0x1000u64 + u64::from(idx) * 0x2000;
+            let is_sys = u32::from(idx < 2);
+            assert_eq!(vgpu_set_pd_begin_prep(tp, 1, hc, hvas, gpa, is_sys, &mut slot), VGPU_OK);
+            assert_eq!(slot, idx as i32);
+            assert_eq!(
+                vgpu_set_pd_commit(tp, 1, slot, hc, 0x20 + idx, hvas, gpa, is_sys, 0x8000 + gpa),
+                VGPU_SET_PD_COMMITTED
+            );
+            idx += 1;
+        }
+        // 5th distinct key must fail closed with -ENOSPC when full.
+        assert_eq!(
+            vgpu_set_pd_begin_prep(tp, 1, 0x99, 0x999, 0x9000, 1, &mut slot),
+            VGPU_ERR_BUF_TOO_SMALL
+        );
+        // Duplicate key (slot 1) reuses slot 1 without disturbing other slots.
+        assert_eq!(vgpu_set_pd_begin_prep(tp, 1, 0x11, 0x101, 0x5000, 1, &mut slot), VGPU_OK);
+        assert_eq!(slot, 1);
+        assert_eq!(
+            vgpu_set_pd_commit(tp, 1, slot, 0x11, 0x21, 0x101, 0x5000, 1, 0xd000),
+            VGPU_SET_PD_COMMITTED
+        );
+        // Unmap [0x5000, 0x6000) deactivates only slot 1 (SYS@0x5000), leaving slots 0, 2, 3 intact.
+        assert_eq!(vgpu_set_pd_note_dma_unmap(tp, 0x5000, 0x6000), 1);
+        assert_eq!(vgpu_set_pd_get(tp, 0, &mut info), 1);
+        assert_eq!(vgpu_set_pd_get(tp, 1, &mut info), 0);
+        assert_eq!(vgpu_set_pd_get(tp, 2, &mut info), 1);
+        assert_eq!(vgpu_set_pd_get(tp, 3, &mut info), 1);
+    }
+}
+
 /// Phase 2 Kani proof: `VgpuRpcAdmission` FFI null/magic guards, immutable
 /// untracked-ALLOC blocking (`P1-4`), reconciliation, quarantine, and drain.
 #[kani::proof]

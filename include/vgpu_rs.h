@@ -1711,6 +1711,20 @@ uint32_t vgpu_host_video_allow_disp_rpc_v1(uint32_t is_ctrl, uint32_t id);
 #define VGPU_SET_PD_REJECTED_CLOSED      1u
 #define VGPU_SET_PD_REJECTED_ROOT_UNMAPPED 2u
 
+/*
+ * Phase 2 verified control-plane state machines (`core/src/rpc_ctrl.rs`).
+ *
+ * Caller contract for opaque `struct vgpu_set_pd_table` and `struct vgpu_rpc_admission`:
+ * - Storage: allocate at least `vgpu_set_pd_storage_size()` / `vgpu_rpc_adm_storage_size()`
+ *   bytes with >= 8-byte alignment (e.g. `kvzalloc` / `kzalloc`).
+ * - Lifecycle: call `*_init()` before any other operation; destroy only after no thread
+ *   references the storage.
+ * - Synchronization: every mutating call requires exclusive access (e.g. `chan_lock` for
+ *   `vgpu_set_pd_table`, `pin_lock` for `vgpu_rpc_admission`); read-only queries require
+ *   no concurrent writer.
+ * - Output pointers (`out_slot`, `out_tx_id`, `out_info`, `out_status`) must be non-NULL,
+ *   properly aligned, valid for writes, and non-overlapping with the opaque storage.
+ */
 struct vgpu_set_pd_table;
 struct vgpu_rpc_admission;
 

@@ -1471,6 +1471,18 @@ pub struct VgpuRpcAdmStatusC {
     pub unmap_inval_active: u32,
 }
 
+const _: () = assert!(
+    size_of::<VgpuSetPdSlotC>() == 32 && core::mem::align_of::<VgpuSetPdSlotC>() == 8
+);
+const _: () = assert!(
+    size_of::<VgpuRpcUntrackedC>() == 24 && core::mem::align_of::<VgpuRpcUntrackedC>() == 8
+);
+const _: () = assert!(
+    size_of::<VgpuRpcAdmStatusC>() == 56 && core::mem::align_of::<VgpuRpcAdmStatusC>() == 8
+);
+const _: () = assert!(core::mem::align_of::<VgpuSetPdTable>() <= 8);
+const _: () = assert!(core::mem::align_of::<VgpuRpcAdmission>() <= 8);
+
 unsafe fn set_pd_mut<'a>(p: *mut VgpuSetPdTable) -> Result<&'a mut VgpuSetPdTable, i32> {
     if p.is_null() || !p.is_aligned() {
         return Err(VGPU_ERR_INVAL);
