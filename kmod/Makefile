@@ -127,7 +127,12 @@ SYMS := \
 	vgpu_rpc_adm_begin_free vgpu_rpc_adm_end_free \
 	vgpu_rpc_adm_begin_pd vgpu_rpc_adm_end_pd \
 	vgpu_rpc_adm_set_unmap_inval vgpu_rpc_adm_quarantine \
-	vgpu_rpc_adm_reset vgpu_rpc_adm_status
+	vgpu_rpc_adm_reset vgpu_rpc_adm_status \
+	vgpu_pending_inst_init vgpu_pending_inst_reserve \
+	vgpu_pending_inst_mark_protected vgpu_pending_inst_rollback \
+	vgpu_pending_inst_take_commit vgpu_pending_inst_reconcile \
+	vgpu_pending_inst_get_base vgpu_pending_inst_overlaps \
+	vgpu_pending_inst_reset vgpu_dma_unmap_eval_escalation
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -210,7 +215,12 @@ TCB_SYMS := \
 	vgpu_rpc_adm_begin_free vgpu_rpc_adm_end_free \
 	vgpu_rpc_adm_begin_pd vgpu_rpc_adm_end_pd \
 	vgpu_rpc_adm_set_unmap_inval vgpu_rpc_adm_quarantine \
-	vgpu_rpc_adm_reset vgpu_rpc_adm_status
+	vgpu_rpc_adm_reset vgpu_rpc_adm_status \
+	vgpu_pending_inst_init vgpu_pending_inst_reserve \
+	vgpu_pending_inst_mark_protected vgpu_pending_inst_rollback \
+	vgpu_pending_inst_take_commit vgpu_pending_inst_reconcile \
+	vgpu_pending_inst_get_base vgpu_pending_inst_overlaps \
+	vgpu_pending_inst_reset vgpu_dma_unmap_eval_escalation
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

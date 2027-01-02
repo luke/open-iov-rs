@@ -1168,17 +1168,12 @@ static uint32_t mdev_rpc_alloc_chan_pre_protect_inst_cb(void *vctx, uint64_t ins
 	mutex_unlock(&m->pin_lock);
 	down_write(&m->inst_wr_sem);
 	spin_lock_irqsave(&m->pdb_lock, pflags);
-	/* Never overwrite an unresolved pending instance reservation (P1-4). */
-	if (m->pending_inst_base != 0ULL) {
+	/* Never overwrite an unresolved pending instance reservation (P1-4 / Verus #116). */
+	if (vgpu_pending_inst_reserve(&m->pending_inst, inst_base, tx_id, p_root, p_ho) == 0u) {
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		up_write(&m->inst_wr_sem);
 		return 0u;
 	}
-	m->pending_inst_base = inst_base;
-	m->pending_inst_tx_id = tx_id;
-	m->pending_inst_root = p_root;
-	m->pending_inst_ho = p_ho;
-	m->pending_inst_protected = false;
 	set_bit((unsigned long)((inst_base >> 12) & 0xfffULL), m->inst_pdb_bloom);
 	set_bit((unsigned long)(((inst_base + 0xfffULL) >> 12) & 0xfffULL), m->inst_pdb_bloom);
 	spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -1186,27 +1181,19 @@ static uint32_t mdev_rpc_alloc_chan_pre_protect_inst_cb(void *vctx, uint64_t ins
 
 	prot_rc = mdev_protect_inst_base_ptes(m, inst_base);
 	if (prot_rc != 0) {
-		bool cleared = false;
+		u64 cleared;
 
 		down_write(&m->inst_wr_sem);
 		spin_lock_irqsave(&m->pdb_lock, pflags);
-		if (m->pending_inst_base == inst_base) {
-			m->pending_inst_base = 0ULL;
-			m->pending_inst_tx_id = 0ULL;
-			m->pending_inst_root = 0u;
-			m->pending_inst_ho = 0u;
-			m->pending_inst_protected = false;
-			cleared = true;
-		}
+		cleared = vgpu_pending_inst_rollback(&m->pending_inst, inst_base, 1u);
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		up_write(&m->inst_wr_sem);
 		if (cleared)
-			mdev_invalidate_inst_base_ptes(m, inst_base);
+			mdev_invalidate_inst_base_ptes(m, cleared);
 		return 0u;
 	}
 	spin_lock_irqsave(&m->pdb_lock, pflags);
-	if (m->pending_inst_base == inst_base)
-		m->pending_inst_protected = true;
+	(void)vgpu_pending_inst_mark_protected(&m->pending_inst, inst_base);
 	spin_unlock_irqrestore(&m->pdb_lock, pflags);
 	return 1u;
 }
@@ -1216,25 +1203,18 @@ static void mdev_rpc_alloc_chan_rollback_inst_cb(void *vctx, uint64_t inst_base,
 {
 	struct vgpu_rs_mdev *m = vctx;
 	unsigned long pflags;
-	bool cleared = false;
+	u64 cleared;
 
 	if (!m || !inst_base || definitely_rejected == 0u)
 		return;
 	down_write(&m->inst_wr_sem);
 	spin_lock_irqsave(&m->pdb_lock, pflags);
-	if (m->pending_inst_base == inst_base) {
-		m->pending_inst_base = 0ULL;
-		m->pending_inst_tx_id = 0ULL;
-		m->pending_inst_root = 0u;
-		m->pending_inst_ho = 0u;
-		m->pending_inst_protected = false;
-		cleared = true;
-	}
+	cleared = vgpu_pending_inst_rollback(&m->pending_inst, inst_base, definitely_rejected);
 	spin_unlock_irqrestore(&m->pdb_lock, pflags);
 	up_write(&m->inst_wr_sem);
 	/* Restore leaf permissions only after definitive rejection (P1-3). */
 	if (cleared)
-		mdev_invalidate_inst_base_ptes(m, inst_base);
+		mdev_invalidate_inst_base_ptes(m, cleared);
 }
 
 static uint32_t mdev_rpc_is_internal_cb(void *vctx, uint32_t gh)
@@ -1777,14 +1757,9 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			if (k + 1u > m->chan_hi_water)
 				m->chan_hi_water = k + 1u;
 			if (!ch->inst_is_sys && ch->inst_base) {
-				if (m->pending_inst_base == ch->inst_base) {
-					pre_prot_ok = m->pending_inst_protected;
-					m->pending_inst_base = 0ULL;
-					m->pending_inst_tx_id = 0ULL;
-					m->pending_inst_root = 0u;
-					m->pending_inst_ho = 0u;
-					m->pending_inst_protected = false;
-				}
+				u32 was_prot = 0u;
+				if (vgpu_pending_inst_take_commit(&m->pending_inst, ch->inst_base, &was_prot) == 1u)
+					pre_prot_ok = (was_prot != 0u);
 				ch->inst_protected = pre_prot_ok;
 				set_bit((unsigned long)((ch->inst_base >> 12) & 0xfffULL),
 					m->inst_pdb_bloom);
@@ -2713,24 +2688,10 @@ void mdev_reconcile_untracked_alloc(struct vgpu_rs_mdev *m, u32 hr, u32 ho,
 
 	down_write(&m->inst_wr_sem);
 	spin_lock_irqsave(&m->pdb_lock, pflags);
-	if (m->pending_inst_base != 0ULL) {
-		bool pmatch = match_tx
-			? (m->pending_inst_tx_id == tx_id)
-			: ((cleared_untracked && m->pending_inst_tx_id == matched_tx) ||
-			   (is_root_free
-				? (hr != 0u && m->pending_inst_root == hr)
-				: (hr != 0u && ho != 0u &&
-				   m->pending_inst_root == hr &&
-				   m->pending_inst_ho == ho)));
-		if (pmatch) {
-			cleared_inst = m->pending_inst_base;
-			m->pending_inst_base = 0ULL;
-			m->pending_inst_tx_id = 0ULL;
-			m->pending_inst_root = 0u;
-			m->pending_inst_ho = 0u;
-			m->pending_inst_protected = false;
-		}
-	}
+	cleared_inst = vgpu_pending_inst_reconcile(&m->pending_inst,
+						   match_tx ? 1u : 0u, tx_id,
+						   cleared_untracked ? 1u : 0u, matched_tx,
+						   is_root_free ? 1u : 0u, hr, ho);
 	spin_unlock_irqrestore(&m->pdb_lock, pflags);
 	up_write(&m->inst_wr_sem);
 	if (cleared_inst)

@@ -3550,3 +3550,141 @@ fn prove_rpc_admission_ffi_untracked_and_drain() {
         assert_eq!(vgpu_rpc_adm_reset(ap), VGPU_OK);
     }
 }
+
+/// Proves [`vgpu_pending_inst_*`] FFI enforces `A-2`, `P1-3`, and `P1-4`:
+/// - rejects null/uninitialized/unaligned/overflowing `inst_base`
+/// - refuses overwriting an active unresolved reservation
+/// - retains reservation when `definitely_rejected == 0`
+/// - reconciles only on matching `tx_id` / `root` / `(root, ho)` and clears on commit/reset
+#[kani::proof]
+fn prove_pending_inst_lifecycle_and_reconcile() {
+    use crate::{
+        VgpuPendingInstC, vgpu_pending_inst_get_base, vgpu_pending_inst_init,
+        vgpu_pending_inst_mark_protected, vgpu_pending_inst_overlaps,
+        vgpu_pending_inst_reconcile, vgpu_pending_inst_reserve, vgpu_pending_inst_reset,
+        vgpu_pending_inst_rollback, vgpu_pending_inst_take_commit,
+    };
+    let mut was_prot: u32 = 99;
+    unsafe {
+        assert_eq!(vgpu_pending_inst_init(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_pending_inst_get_base(ptr::null()), 0);
+        assert_eq!(vgpu_pending_inst_overlaps(ptr::null(), 0x1000, 0x1000), 0);
+
+        let mut st = MaybeUninit::<VgpuPendingInstC>::zeroed();
+        let sp = st.as_mut_ptr();
+        // Uninitialized magic fails closed.
+        assert_eq!(vgpu_pending_inst_reserve(sp, 0x1000, 1, 0x10, 0x20), 0);
+        assert_eq!(vgpu_pending_inst_init(sp), VGPU_OK);
+        assert_eq!(vgpu_pending_inst_get_base(sp), 0);
+
+        // Zero, misaligned, and overflow bases rejected.
+        assert_eq!(vgpu_pending_inst_reserve(sp, 0, 1, 0x10, 0x20), 0);
+        assert_eq!(vgpu_pending_inst_reserve(sp, 0x1004, 1, 0x10, 0x20), 0);
+        assert_eq!(vgpu_pending_inst_reserve(sp, u64::MAX - 0xfff, 1, 0x10, 0x20), 0);
+
+        let page_idx: u64 = kani::any();
+        kani::assume(page_idx >= 1 && page_idx <= 0x000f_ffff);
+        let base = page_idx << 12;
+        let tx_id: u64 = kani::any();
+        kani::assume(tx_id != 0);
+        let root: u32 = kani::any();
+        let ho: u32 = kani::any();
+        kani::assume(root != 0 && ho != 0);
+
+        assert_eq!(vgpu_pending_inst_reserve(sp, base, tx_id, root, ho), 1);
+        assert_eq!(vgpu_pending_inst_get_base(sp), base);
+        assert_eq!(vgpu_pending_inst_overlaps(sp, base + 0x200, 8), 1);
+        assert_eq!(vgpu_pending_inst_overlaps(sp, base + 0x1000, 0x1000), 0);
+        // Never overwrite an active unresolved reservation (P1-4).
+        assert_eq!(vgpu_pending_inst_reserve(sp, base + 0x1000, tx_id.wrapping_add(1), root, ho), 0);
+        // Ambiguous rollback (definitely_rejected == 0) retains reservation (P1-3).
+        assert_eq!(vgpu_pending_inst_rollback(sp, base, 0), 0);
+        assert_eq!(vgpu_pending_inst_get_base(sp), base);
+        // Mark protected + take on commit transfers protected bit and clears.
+        assert_eq!(vgpu_pending_inst_mark_protected(sp, base), 1);
+        assert_eq!(vgpu_pending_inst_take_commit(sp, base, &mut was_prot), 1);
+        assert_eq!(was_prot, 1);
+        assert_eq!(vgpu_pending_inst_get_base(sp), 0);
+
+        // Re-reserve, test definite rollback and FREE reconciliation.
+        assert_eq!(vgpu_pending_inst_reserve(sp, base, tx_id, root, ho), 1);
+        assert_eq!(vgpu_pending_inst_rollback(sp, base, 1), base);
+        assert_eq!(vgpu_pending_inst_get_base(sp), 0);
+
+        assert_eq!(vgpu_pending_inst_reserve(sp, base, tx_id, root, ho), 1);
+        // Mismatched object FREE must not clear.
+        assert_eq!(
+            vgpu_pending_inst_reconcile(sp, 0, 0, 0, 0, 0, root, ho.wrapping_add(1)),
+            0
+        );
+        // Matching tx_id clears.
+        assert_eq!(vgpu_pending_inst_reconcile(sp, 1, tx_id, 0, 0, 0, 0, 0), base);
+        assert_eq!(vgpu_pending_inst_get_base(sp), 0);
+
+        assert_eq!(vgpu_pending_inst_reserve(sp, base, tx_id, root, ho), 1);
+        assert_eq!(vgpu_pending_inst_reset(sp), VGPU_OK);
+        assert_eq!(vgpu_pending_inst_get_base(sp), 0);
+    }
+}
+
+/// Exhaustive symbolic proof over all 2^8 boolean inputs of
+/// [`vgpu_dma_unmap_eval_escalation`]: proves `dma_unmap_*` is NEVER allowed
+/// when PF halt is required or active and PCIe stop is unconfirmed (`C-1` / `#116`).
+#[kani::proof]
+fn prove_dma_unmap_escalation_safety() {
+    use crate::{VgpuDmaUnmapEscC, vgpu_dma_unmap_eval_escalation};
+    unsafe {
+        assert_eq!(
+            vgpu_dma_unmap_eval_escalation(0, 1, 1, 1, 1, 0, 0, 0, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+    }
+    let vm_esc: bool = kani::any();
+    let db_ok: bool = kani::any();
+    let rpc_ok: bool = kani::any();
+    let roots_ok: bool = kani::any();
+    let rev_ok: bool = kani::any();
+    let pf_in: bool = kani::any();
+    let pf_already: bool = kani::any();
+    let pf_stop_ok: bool = kani::any();
+    let mut dec = VgpuDmaUnmapEscC {
+        need_pf_halt: 0,
+        pf_involved: 0,
+        allow_dma_unmap: 0,
+        free_unmap_dmas: 0,
+        clear_vm_channels_on_pf_stop: 0,
+    };
+    let rc = unsafe {
+        vgpu_dma_unmap_eval_escalation(
+            u32::from(vm_esc),
+            u32::from(db_ok),
+            u32::from(rpc_ok),
+            u32::from(roots_ok),
+            u32::from(rev_ok),
+            u32::from(pf_in),
+            u32::from(pf_already),
+            u32::from(pf_stop_ok),
+            &mut dec,
+        )
+    };
+    assert_eq!(rc, VGPU_OK);
+    if (vm_esc && (!db_ok || !rpc_ok || !roots_ok)) || !rev_ok || pf_in {
+        assert_eq!(dec.need_pf_halt, 1);
+        assert_eq!(dec.pf_involved, 1);
+    }
+    if dec.pf_involved != 0 && !pf_stop_ok {
+        assert_eq!(dec.allow_dma_unmap, 0);
+        assert_eq!(dec.free_unmap_dmas, 0);
+        assert_eq!(dec.clear_vm_channels_on_pf_stop, 0);
+    }
+    if dec.pf_involved != 0 && pf_stop_ok {
+        assert_eq!(dec.allow_dma_unmap, 1);
+        assert_eq!(dec.free_unmap_dmas, 0);
+        assert_eq!(dec.clear_vm_channels_on_pf_stop, 1);
+    }
+    if dec.pf_involved == 0 {
+        assert_eq!(dec.allow_dma_unmap, 1);
+        assert_eq!(dec.free_unmap_dmas, 1);
+        assert_eq!(dec.clear_vm_channels_on_pf_stop, 0);
+    }
+}

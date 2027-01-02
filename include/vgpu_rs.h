@@ -1801,6 +1801,51 @@ int32_t  vgpu_rpc_adm_quarantine(struct vgpu_rpc_admission *adm);
 int32_t  vgpu_rpc_adm_reset(struct vgpu_rpc_admission *adm);
 int32_t  vgpu_rpc_adm_status(const struct vgpu_rpc_admission *adm, struct vgpu_rpc_adm_status *out_status);
 
+/* ── Pending channel instance-block reservation FSM & DMA-unmap escalation (#116) ── */
+struct vgpu_pending_inst {
+    uint32_t magic;
+    uint8_t  active;
+    uint8_t  is_protected;
+    uint8_t  _pad[2];
+    uint64_t inst_base;
+    uint64_t tx_id;
+    uint32_t root;
+    uint32_t ho;
+};
+
+struct vgpu_dma_unmap_esc {
+    uint32_t need_pf_halt;
+    uint32_t pf_involved;
+    uint32_t allow_dma_unmap;
+    uint32_t free_unmap_dmas;
+    uint32_t clear_vm_channels_on_pf_stop;
+};
+
+int32_t  vgpu_pending_inst_init(struct vgpu_pending_inst *st);
+uint32_t vgpu_pending_inst_reserve(struct vgpu_pending_inst *st, uint64_t inst_base,
+                                   uint64_t tx_id, uint32_t root, uint32_t ho);
+uint32_t vgpu_pending_inst_mark_protected(struct vgpu_pending_inst *st, uint64_t inst_base);
+uint64_t vgpu_pending_inst_rollback(struct vgpu_pending_inst *st, uint64_t inst_base,
+                                    uint32_t definitely_rejected);
+uint32_t vgpu_pending_inst_take_commit(struct vgpu_pending_inst *st, uint64_t inst_base,
+                                       uint32_t *out_was_protected);
+uint64_t vgpu_pending_inst_reconcile(struct vgpu_pending_inst *st, uint32_t by_tx_id,
+                                     uint64_t tx_id, uint32_t cleared_untracked,
+                                     uint64_t matched_tx, uint32_t is_root_free,
+                                     uint32_t hr, uint32_t ho);
+uint64_t vgpu_pending_inst_get_base(const struct vgpu_pending_inst *st);
+uint32_t vgpu_pending_inst_overlaps(const struct vgpu_pending_inst *st, uint64_t pa, uint64_t len);
+int32_t  vgpu_pending_inst_reset(struct vgpu_pending_inst *st);
+int32_t  vgpu_dma_unmap_eval_escalation(uint32_t need_vm_escalate,
+                                        uint32_t doorbell_drain_ok,
+                                        uint32_t rpc_drain_ok,
+                                        uint32_t roots_freed_ok,
+                                        uint32_t hw_revoke_ok,
+                                        uint32_t need_pf_halt_in,
+                                        uint32_t pf_fatal_already,
+                                        uint32_t pf_stop_confirmed,
+                                        struct vgpu_dma_unmap_esc *out_dec);
+
 #ifdef __cplusplus
 }
 #endif

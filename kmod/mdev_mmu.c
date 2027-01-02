@@ -834,8 +834,11 @@ u32 mdev_snapshot_inst_bases(struct vgpu_rs_mdev *m, u64 *dst, u32 cap)
 	u32 ci, cnt = 0;
 
 	spin_lock_irqsave(&m->pdb_lock, flags);
-	if (m->pending_inst_base && cnt < cap)
-		dst[cnt++] = m->pending_inst_base;
+	{
+		u64 pbase = vgpu_pending_inst_get_base(&m->pending_inst);
+		if (pbase && cnt < cap)
+			dst[cnt++] = pbase;
+	}
 	for (ci = 0; ci < m->chan_hi_water && cnt < cap; ci++) {
 		const struct vgpu_guest_chan *ch = &m->chans[ci];
 		if (!ch->active || ch->inst_is_sys || !ch->inst_base)
@@ -3129,9 +3132,7 @@ int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			bool single_pg = (len <= 4096u &&
 					  (((pa ^ (pa + len - 1ULL)) & ~0xfffULL) == 0ULL));
 			spin_lock_irqsave(&m->pdb_lock, pflags);
-			if (m->pending_inst_base &&
-			    pa < m->pending_inst_base + 0x1000ULL &&
-			    pa + len > m->pending_inst_base) {
+			if (vgpu_pending_inst_overlaps(&m->pending_inst, pa, (u64)len) != 0u) {
 				any_protected = true;
 				atomic_set(&m->pt_vram_dirty, 1);
 			}
@@ -3181,9 +3182,7 @@ int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						u64 cur = pa + off;
 						bool blocked = false;
 						spin_lock_irqsave(&m->pdb_lock, pflags);
-						if (m->pending_inst_base &&
-						    cur >= m->pending_inst_base &&
-						    cur < m->pending_inst_base + 0x1000ULL) {
+						if (vgpu_pending_inst_overlaps(&m->pending_inst, cur, 1ULL) != 0u) {
 							blocked = true;
 						} else {
 							for (ci = 0; ci < m->chan_hi_water; ci++) {
@@ -3276,12 +3275,13 @@ int mdev_guest_mem_rw_gen(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 				return vrc;
 			}
 			spin_lock_irqsave(&m->pdb_lock, pflags);
-			if (m->pending_inst_base &&
-			    pa < m->pending_inst_base + 0x1000ULL &&
-			    pa + len > m->pending_inst_base) {
-				u64 ov_lo = max(pa, m->pending_inst_base);
-				u64 ov_hi = min(pa + len, m->pending_inst_base + 0x1000ULL);
-				memset((u8 *)buf + (ov_lo - pa), 0, (size_t)(ov_hi - ov_lo));
+			{
+				u64 pbase = vgpu_pending_inst_get_base(&m->pending_inst);
+				if (pbase && vgpu_pending_inst_overlaps(&m->pending_inst, pa, (u64)len) != 0u) {
+					u64 ov_lo = max(pa, pbase);
+					u64 ov_hi = min(pa + len, pbase + 0x1000ULL);
+					memset((u8 *)buf + (ov_lo - pa), 0, (size_t)(ov_hi - ov_lo));
+				}
 			}
 			if (!single_pg ||
 			    test_bit((unsigned long)((pa >> 12) & 0xfffULL), m->inst_pdb_bloom)) {

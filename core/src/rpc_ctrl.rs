@@ -61,8 +61,7 @@ pub fn page_overlaps(gpa: u64, lo: u64, hi: u64) -> (r: bool)
     if lo >= hi || gpa >= hi {
         return false;
     }
-    if gpa <= u64::MAX - PAGE_DIR_BYTES {
-        let end = gpa + PAGE_DIR_BYTES;
+    if let Some(end) = gpa.checked_add(PAGE_DIR_BYTES) {
         end > lo
     } else {
         true
@@ -1190,6 +1189,386 @@ proof fn lemma_untracked_tx_id_positive_and_bounded(s: RpcAdmissionState)
     ensures
         s.untracked_tx_id != 0,
         s.untracked_tx_id <= s.tx_seq,
+{
+}
+
+// ---------------------------------------------------------------------------
+// Verus-verified pending channel instance-block reservation FSM (#116 / A-2 / P1-4)
+// ---------------------------------------------------------------------------
+
+/// Pre-protected channel `inst_base` reservation held between
+/// `alloc_chan_pre_protect_inst` and either `alloc_chan_commit`,
+/// `alloc_chan_rollback_inst` (definite rejection), or FREE/DMA-unmap
+/// reconciliation (`P1-4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingInstState {
+    pub active: bool,
+    pub protected: bool,
+    pub inst_base: u64,
+    pub tx_id: u64,
+    pub root: u32,
+    pub ho: u32,
+}
+
+impl PendingInstState {
+    /// Structural well-formedness invariant:
+    /// - Inactive reservations have all fields zeroed.
+    /// - Active reservations hold a non-zero, 4 KiB-aligned `inst_base` whose
+    ///   full 4 KiB `[inst_base .. inst_base + 0x1000)` window cannot overflow `u64`.
+    pub open spec fn wf(&self) -> bool {
+        (!self.active
+            ==> (self.inst_base == 0
+                && self.tx_id == 0
+                && self.root == 0
+                && self.ho == 0
+                && !self.protected))
+            && (self.active
+                ==> (self.inst_base != 0
+                    && (self.inst_base & 0xfffu64) == 0
+                    && self.inst_base <= u64::MAX - PAGE_DIR_BYTES))
+    }
+
+    /// Creates an empty (inactive) pending instance reservation.
+    pub const fn new() -> (r: Self)
+        ensures
+            r.wf(),
+            !r.active,
+            !r.protected,
+            r.inst_base == 0,
+    {
+        Self {
+            active: false,
+            protected: false,
+            inst_base: 0,
+            tx_id: 0,
+            root: 0,
+            ho: 0,
+        }
+    }
+
+    /// Reserves `inst_base` before submitting `GSP_RM_ALLOC` to firmware (`A-2`).
+    /// Fails closed if another reservation is already active (`P1-4`), or if
+    /// `inst_base` is zero, misaligned, or overflows a 4 KiB window.
+    pub fn reserve(
+        &mut self,
+        inst_base: u64,
+        tx_id: u64,
+        root: u32,
+        ho: u32,
+    ) -> (ok: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            ok <==> (!old(self).active
+                && inst_base != 0
+                && (inst_base & 0xfffu64) == 0
+                && inst_base <= u64::MAX - PAGE_DIR_BYTES),
+            ok ==> (final(self).active
+                && !final(self).protected
+                && final(self).inst_base == inst_base
+                && final(self).tx_id == tx_id
+                && final(self).root == root
+                && final(self).ho == ho),
+            !ok ==> (*final(self) == *old(self)),
+    {
+        if self.active
+            || inst_base == 0
+            || (inst_base & 0xfffu64) != 0
+            || inst_base > u64::MAX - PAGE_DIR_BYTES
+        {
+            return false;
+        }
+        self.active = true;
+        self.protected = false;
+        self.inst_base = inst_base;
+        self.tx_id = tx_id;
+        self.root = root;
+        self.ho = ho;
+        true
+    }
+
+    /// Marks the currently reserved `inst_base` as PTE-protected after
+    /// `mdev_protect_inst_base_ptes` succeeds.
+    pub fn mark_protected(&mut self, inst_base: u64) -> (ok: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            ok <==> (old(self).active && old(self).inst_base == inst_base),
+            ok ==> (final(self).active
+                && final(self).protected
+                && final(self).inst_base == old(self).inst_base
+                && final(self).tx_id == old(self).tx_id
+                && final(self).root == old(self).root
+                && final(self).ho == old(self).ho),
+            !ok ==> (*final(self) == *old(self)),
+    {
+        if !self.active || self.inst_base != inst_base {
+            return false;
+        }
+        self.protected = true;
+        true
+    }
+
+    /// Rolls back a pending reservation ONLY on definite pre-submit or firmware
+    /// rejection (`P1-3`). On ambiguous failures (`!definitely_rejected`), retains
+    /// the reservation and returns `0`.
+    pub fn rollback(&mut self, inst_base: u64, definitely_rejected: bool) -> (cleared_base: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            (!definitely_rejected || !old(self).active || old(self).inst_base != inst_base)
+                ==> (cleared_base == 0 && *final(self) == *old(self)),
+            (definitely_rejected && old(self).active && old(self).inst_base == inst_base)
+                ==> (cleared_base == inst_base && !final(self).active),
+    {
+        if !definitely_rejected || !self.active || self.inst_base != inst_base {
+            return 0;
+        }
+        let base = self.inst_base;
+        *self = Self::new();
+        base
+    }
+
+    /// Consumes a matching pending reservation during `alloc_chan_commit`, returning
+    /// `(matched, was_protected)`.
+    pub fn take_on_commit(&mut self, inst_base: u64) -> (res: (bool, bool))
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            res.0 <==> (old(self).active && old(self).inst_base == inst_base),
+            res.0 ==> (res.1 == old(self).protected && !final(self).active),
+            !res.0 ==> (!res.1 && *final(self) == *old(self)),
+    {
+        if !self.active || self.inst_base != inst_base {
+            return (false, false);
+        }
+        let prot = self.protected;
+        *self = Self::new();
+        (true, prot)
+    }
+
+    /// Pure spec: whether `reconcile(...)` matches and clears an active pending reservation.
+    pub open spec fn spec_reconcile_matches(
+        self,
+        by_tx_id: bool,
+        tx_id: u64,
+        cleared_untracked: bool,
+        matched_tx: u64,
+        is_root_free: bool,
+        hr: u32,
+        ho: u32,
+    ) -> bool {
+        self.active
+            && if by_tx_id {
+                self.tx_id == tx_id
+            } else {
+                (cleared_untracked && self.tx_id == matched_tx)
+                    || if is_root_free {
+                        hr != 0 && self.root == hr
+                    } else {
+                        hr != 0 && ho != 0 && self.root == hr && self.ho == ho
+                    }
+            }
+    }
+
+    /// Reconciles an unresolved pending reservation on confirmed FREE or tx_id
+    /// DMA-unmap cleanup (`P1-4`). Returns the cleared `inst_base` iff matched (or `0`).
+    pub fn reconcile(
+        &mut self,
+        by_tx_id: bool,
+        tx_id: u64,
+        cleared_untracked: bool,
+        matched_tx: u64,
+        is_root_free: bool,
+        hr: u32,
+        ho: u32,
+    ) -> (cleared_base: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            (cleared_base != 0)
+                <==> old(self).spec_reconcile_matches(
+                    by_tx_id,
+                    tx_id,
+                    cleared_untracked,
+                    matched_tx,
+                    is_root_free,
+                    hr,
+                    ho,
+                ),
+            cleared_base != 0 ==> (cleared_base == old(self).inst_base && !final(self).active),
+            cleared_base == 0 ==> (*final(self) == *old(self)),
+    {
+        if !self.active {
+            return 0;
+        }
+        let matched = if by_tx_id {
+            self.tx_id == tx_id
+        } else {
+            (cleared_untracked && self.tx_id == matched_tx)
+                || if is_root_free {
+                    hr != 0 && self.root == hr
+                } else {
+                    hr != 0 && ho != 0 && self.root == hr && self.ho == ho
+                }
+        };
+        if !matched {
+            return 0;
+        }
+        let base = self.inst_base;
+        *self = Self::new();
+        base
+    }
+
+    /// Returns whether the active 4 KiB pending instance block overlaps `[pa, pa + len)`.
+    pub fn overlaps_range(&self, pa: u64, len: u64) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            !self.active ==> !r,
+            len == 0 ==> !r,
+            (self.active && len > 0 && pa <= u64::MAX - len)
+                ==> (r == spec_page_overlaps(self.inst_base, pa, (pa + len) as u64)),
+    {
+        if !self.active || len == 0 {
+            return false;
+        }
+        let hi = match pa.checked_add(len) {
+            Some(v) => v,
+            None => u64::MAX,
+        };
+        page_overlaps(self.inst_base, pa, hi)
+    }
+
+    /// Unconditionally clears the pending reservation on full teardown/reset.
+    pub fn reset(&mut self)
+        ensures
+            final(self).wf(),
+            !final(self).active,
+            final(self).inst_base == 0,
+    {
+        *self = Self::new();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verus-verified VFIO_DMA_UNMAP escalation & DMA-unmap safety contract (#116 / C-1)
+// ---------------------------------------------------------------------------
+
+/// Verified escalation & IOMMU unmap decision for `vgpu_vfio_dma_unmap()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaUnmapEscDecision {
+    /// Whether this unmap requires PF-wide Bus Master Disable / PCIe stop.
+    pub need_pf_halt: bool,
+    /// Whether this unmap participates in PF-wide stop (locally triggered or sibling-active).
+    pub pf_involved: bool,
+    /// Whether Linux `dma_unmap_*` + `folio_put` is safe to execute (NEVER true on unconfirmed PF stop).
+    pub allow_dma_unmap: bool,
+    /// Whether per-entry host DMA allocations can be freed inline without PF-stop synchronization.
+    pub free_unmap_dmas: bool,
+    /// Whether active VM channels / pending inst reservations should be cleared after confirmed PF stop.
+    pub clear_vm_channels_on_pf_stop: bool,
+}
+
+/// Pure spec for `eval_dma_unmap_escalation`.
+pub open spec fn spec_eval_dma_unmap_escalation(
+    need_vm_escalate: bool,
+    doorbell_drain_ok: bool,
+    rpc_drain_ok: bool,
+    roots_freed_ok: bool,
+    hw_revoke_ok: bool,
+    need_pf_halt_in: bool,
+    pf_fatal_already: bool,
+    pf_stop_confirmed: bool,
+) -> DmaUnmapEscDecision {
+    let esc_failed = need_vm_escalate && !(doorbell_drain_ok && rpc_drain_ok && roots_freed_ok);
+    let need_pf_halt = need_pf_halt_in || esc_failed || !hw_revoke_ok;
+    let pf_involved = need_pf_halt || pf_fatal_already;
+    let allow_dma_unmap = !pf_involved || pf_stop_confirmed;
+    let free_unmap_dmas = allow_dma_unmap && !pf_involved;
+    let clear_vm_channels_on_pf_stop = pf_involved && pf_stop_confirmed;
+    DmaUnmapEscDecision {
+        need_pf_halt,
+        pf_involved,
+        allow_dma_unmap,
+        free_unmap_dmas,
+        clear_vm_channels_on_pf_stop,
+    }
+}
+
+/// Evaluates the fail-closed `VFIO_DMA_UNMAP` escalation & IOMMU unmap contract (`C-1` / `#116`).
+pub fn eval_dma_unmap_escalation(
+    need_vm_escalate: bool,
+    doorbell_drain_ok: bool,
+    rpc_drain_ok: bool,
+    roots_freed_ok: bool,
+    hw_revoke_ok: bool,
+    need_pf_halt_in: bool,
+    pf_fatal_already: bool,
+    pf_stop_confirmed: bool,
+) -> (d: DmaUnmapEscDecision)
+    ensures
+        d == spec_eval_dma_unmap_escalation(
+            need_vm_escalate,
+            doorbell_drain_ok,
+            rpc_drain_ok,
+            roots_freed_ok,
+            hw_revoke_ok,
+            need_pf_halt_in,
+            pf_fatal_already,
+            pf_stop_confirmed,
+        ),
+        (need_vm_escalate && (!doorbell_drain_ok || !rpc_drain_ok || !roots_freed_ok))
+            ==> d.need_pf_halt,
+        !hw_revoke_ok ==> d.need_pf_halt,
+        (d.pf_involved && !pf_stop_confirmed)
+            ==> (!d.allow_dma_unmap && !d.free_unmap_dmas && !d.clear_vm_channels_on_pf_stop),
+{
+    let esc_failed = need_vm_escalate && !(doorbell_drain_ok && rpc_drain_ok && roots_freed_ok);
+    let need_pf_halt = need_pf_halt_in || esc_failed || !hw_revoke_ok;
+    let pf_involved = need_pf_halt || pf_fatal_already;
+    let allow_dma_unmap = !pf_involved || pf_stop_confirmed;
+    let free_unmap_dmas = allow_dma_unmap && !pf_involved;
+    let clear_vm_channels_on_pf_stop = pf_involved && pf_stop_confirmed;
+    DmaUnmapEscDecision {
+        need_pf_halt,
+        pf_involved,
+        allow_dma_unmap,
+        free_unmap_dmas,
+        clear_vm_channels_on_pf_stop,
+    }
+}
+
+/// Proof lemma: if PF halt is required or already active and PCIe stop is NOT confirmed,
+/// `dma_unmap_*` is strictly forbidden (pages must transfer to module-lifetime quarantine).
+proof fn lemma_dma_unmap_never_unmaps_without_stop(
+    need_vm_escalate: bool,
+    doorbell_drain_ok: bool,
+    rpc_drain_ok: bool,
+    roots_freed_ok: bool,
+    hw_revoke_ok: bool,
+    need_pf_halt_in: bool,
+    pf_fatal_already: bool,
+)
+    ensures
+        ({
+            let d = spec_eval_dma_unmap_escalation(
+                need_vm_escalate,
+                doorbell_drain_ok,
+                rpc_drain_ok,
+                roots_freed_ok,
+                hw_revoke_ok,
+                need_pf_halt_in,
+                pf_fatal_already,
+                false,
+            );
+            d.pf_involved ==> (!d.allow_dma_unmap && !d.free_unmap_dmas)
+        }),
 {
 }
 

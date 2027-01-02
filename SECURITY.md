@@ -50,9 +50,9 @@ Rather than bolting filters onto a permissive passthrough layer, `open-iov-rs` i
 5. **Host-Owned Copy Engine Shadowing (`core/src/{ce_shadow,ce_precopy}.rs`, `hw/src/mdev_ce.rs`, `kmod/vgpu_rs_ce_shadow.c`):**
    - Physical-mode CE requests are shadowed onto host-owned CE channels with verified circular pushbuffer/GPE leases, strict `LAUNCH_DMA` bitfield masks, `EndSegment` hygiene, unscanned tail zeroing, virtual block-linear surface span checks, and monotonic PTE precopy validation.
    - Non-shadow guest channels force `DENY_PHYSICAL_MODE_CE` and `DENY_AUTH_LEVEL_PRIV`.
-6. **Verified Control-Plane Lifecycle & DMA-Unmap Containment (`core/src/rpc_ctrl.rs`, `kmod/mdev_vfio.c`, `kmod/mdev_rpc.c`):**
-   - `set_pd3` prep/commit/unmap lifecycle tracking (`SetPdTable`) and stateful RPC admission + untracked-alloc reconciliation (`RpcAdmissionState`) live in Verus-verified Rust (`core/src/rpc_ctrl.rs`).
-   - On `VFIO_DMA_UNMAP` escalation, BAR1 is revoked immediately (`bar1_revoked`, `unmap_mapping_range`), active doorbells (5 s) and inflight ALLOC/CONTROL/FREE/SET_PAGE_DIR RPCs (32 s) are drained under canonical lock order (`unmap_lock → chan_lock → pt_lock → pin_lock`) before tearing down root clients, escalating to session quarantine or PF stop on timeout.
+6. **Verified Control-Plane Lifecycle & DMA-Unmap Containment (`core/src/rpc_ctrl.rs`, `kmod/mdev_vfio.c`, `kmod/mdev_rpc.c`, `kmod/mdev_mmu.c`):**
+   - `set_pd3` prep/commit/unmap lifecycle tracking (`SetPdTable`), stateful RPC admission + untracked-alloc reconciliation (`RpcAdmissionState`), pending channel instance-block reservation (`PendingInstState`), and `VFIO_DMA_UNMAP` escalation/IOMMU-unmap safety (`eval_dma_unmap_escalation`) live in Verus-verified Rust (`core/src/rpc_ctrl.rs`).
+   - On `VFIO_DMA_UNMAP` escalation, BAR1 is revoked immediately (`bar1_revoked`, `unmap_mapping_range`), active doorbells (5 s) and inflight ALLOC/CONTROL/FREE/SET_PAGE_DIR RPCs (32 s) are drained under canonical lock order (`unmap_lock → chan_lock → pt_lock → pin_lock`) before tearing down root clients, escalating to session quarantine or PF stop on timeout (and strictly forbidding `dma_unmap_*` unless PF stop is confirmed).
 7. **Minimal Production Kernel Surface (`kmod/Makefile`):**
    - Shipping `vgpu_rs.ko` (`6.9 MB` on disk, **`0.72 MiB` runtime ELF** vs `39.4 MiB` in `open-iov-c`) exposes only **3 module parameters** (`bdf`, `hazard_ack`, `boot_gsp`) and **zero** fault-injection symbols, `kprobe`/`kmmio` imports, or debugfs write knobs (enforced on every build by `make elf-audit` + positive-control builds).
 8. **Hardened Elastic VRAM Coordinator (`coord/`, `vgpu-rs-coord`):**
@@ -62,17 +62,18 @@ Rather than bolting filters onto a permissive passthrough layer, `open-iov-rs` i
 
 ## 3. Verification, Fuzzing & Red-Team Evidence
 
-Every code change is gated by continuous formal verification and testing (see [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md), [`docs/HARDENING_AUDIT.md`](docs/HARDENING_AUDIT.md), and [`docs/PHASE2_VERIFICATION.md`](docs/PHASE2_VERIFICATION.md)):
+Every code change is gated by continuous formal verification and testing (see [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md), [`docs/HARDENING_AUDIT.md`](docs/HARDENING_AUDIT.md), [`docs/PHASE2_VERIFICATION.md`](docs/PHASE2_VERIFICATION.md), and [`docs/PHASE3_VERIFICATION.md`](docs/PHASE3_VERIFICATION.md)):
 
 | Layer / Activity | Scope & Current Result |
 | :--- | :--- |
-| **Verus Deductive Proofs** *(CI-enforced)* | **`880` verified, `0` errors**, `0` `assume`/`admit`/`external_body`/`#[verifier::external]` across **`19/19` live-wired modules** in `core/src/` |
-| **Kani Bounded Model Checking** *(CI-enforced)* | **`52/52` harnesses PASS** covering **`165/165` (`100%`) `TCB_SYMS`** and **`174/220` (`79.1%`)** total C ABI exports in `ffi/src/` |
-| **`panic-never` Link Gate** *(CI-enforced)* | **`165/165` `TCB_SYMS`** verified panic-free with `0` unexpected strong/weak relocations + `3/3` negative controls on `x86_64` and `aarch64` |
+| **Verus Deductive Proofs** *(CI-enforced)* | **`894` verified, `0` errors**, `0` `assume`/`admit`/`external_body`/`#[verifier::external]` across **`19/19` live-wired modules** in `core/src/` |
+| **Kani Bounded Model Checking** *(CI-enforced)* | **`54/54` harnesses PASS** covering **`175/175` (`100%`) `TCB_SYMS`** and **`184/230` (`80.0%`)** total C ABI exports in `ffi/src/` |
+| **`panic-never` Link Gate** *(CI-enforced)* | **`175/175` `TCB_SYMS`** verified panic-free with `0` unexpected strong/weak relocations + `3/3` negative controls on `x86_64` and `aarch64` |
 | **ELF & Architecture Audits** | `KCFLAGS="-Werror" W=1` across all 3 kmod variants + `make elf-audit` (`0` fault/host-video/kprobe leakage; `0` ARM64 `x18` SCS / FP / SIMD instructions in `vgpu_rs_rust.o_shipped`) |
-| **Off-Hardware Fuzzing & Adversarial Replay** *(CI-enforced, 0 bytes in kmod/coord)* | Deterministic property fuzzers & adversarial FFI replay (`redteam_adversarial`, `rpc_fuzz_props`, `mmu_ce_fuzz_props`, `coord_fuzz_props`) exercising forged roots, disallowed classes, privileged controls, PDE bit-injection, CE `EndSegment`/blocklinear bypasses, `VFIO_DMA_UNMAP` races, and coordinator JSON/CID isolation |
-| **AI-Assisted Defensive Code Reviews** | Iterative adversarial reviews via `codex exec -m gpt-6.3-astra` across Phase 1 (7 rounds) and Phase 2 (4 passes); every P0/P1/P2 finding fixed and re-verified |
-| **Live 2-VM Hostile-Guest Red-Team & Soak** | Verified on **RTX 3090 (`GA102`)** and **RTX 5090 (`GB202`)** via [`scripts/live_redteam_suite.sh`](scripts/live_redteam_suite.sh): **`44/44` hostile RM/ioctl/DMA-unmap probes blocked (`leaked=0`)**, coordinator responsive under slowloris flood, 60 s concurrent soak surviving abrupt mid-soak VM1 `SIGKILL` (`838,858` sibling rounds on 3090; `1,637,196` on 5090, `errs=0`), physical `0xDEADBEEF` VRAM scrub (`deadbeef_hits=0`), live evict/resize/resume, **`0` host MMU faults, `0` kernel warnings** |
+| **Coverage-Guided & Property Fuzzing** *(0 bytes in kmod/coord)* | Isolated `cargo-fuzz` + ASan suite (`fuzz/`, `scripts/run-fuzz.sh`, weekly `.github/workflows/fuzz.yml`): **`>22.2M` executions, `0` crashes / `0` ASan errors / `0` leaks** across `fuzz_rpc_med`, `fuzz_gmmu_mirror`, `fuzz_ce_shadow_scan`, and `fuzz_coord_wire`, plus deterministic CI property suites (`redteam_adversarial`, `rpc_fuzz_props`, `mmu_ce_fuzz_props`, `coord_fuzz_props`) |
+| **AI-Assisted Defensive Code Reviews** | Iterative adversarial reviews via `codex exec -m gpt-6.3-astra` across Phase 1 (7 rounds), Phase 2 (4 passes), and Phase 3 (3 rounds); every P0/P1/P2 finding fixed and re-verified |
+| **Live KASAN + Lockdep Sanitizer Soak** | Verified on real **RTX 5090 (`GB202`)** inside a `CONFIG_KASAN=y` + `CONFIG_KASAN_VMALLOC=y` + `CONFIG_PROVE_LOCKING=y` + `CONFIG_DEBUG_LOCKDEP=y` + `CONFIG_DEBUG_ATOMIC_SLEEP=y` Linux `7.0.14` kernel: 2-VM hostile-guest red-team (`44/44` blocked, `leaked=0`), 40 s soak + mid-soak VM1 `SIGKILL` (`387,573` VM2 rounds, `errs=0`), live `4G → 8G` evict/scrub/relocate/resume, and clean `rmmod` with **`KASAN_HITS=0`, `LOCKDEP_HITS=0`, `KERNEL_BUG_WARNS=0`, `MMU_FAULTS=0`** |
+| **Live 2-VM Hostile-Guest Red-Team & Soak** | Verified on bare-metal **RTX 3090 (`GA102`)** and **RTX 5090 (`GB202`)** via [`scripts/live_redteam_suite.sh`](scripts/live_redteam_suite.sh): **`44/44` hostile RM/ioctl/DMA-unmap probes blocked (`leaked=0`)**, coordinator responsive under slowloris flood, 60 s concurrent soak surviving abrupt mid-soak VM1 `SIGKILL` (`838,858` sibling rounds on 3090; `1,637,196` on 5090, `errs=0`), physical `0xDEADBEEF` VRAM scrub (`deadbeef_hits=0`), live evict/resize/resume, **`0` host MMU faults, `0` kernel warnings** |
 
 ---
 
@@ -96,8 +97,8 @@ We want users and reviewers to see the gaps as clearly as the defenses. These ar
 ### 4.2 Open Verification & Testing Gaps
 5. **No Independent Human Security Audit Yet:**
    - Every static review, red-team test, and hardware benchmark to date has been author-led and AI-assisted (`gpt-6.3-astra`). There has been **no independent human kernel/GPU security audit** and no third-party reproduction of the full adversarial test suite.
-6. **No Live `CONFIG_KASAN` / `CONFIG_PROVE_LOCKING` / `KCSAN` Kernel Soak Yet:**
-   - Our live RTX 3090 and RTX 5090 red-team and soak suites ran on stock Proxmox VE `7.0.14` kernels without KASAN, lockdep, or KCSAN enabled. Memory-safety bugs (UAF, OOB, slab corruption) and subtle lock-order inversions in `kmod/` C could remain latent until exercised under kernel sanitizers.
+6. **No `KCSAN` Data-Race Soak Yet (KASAN + Lockdep Completed on RTX 5090):**
+   - Phase 3 completed live 2-VM hostile-guest red-team, `SIGKILL` crash-containment soak, and evict/scrub/resize testing under `CONFIG_KASAN` + `CONFIG_KASAN_VMALLOC` + `CONFIG_PROVE_LOCKING` + `CONFIG_DEBUG_LOCKDEP` + `CONFIG_DEBUG_ATOMIC_SLEEP` on RTX 5090 (`GB202`) with `0` hits. However, `CONFIG_KCSAN` (kernel data-race sanitizer) and multi-hour multi-GPU sanitizer runs (e.g., RTX 3090 `GA102`, `GB10`) have not yet been executed.
 7. **Live Red-Team Coverage Gaps Across OSes & Architectures:**
    - Phase 2 live hostile-guest red-team + soak tests verified Linux `570.144` guests on RTX 3090 (`GA102`) and RTX 5090 (`GB202`).
    - **Windows `572.83` (WDDM)** and **DGX Spark `GB10` (`580.178.04`, `aarch64`)** have not yet been run through the Phase 2 live red-team harness (DGX Spark was compile + ELF-audited on `aarch64` while keeping its live inference cluster undisturbed; no Windows `572.83` image was staged during Phase 2).
@@ -105,8 +106,8 @@ We want users and reviewers to see the gaps as clearly as the defenses. These ar
 8. **Spec-Mirroring Policy Tables & Bounded Kani Models:**
    - Allowlists in `core/src/{allowlist,arch}.rs` prove consistency against our written tables and fail-closed defaults, not completeness against undocumented NVIDIA firmware semantics (as shown when live testing caught `0x2081` alloc on GB202 and `GR0+GRCE` runlist-0 on GA102).
    - Several Kani harnesses bound container capacities under `#[cfg(kani)]` for CBMC tractability (while Verus verifies full production capacities).
-9. **No Continuous Coverage-Guided Fuzzing Corpus Yet:**
-   - Our current Rust property fuzzers are fast, deterministic CI suites (`cargo test`) rather than long-running coverage-guided `libFuzzer`/`AFL++` campaigns over `vgpu_mdev_handle_rpc_v2`, GMMU table mirroring, CE pushbuffer scanning, and `coord` wire parsing.
+9. **Fuzzing Corpus Depth & Kernel-Side Fuzzing:**
+   - Phase 3 added coverage-guided `cargo-fuzz` + ASan targets (`fuzz/`, `>22.2M` executions, `0` crashes, scheduled weekly in CI) covering `vgpu_mdev_handle_rpc_v2`, GMMU mirroring, CE shadow scanning, and `vgpu-rs-coord` framing, but the C `kmod/` VFIO/MMIO/PRAMIN layer itself is not yet fuzzed with `syzkaller`.
 
 ---
 
@@ -114,11 +115,10 @@ We want users and reviewers to see the gaps as clearly as the defenses. These ar
 
 The highest-leverage next steps to meaningfully raise `open-iov-rs`'s security posture are:
 
-1. **Sanitizer-Enabled Kernel Soak (`CONFIG_KASAN` + `CONFIG_PROVE_LOCKING` + `KCSAN`):** Build a debug host kernel and run the 2-VM red-team, `VFIO_DMA_UNMAP` race, `SIGKILL` crash-containment, and evict/resize soak suites under KASAN and lockdep.
-2. **Independent Human Security Audit:** External review focused on the highest-risk unverified C/Rust boundary (`kmod/mdev_mmu.c`, `kmod/mdev_rpc.c`, `kmod/mdev_vfio.c`, `kmod/mdev_ce.c`, `hw/src/{mdev_mmu,mdev_rpc,mdev_ce}.rs`).
-3. **Continue Shrinking Unverified C in `kmod/`:** Follow the `ReleaseMachine` / `ChanSubmitFsm` / `RpcAdmissionState` / `SetPdTable` pattern to migrate remaining channel-lifecycle, BAR1/VAS sync, and teardown decision logic into Verus-verified Rust.
-4. **Long-Running Coverage-Guided Fuzzing:** Add `cargo-fuzz` targets for RPC decoding/mediation, GMMU v2/v3 table walks, CE shadow scanning, and `vgpu-rs-coord` framing.
-5. **Expand Live Red-Team Matrix:** Run live adversarial + soak suites on Windows `572.83` WDDM, DGX Spark `GB10` (`580.178.04`), Turing (`TU10x`), and Ada (`AD10x`).
+1. **Independent Human Security Audit (#119):** External review focused on the highest-risk unverified C/Rust boundary (`kmod/mdev_mmu.c`, `kmod/mdev_rpc.c`, `kmod/mdev_vfio.c`, `kmod/mdev_ce.c`, `hw/src/{mdev_mmu,mdev_rpc,mdev_ce}.rs`).
+2. **Expand Live Red-Team Matrix (#118):** Run live adversarial + soak suites on Windows `572.83` WDDM, DGX Spark `GB10` (`580.178.04`), Turing (`TU10x`), and Ada (`AD10x`).
+3. **Continue Shrinking Unverified C in `kmod/`:** Follow the `ReleaseMachine` / `ChanSubmitFsm` / `RpcAdmissionState` / `SetPdTable` / `PendingInstState` / `DmaUnmapEscDecision` pattern to migrate remaining channel-lifecycle and BAR1/VAS sync decision logic into Verus-verified Rust.
+4. **Extend Sanitizer & Fuzz Coverage:** Run `CONFIG_KCSAN` data-race soaks, multi-hour KASAN/lockdep runs across `GA102`/`GB10`, and `syzkaller` coverage over VFIO-mdev ioctls.
 
 ---
 
