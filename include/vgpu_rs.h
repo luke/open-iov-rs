@@ -1191,7 +1191,7 @@ struct vgpu_rpc_med_ops {
     uint32_t (*free_check_emul_golden)(void *ctx, uint32_t hr, uint32_t ho);
     void     (*free_commit)(void *ctx, uint32_t hr, uint32_t hp, uint32_t ho, uint32_t host_hr);
     int32_t  (*set_pd_prepare_and_mirror)(void *ctx, uint32_t hc, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, int32_t *out_slot, uint64_t *out_mirror_dma);
-    void     (*set_pd_commit)(void *ctx, int32_t slot_idx, uint32_t hc, uint32_t hd, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, uint64_t mirror_dma);
+    int32_t  (*set_pd_commit)(void *ctx, int32_t slot_idx, uint32_t hc, uint32_t hd, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, uint64_t mirror_dma);
     void     (*unset_pd_commit)(void *ctx, uint32_t hc, uint32_t hvas);
     int32_t  (*alloc_chan_prep_shadow)(void *ctx, uint32_t guest_gp_entries, uint64_t guest_inst_base, uint32_t guest_inst_is_sys, uint64_t guest_mthdbuf_sz, struct vgpu_chan_shadow_prep *out_prep);
     void     (*alloc_chan_abort_shadow)(void *ctx, uint64_t shadow_hdl, uint32_t definitely_rejected);

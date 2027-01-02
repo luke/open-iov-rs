@@ -366,6 +366,8 @@ pub trait RpcMedOps {
     ) -> Option<(i32, u64)>;
 
     /// Commit `set_pd3` slot after GSP accepts `SET_PAGE_DIR`.
+    /// Returns `false` if commit was suppressed (e.g. quarantine or concurrent unmap of
+    /// the prepared SYS PD root), in which case the mediator fails the reply closed.
     fn set_pd_commit(
         &mut self,
         slot_idx: i32,
@@ -375,7 +377,7 @@ pub trait RpcMedOps {
         gpa: u64,
         pdb_sys: bool,
         mirror_dma: u64,
-    );
+    ) -> bool;
 
     /// Retire matching `set_pd3` entries after GSP accepts `UNSET_PAGE_DIR` (`fn = 79`).
     fn unset_pd_commit(&mut self, hc: u32, hvas: u32);
@@ -2658,8 +2660,8 @@ fn handle_rm_control<O: RpcMedOps>(
         let _ = wr_u32(rsp_slice, 4, ho);
     }
     if cmd == 0x0080_1813 && saved_spd_slot >= 0 {
-        if ctrl_ok {
-            ops.set_pd_commit(
+        if ctrl_ok
+            && !ops.set_pd_commit(
                 saved_spd_slot,
                 hc,
                 ho,
@@ -2667,7 +2669,12 @@ fn handle_rm_control<O: RpcMedOps>(
                 saved_spd_gpa,
                 saved_spd_sys,
                 saved_spd_mirror,
-            );
+            )
+        {
+            if rsp_slice.len() >= 16 {
+                let _ = wr_u32(rsp_slice, 12, NV_ERR_GENERIC);
+            }
+            rpc_res = NV_ERR_GENERIC;
         }
         if rsp_slice.len() >= ctrl_hdr.saturating_add(32) {
             let _ = wr_u64(rsp_slice, ctrl_hdr, saved_spd_gpa);
@@ -3053,12 +3060,13 @@ fn handle_set_page_dir<O: RpcMedOps>(
         let _ = wr_u32(tx_slice, 44, 0);
     }
 
-    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_SET_PAGE_DIR, tx_slice, rsp) else {
+    let Some((mut rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_SET_PAGE_DIR, tx_slice, rsp)
+    else {
         ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
-    if rpc_res == 0 {
-        ops.set_pd_commit(slot_idx, hc, hd, hvas, gpa, pdb_sys, mirror_dma);
+    if rpc_res == 0 && !ops.set_pd_commit(slot_idx, hc, hd, hvas, gpa, pdb_sys, mirror_dma) {
+        rpc_res = NV_ERR_GENERIC;
     }
     let rsp_len = rsp_len_raw.min(rsp.len());
     if let Some(rsp_slice) = rsp.get_mut(..rsp_len) {
@@ -3368,7 +3376,8 @@ mod tests {
             _gpa: u64,
             _pdb_sys: bool,
             _mirror_dma: u64,
-        ) {
+        ) -> bool {
+            true
         }
         fn unset_pd_commit(&mut self, _hc: u32, _hvas: u32) {}
     }
@@ -3576,7 +3585,8 @@ mod tests {
             _gpa: u64,
             _pdb_sys: bool,
             _mirror_dma: u64,
-        ) {
+        ) -> bool {
+            true
         }
         fn unset_pd_commit(&mut self, _hc: u32, _hvas: u32) {}
     }
@@ -3806,7 +3816,8 @@ mod tests {
                     _g: u64,
                     _s: bool,
                     _d: u64,
-                ) {
+                ) -> bool {
+                    true
                 }
                 fn unset_pd_commit(&mut self, _hc: u32, _hv: u32) {}
             }
@@ -3976,7 +3987,7 @@ mod tests {
                 fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
                 fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
                 fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
                 fn unset_pd_commit(&mut self, _: u32, _: u32) {}
             }
             let mut ch_tx = [0u8; 512];
@@ -4201,7 +4212,7 @@ mod tests {
             fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
             fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
             fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
             fn unset_pd_commit(&mut self, _: u32, _: u32) {}
         }
 
@@ -4535,7 +4546,7 @@ mod tests {
                 fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
                 fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
                 fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
                 fn unset_pd_commit(&mut self, _: u32, _: u32) {}
             }
 
@@ -4658,7 +4669,7 @@ mod tests {
             fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
             fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
             fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
             fn unset_pd_commit(&mut self, _: u32, _: u32) {}
         }
 
@@ -4876,7 +4887,7 @@ mod tests {
             fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
             fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
             fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
             fn unset_pd_commit(&mut self, _: u32, _: u32) {}
         }
 
@@ -5029,7 +5040,7 @@ mod tests {
                 fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
                 fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
                 fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
-                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
                 fn unset_pd_commit(&mut self, _: u32, _: u32) {}
             }
 
@@ -5229,7 +5240,7 @@ mod tests {
             fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> {
                 None
             }
-            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) -> bool { true }
             fn unset_pd_commit(&mut self, _: u32, _: u32) {}
         }
 
@@ -5509,7 +5520,7 @@ mod tests {
             fn set_pd_prepare_and_mirror(&mut self, _hc: u32, _hvas: u32, _gpa: u64, _sys: bool) -> Option<(i32, u64)> {
                 None
             }
-            fn set_pd_commit(&mut self, _s: i32, _hc: u32, _hd: u32, _hvas: u32, _gpa: u64, _sys: bool, _dma: u64) {}
+            fn set_pd_commit(&mut self, _s: i32, _hc: u32, _hd: u32, _hvas: u32, _gpa: u64, _sys: bool, _dma: u64) -> bool { true }
             fn unset_pd_commit(&mut self, _hc: u32, _hvas: u32) {}
         }
 

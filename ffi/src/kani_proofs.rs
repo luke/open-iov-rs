@@ -2007,6 +2007,18 @@ unsafe extern "C" fn kani_rpc_set_pd_commit(
     _gpa: u64,
     _sys: u32,
     _dma: u64,
+) -> i32 {
+    if kani::any() { 0 } else { -5 }
+}
+
+unsafe extern "C" fn kani_rpc_pre_protect_inst(_ctx: *mut c_void, _inst_base: u64) -> u32 {
+    1
+}
+
+unsafe extern "C" fn kani_rpc_rollback_inst(
+    _ctx: *mut c_void,
+    _inst_base: u64,
+    _definitely_rejected: u32,
 ) {
 }
 
@@ -2057,8 +2069,8 @@ fn prove_mdev_handle_rpc_v2_abi_and_fail_closed() {
         alloc_tsg_has_slot: None,
         alloc_host_inst: None,
         remap_root_client_in: Some(kani_rpc_remap),
-        alloc_chan_pre_protect_inst: None,
-        alloc_chan_rollback_inst: None,
+        alloc_chan_pre_protect_inst: Some(kani_rpc_pre_protect_inst),
+        alloc_chan_rollback_inst: Some(kani_rpc_rollback_inst),
     };
     let mut cfg = VgpuRpcVmCfgC {
         vm_id: 1,
@@ -2109,6 +2121,26 @@ fn prove_mdev_handle_rpc_v2_abi_and_fail_closed() {
             VGPU_ERR_INVAL
         );
         ops.post_reply = Some(kani_rpc_post_reply);
+
+        // P2-3b: Both mismatched pre_protect/rollback callback directions fail closed.
+        ops.alloc_chan_rollback_inst = None;
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                &cfg, &ops, None, insts.as_mut_ptr(), 256, 999, 1,
+                req.as_ptr(), req.len(), tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_ERR_INVAL
+        );
+        ops.alloc_chan_pre_protect_inst = None;
+        ops.alloc_chan_rollback_inst = Some(kani_rpc_rollback_inst);
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                &cfg, &ops, None, insts.as_mut_ptr(), 256, 999, 1,
+                req.as_ptr(), req.len(), tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_ERR_INVAL
+        );
+        ops.alloc_chan_pre_protect_inst = Some(kani_rpc_pre_protect_inst);
 
         cfg.profile_id = VGPU_CHIP_PROFILE_NONE;
         assert_eq!(

@@ -336,8 +336,10 @@ struct vgpu_rs_mdev {
 	bool rpc_free_inflight;    /* pin_lock-protected: active RPC_FN_FREE (wakes alloc_wq) */
 	bool rpc_pd_inflight;      /* pin_lock-protected: active SET/UNSET_PAGE_DIR (wakes alloc_wq) */
 	bool rpc_pd_prep_valid;    /* chan_lock-protected: true iff set_pd_prep succeeded for current RPC */
-	u64 rpc_pd_prep_dma_gen;   /* chan_lock-protected: dma_unmap_gen captured at set_pd_prep */
 	u32 rpc_pd_prep_slot;      /* chan_lock-protected: prepared set_pd3 slot when valid */
+	u64 rpc_pd_prep_gpa;       /* chan_lock-protected: prepared PD root GPA when valid */
+	bool rpc_pd_prep_is_sys;   /* chan_lock-protected: true iff prepared PD root is SYS */
+	bool rpc_pd_prep_unmapped; /* chan_lock-protected: set if dma_unmap overlapped rpc_pd_prep_gpa */
 	u64 unmap_inval_lo;        /* pin_lock-protected: active VFIO unmap invalidation window (Astra R8 #10) */
 	u64 unmap_inval_hi;
 	u64 unmap_raw_lo;          /* pin_lock-protected: raw VFIO unmap [iova, end) before run_rb widening */

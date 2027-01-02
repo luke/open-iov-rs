@@ -213,7 +213,7 @@ pub type VgpuRpcSetPdCommitFn = unsafe extern "C" fn(
     gpa: u64,
     pdb_sys: u32,
     mirror_dma: u64,
-);
+) -> i32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -719,7 +719,7 @@ impl RpcMedOps for CRpcOps {
         gpa: u64,
         pdb_sys: bool,
         mirror_dma: u64,
-    ) {
+    ) -> bool {
         // SAFETY: Valid C callback.
         unsafe {
             (self.set_pd_commit)(
@@ -731,7 +731,7 @@ impl RpcMedOps for CRpcOps {
                 gpa,
                 u32::from(pdb_sys),
                 mirror_dma,
-            );
+            ) == 0
         }
     }
     fn unset_pd_commit(&mut self, hc: u32, hvas: u32) {

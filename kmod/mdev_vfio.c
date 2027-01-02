@@ -4141,6 +4141,9 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			    mdev_page_range_overlaps(m->set_pd3[ci].gpa, 0x1000ULL, rel_lo, rel_hi))
 				m->set_pd3[ci].active = false;
 		}
+		if (m->rpc_pd_prep_valid && m->rpc_pd_prep_is_sys &&
+		    mdev_page_range_overlaps(m->rpc_pd_prep_gpa, 0x1000ULL, rel_lo, rel_hi))
+			m->rpc_pd_prep_unmapped = true;
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			struct vgpu_guest_chan *ch = &m->chans[ci];
 			unsigned long pflags;

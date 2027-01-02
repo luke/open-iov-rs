@@ -2959,7 +2959,6 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 {
 	struct vgpu_rs_mdev *m = vctx;
 	u64 mirror_dma = 0;
-	u64 prep_gen;
 	u32 vid_cnt = 0, sys_cnt = 0, i;
 	s32 slot_idx = -1;
 
@@ -2968,10 +2967,10 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 	    READ_ONCE(m->parent->pf_fatal_reset) ||
 	    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE)) {
 		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_unlock(&m->chan_lock);
 		return -EIO;
 	}
-	prep_gen = READ_ONCE(m->dma_unmap_gen);
 	for (i = 0; i < ARRAY_SIZE(m->set_pd3); i++) {
 		if (m->set_pd3[i].active && m->set_pd3[i].hc == hc &&
 		    m->set_pd3[i].hvas == hvas) {
@@ -2983,6 +2982,7 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 	}
 	if (slot_idx < 0) {
 		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_unlock(&m->chan_lock);
 		pr_warn("vgpu_rs[vm%u]: set_pd3 table full — rejecting SET_PAGE_DIR\n", m->vm_id);
 		return -ENOSPC;
@@ -2992,6 +2992,7 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 		if (m->pt_any_changed)
 			m->mmu_flush_pending = true;
 		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_unlock(&m->chan_lock);
 		pr_warn("vgpu_rs[vm%u]: SET_PAGE_DIR mirror failed gpa=0x%llx sys=%u\n",
 			m->vm_id, gpa, pdb_sys);
@@ -3002,6 +3003,7 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 			m->mmu_flush_pending = true;
 			m->teardown_quarantined = true;
 			m->rpc_pd_prep_valid = false;
+			m->rpc_pd_prep_unmapped = false;
 			mutex_unlock(&m->chan_lock);
 			pr_err("vgpu_rs[vm%u]: SET_PAGE_DIR MMU flush failed — rejecting publication\n",
 			       m->vm_id);
@@ -3009,8 +3011,10 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 		}
 		m->mmu_flush_pending = false;
 	}
-	m->rpc_pd_prep_dma_gen = prep_gen;
 	m->rpc_pd_prep_slot = (u32)slot_idx;
+	m->rpc_pd_prep_gpa = gpa;
+	m->rpc_pd_prep_is_sys = (pdb_sys != 0u);
+	m->rpc_pd_prep_unmapped = false;
 	m->rpc_pd_prep_valid = true;
 	mutex_unlock(&m->chan_lock);
 	*out_slot = slot_idx;
@@ -3018,36 +3022,105 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 	return 0;
 }
 
-static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc, uint32_t hd,
-				      uint32_t hvas, uint64_t gpa, uint32_t pdb_sys,
-				      uint64_t mirror_dma)
+static int32_t mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc, uint32_t hd,
+					 uint32_t hvas, uint64_t gpa, uint32_t pdb_sys,
+					 uint64_t mirror_dma)
 {
 	struct vgpu_rs_mdev *m = vctx;
 	u32 ci;
 
 	if (slot_idx < 0 || (u32)slot_idx >= ARRAY_SIZE(m->set_pd3))
-		return;
+		return -EINVAL;
 	mutex_lock(&m->chan_lock);
-	/* P1-5c: Never repopulate set_pd3 after quarantine/escalation closes admission,
-	 * or commit a SYS page directory across a concurrent dma_unmap generation bump. */
+	/* P1-5c: Never repopulate set_pd3 after quarantine/escalation closes admission. */
 	if (m->teardown_quarantined ||
 	    READ_ONCE(m->parent->pf_fatal_reset) ||
 	    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE) ||
 	    !m->rpc_pd_prep_valid ||
 	    m->rpc_pd_prep_slot != (u32)slot_idx) {
 		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_unlock(&m->chan_lock);
-		return;
+		return -EIO;
 	}
-	if (pdb_sys != 0u && READ_ONCE(m->dma_unmap_gen) != m->rpc_pd_prep_dma_gen) {
+	/* If a concurrent VFIO dma_unmap overlapped the prepared SYS PD root page itself
+	 * while SET_PAGE_DIR was in flight, its host mirror root page was already zeroed
+	 * and MMU-flushed. Clear set_pd3 + matching channel PDBs, revert firmware with
+	 * synchronous host UNSET_PAGE_DIR (quarantining if UNSET fails), and return error
+	 * so the guest never sees NV_OK. Unrelated dma_unmaps already scrubbed any
+	 * overlapping child PTEs in m->pt_list + flushed the physical MMU under chan_lock
+	 * and may commit consistently. */
+	if (pdb_sys != 0u && m->rpc_pd_prep_unmapped) {
+		u32 host_hc, host_hd;
+		bool unset_ok = false;
+		bool ramin_ok = true;
+
 		m->set_pd3[slot_idx].active = false;
 		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
+		for (ci = 0; ci < m->chan_hi_water; ci++) {
+			struct vgpu_guest_chan *ch = &m->chans[ci];
+			unsigned long pflags;
+
+			if (!ch->active || ch->hc != hc || ch->h_vaspace != hvas)
+				continue;
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			ch->guest_pdb_valid = false;
+			ch->mirror_installed = false;
+			ch->inst_verify_gen++;
+			ch->pdb_unset = true;
+			memset(ch->guest_pdb, 0, sizeof(ch->guest_pdb));
+			ch->mirror_pd3_dma = 0;
+			ch->pdb_epoch++;
+			ch->pd3_cache_gen = 0;
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			if (ch->shadow && ch->shadow->hw_inst_cpu) {
+				mdev_ramin_mem_invalidate_pdbs(ch->shadow->hw_inst_cpu,
+							       PAGE_SIZE, true);
+			} else if (ch->hw_inst_cpu &&
+				   ch->hw_inst_sz >= VGPU_RAMIN_PDB_OFF + VGPU_RAMIN_PDB_SIZE) {
+				mdev_ramin_mem_invalidate_pdbs(ch->hw_inst_cpu,
+							       ch->hw_inst_sz, true);
+			} else if (!ch->inst_is_sys && ch->inst_base && m->parent) {
+				if (mdev_ramin_vram_update_pdbs(m, ch->inst_base, NULL, true) != 0)
+					ramin_ok = false;
+			}
+		}
+		atomic_inc(&m->va_tlb_gen);
 		mutex_unlock(&m->chan_lock);
-		pr_warn_ratelimited("vgpu_rs[vm%u]: stale SYS SET_PAGE_DIR commit suppressed (dma_unmap_gen changed)\n",
-				    m->vm_id);
-		return;
+
+		host_hc = mdev_remap_root_client_in(m, hc);
+		host_hd = mdev_remap_handle_in(m, hd);
+		if (host_hc && host_hd && m->parent) {
+			u8 unset_req[16];
+			u8 unset_rsp[32];
+			u32 unset_res = 0x1fu;
+			size_t unset_rlen = sizeof(unset_rsp);
+
+			put_unaligned_le32(host_hc, unset_req + 0u);
+			put_unaligned_le32(host_hd, unset_req + 4u);
+			put_unaligned_le32(hvas, unset_req + 8u);
+			put_unaligned_le32(0u, unset_req + 12u);
+			if (vgpu_rs_host_raw_rpc(m->parent, RPC_FN_UNSET_PAGE_DIR,
+						 unset_req, sizeof(unset_req),
+						 &unset_res, unset_rsp, sizeof(unset_rsp),
+						 &unset_rlen) == 0 &&
+			    unset_res == 0u)
+				unset_ok = true;
+		}
+		if (!unset_ok || !ramin_ok) {
+			mutex_lock(&m->chan_lock);
+			if (m->rel_fsm)
+				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+			m->teardown_quarantined = true;
+			mutex_unlock(&m->chan_lock);
+		}
+		pr_warn_ratelimited("vgpu_rs[vm%u]: stale SYS SET_PAGE_DIR commit rejected (root unmapped, unset_ok=%d ramin_ok=%d)\n",
+				    m->vm_id, unset_ok ? 1 : 0, ramin_ok ? 1 : 0);
+		return -EIO;
 	}
 	m->rpc_pd_prep_valid = false;
+	m->rpc_pd_prep_unmapped = false;
 	m->set_pd3[slot_idx].hc = hc;
 	m->set_pd3[slot_idx].hd = hd;
 	m->set_pd3[slot_idx].hvas = hvas;
@@ -3094,6 +3167,7 @@ static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc,
 	atomic_inc(&m->va_tlb_gen);
 	atomic_set(&m->pt_vram_dirty, 1);
 	mutex_unlock(&m->chan_lock);
+	return 0;
 }
 
 static void mdev_rpc_unset_pd_commit_cb(void *vctx, uint32_t hc, uint32_t hvas)
@@ -3353,6 +3427,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			return;
 		}
 		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_lock(&m->pin_lock);
 		m->rpc_pd_inflight = true;
 		mutex_unlock(&m->pin_lock);
@@ -3496,6 +3571,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 				}
 			}
 		}
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_lock(&m->pin_lock);
 		m->rpc_alloc_tx_id++;
 		m->rpc_ctrl_bounce_tx_id = m->rpc_alloc_tx_id;
@@ -3527,6 +3604,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	if (track_pd) {
 		mutex_lock(&m->chan_lock);
 		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_lock(&m->pin_lock);
 		m->rpc_pd_inflight = false;
 		mutex_unlock(&m->pin_lock);
@@ -3857,6 +3935,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			if (!bounce_rb && !bounce_ambig)
 				m->rpc_ctrl_bounce_inflight = false;
 		}
+		m->rpc_pd_prep_valid = false;
+		m->rpc_pd_prep_unmapped = false;
 		mutex_unlock(&m->pin_lock);
 		mutex_unlock(&m->chan_lock);
 		if (bounce_tx_id && (bounce_rb || bounce_ambig)) {

@@ -625,45 +625,30 @@ fn ensure_private_dir(parent: &Path) -> Result<(), CoordError> {
     if parent.as_os_str().is_empty() {
         return Ok(());
     }
-    let mut to_sync = Vec::new();
-    if parent.exists() {
-        // P2-9: Sync directory and its parent on retries too so a prior failed
-        // parent sync cannot be skipped once creation has succeeded.
-        to_sync.push(parent.to_path_buf());
-        if let Some(anc) = parent.parent() {
-            to_sync.push(if anc.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                anc.to_path_buf()
-            });
-        }
-    } else {
-        let mut cur = Some(parent);
-        while let Some(p) = cur {
-            if p.as_os_str().is_empty() || p.exists() {
-                break;
-            }
-            to_sync.push(p.to_path_buf());
-            if let Some(anc) = p.parent() {
-                to_sync.push(if anc.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    anc.to_path_buf()
-                });
-            }
-            cur = p.parent();
-        }
+    if !parent.exists() {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(parent)
             .map_err(|e| CoordError::new("EIO", e.to_string()))?;
     }
+    // P2-9: Sync `parent` and all ancestors (excluding `/` which may be read-only in
+    // some container roots) on cold start or retry after an earlier partial sync failure.
     let mut seen = BTreeSet::new();
-    for anc in to_sync {
-        if seen.insert(anc.clone()) {
-            sync_dir_path(&anc)?;
+    let mut cur = Some(parent);
+    while let Some(p) = cur {
+        let sync_target = if p.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            p.to_path_buf()
+        };
+        if sync_target != Path::new("/") && seen.insert(sync_target.clone()) {
+            sync_dir_path(&sync_target)?;
         }
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        cur = p.parent();
     }
     Ok(())
 }
@@ -1181,6 +1166,15 @@ impl<B: MdevBackend> Coordinator<B> {
         }
         let resume_res = self.try_resume_preempted_unlocked();
         if let Some(e) = comp_err {
+            if let Err(re) = resume_res {
+                return Err(CoordError::new(
+                    e.code,
+                    format!(
+                        "{}; waiter resume also failed: {}: {}",
+                        e.message, re.code, re.message
+                    ),
+                ));
+            }
             return Err(e);
         }
         resume_res.map(|_| ())

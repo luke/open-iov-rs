@@ -1294,7 +1294,7 @@ fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
         extern "C" fn rpc_pair_b(_: *mut c_void, _: u32, _: u32) -> u32 { 0 }
         extern "C" fn rpc_pair_v(_: *mut c_void, _: u32, _: u32) {}
         extern "C" fn rpc_pd_p(_: *mut c_void, _: u32, _: u32, _: u64, _: u32, _: *mut i32, _: *mut u64) -> i32 { -5 }
-        extern "C" fn rpc_pd_c(_: *mut c_void, _: i32, _: u32, _: u32, _: u32, _: u64, _: u32, _: u64) {}
+        extern "C" fn rpc_pd_c(_: *mut c_void, _: i32, _: u32, _: u32, _: u32, _: u64, _: u32, _: u64) -> i32 { 0 }
 
         let rpc_cfg = VgpuRpcVmCfgC {
             vm_id: 1,
@@ -1856,4 +1856,557 @@ fn guest_bar0_set_ucode_fuses_validates_pri_errors_and_persists_reset() {
             VGPU_OK
         );
     }
+}
+
+#[test]
+fn ffi_chan_alloc_pre_protect_rollback_lifecycle() {
+    #[derive(Default)]
+    struct LifecycleMock {
+        pre_protect_ok: u32,
+        pre_protect_calls: u32,
+        pre_protect_base: u64,
+        raw_rc: i32,
+        raw_res: u32,
+        raw_inner_status: u32,
+        raw_rlen: usize,
+        raw_calls: u32,
+        rollback_calls: u32,
+        rollback_base: u64,
+        rollback_def_rej: Option<u32>,
+        commit_calls: u32,
+        commit_inst_base: u64,
+        reply_calls: u32,
+        last_reply_res: u32,
+    }
+
+    impl LifecycleMock {
+        fn reset(&mut self) {
+            self.pre_protect_calls = 0;
+            self.pre_protect_base = 0;
+            self.raw_calls = 0;
+            self.rollback_calls = 0;
+            self.rollback_base = 0;
+            self.rollback_def_rej = None;
+            self.commit_calls = 0;
+            self.commit_inst_base = 0;
+            self.reply_calls = 0;
+            self.last_reply_res = 0;
+        }
+    }
+
+    unsafe extern "C" fn cb_post(
+        ctx: *mut c_void,
+        _: u32,
+        res: u32,
+        _: u32,
+        _: *const u8,
+        _: usize,
+    ) {
+        let m = unsafe { &mut *ctx.cast::<LifecycleMock>() };
+        m.reply_calls = m.reply_calls.saturating_add(1);
+        m.last_reply_res = res;
+    }
+    unsafe extern "C" fn cb_raw(
+        ctx: *mut c_void,
+        _: u32,
+        _: *const u8,
+        _: usize,
+        rsp: *mut u8,
+        rsp_cap: usize,
+        out_res: *mut u32,
+        out_rlen: *mut usize,
+    ) -> i32 {
+        let m = unsafe { &mut *ctx.cast::<LifecycleMock>() };
+        m.raw_calls = m.raw_calls.saturating_add(1);
+        if m.raw_rc != 0 {
+            return m.raw_rc;
+        }
+        let n = m.raw_rlen.min(rsp_cap);
+        unsafe {
+            ptr::write_bytes(rsp, 0, n);
+            if n >= 20 {
+                let s = core::slice::from_raw_parts_mut(rsp, n);
+                s[16..20].copy_from_slice(&m.raw_inner_status.to_le_bytes());
+            }
+            *out_res = m.raw_res;
+            *out_rlen = n;
+        }
+        0
+    }
+    extern "C" fn cb_snap(_: *mut c_void, _: *mut u8, _: usize, _: *mut usize) -> i32 { -5 }
+    extern "C" fn cb_remap(_: *mut c_void, h: u32) -> u32 { h }
+    extern "C" fn cb_zero(_: *mut c_void, _: u32) -> u32 { 0 }
+    extern "C" fn cb_pin(_: *mut c_void, _: u64, _: *mut u64) -> i32 { -5 }
+    extern "C" fn cb_pin_c(_: *mut c_void, _: u64, _: u64, _: *mut u64) -> i32 { -5 }
+    extern "C" fn cb_insts(_: *mut c_void, _: *mut u64, _: u32) -> u32 { 0 }
+    extern "C" fn cb_bar(_: *mut c_void, _: u32, _: u64, _: u64) {}
+    extern "C" fn cb_bool1(_: *mut c_void) -> u32 { 1 }
+    extern "C" fn cb_void0(_: *mut c_void) {}
+    extern "C" fn cb_root_c(_: *mut c_void, _: u32, _: u32, _: u32) -> u32 { 1 }
+    unsafe extern "C" fn cb_chan_c(ctx: *mut c_void, info: *const vgpu_ffi::VgpuChanAllocCommitC) {
+        let m = unsafe { &mut *ctx.cast::<LifecycleMock>() };
+        m.commit_calls = m.commit_calls.saturating_add(1);
+        m.commit_inst_base = unsafe { (*info).inst_base };
+    }
+    extern "C" fn cb_quad(_: *mut c_void, _: u32, _: u32, _: u32, _: u32) {}
+    extern "C" fn cb_eng_pre(_: *mut c_void, _: u32, _: u32, _: u32, _: u32) -> u32 { 0 }
+    extern "C" fn cb_sgl_fin(_: *mut c_void, _: u32, _: u32, _: u32) {}
+    extern "C" fn cb_vas(_: *mut c_void, _: u64, _: *mut vgpu_ffi::VgpuVasReserveLevelC, _: u32) -> u32 { 0 }
+    extern "C" fn cb_gtry(_: *mut c_void, _: u32, _: *const vgpu_ffi::VgpuPromoteEntryMetaC, _: u32) -> u32 { 0 }
+    extern "C" fn cb_grec(_: *mut c_void, _: u16, _: u32, _: u64, _: u64, _: u64, _: *mut u64) -> i32 { -5 }
+    extern "C" fn cb_void1(_: *mut c_void, _: u32) {}
+    extern "C" fn cb_bind(_: *mut c_void, _: u32, _: u32, _: u32, _: *mut u32) -> u32 { 0 }
+    extern "C" fn cb_pair_b(_: *mut c_void, _: u32, _: u32) -> u32 { 0 }
+    extern "C" fn cb_pair_v(_: *mut c_void, _: u32, _: u32) {}
+    extern "C" fn cb_pd_p(_: *mut c_void, _: u32, _: u32, _: u64, _: u32, _: *mut i32, _: *mut u64) -> i32 { -5 }
+    extern "C" fn cb_pd_c(_: *mut c_void, _: i32, _: u32, _: u32, _: u32, _: u64, _: u32, _: u64) -> i32 { 0 }
+    unsafe extern "C" fn cb_pre_prot(ctx: *mut c_void, inst_base: u64) -> u32 {
+        let m = unsafe { &mut *ctx.cast::<LifecycleMock>() };
+        m.pre_protect_calls = m.pre_protect_calls.saturating_add(1);
+        m.pre_protect_base = inst_base;
+        m.pre_protect_ok
+    }
+    unsafe extern "C" fn cb_rollback(ctx: *mut c_void, inst_base: u64, definitely_rejected: u32) {
+        let m = unsafe { &mut *ctx.cast::<LifecycleMock>() };
+        m.rollback_calls = m.rollback_calls.saturating_add(1);
+        m.rollback_base = inst_base;
+        m.rollback_def_rej = Some(definitely_rejected);
+    }
+
+    let mut mock = LifecycleMock {
+        pre_protect_ok: 1,
+        ..LifecycleMock::default()
+    };
+    let cfg = VgpuRpcVmCfgC {
+        vm_id: 1,
+        handle_prefix: 0xc1a1_0000,
+        slice_base: 0x1000_0000,
+        slice_size: 0x0800_0000,
+        guest_bar1_bytes: 0x1000_0000,
+        rusd_dma: 0,
+        has_rusd: 0,
+        profile_id: VGPU_CHIP_PROFILE_GA102_RTX3090,
+        gb10b_carveout_seen: 0,
+        reserved: 0,
+    };
+    let ops = VgpuRpcMedOpsC {
+        ctx: (&raw mut mock).cast::<c_void>(),
+        post_reply: Some(cb_post),
+        host_raw_rpc: Some(cb_raw),
+        copy_static_info_snapshot: Some(cb_snap),
+        remap_handle_in: Some(cb_remap),
+        is_internal_handle: Some(cb_zero),
+        pin_gpa: Some(cb_pin),
+        pin_contig_or_dma: Some(cb_pin_c),
+        snapshot_insts: Some(cb_insts),
+        on_update_bar_pde: Some(cb_bar),
+        on_unload_guest: Some(cb_bool1),
+        alloc_root_has_slot: Some(cb_bool1),
+        alloc_root_commit: Some(cb_root_c),
+        alloc_chan_has_slot: Some(cb_bool1),
+        alloc_chan_commit: Some(cb_chan_c),
+        alloc_tsg_commit: Some(cb_quad),
+        alloc_engine_pre: Some(cb_eng_pre),
+        alloc_engine_post: Some(cb_quad),
+        ctrl_singleton_acquire: Some(cb_zero),
+        ctrl_singleton_finish: Some(cb_sgl_fin),
+        ctrl_vas_copy_reserved_pdes: Some(cb_vas),
+        ctrl_golden_promote_try: Some(cb_gtry),
+        ctrl_golden_promote_record: Some(cb_grec),
+        ctrl_golden_promote_abort: Some(cb_void1),
+        ctrl_sync_vas: Some(cb_void1),
+        ctrl_query_unbound_tokens: Some(cb_void0),
+        ctrl_bind_work_token: Some(cb_bind),
+        free_check_emul_golden: Some(cb_pair_b),
+        free_commit: Some(cb_quad),
+        set_pd_prepare_and_mirror: Some(cb_pd_p),
+        set_pd_commit: Some(cb_pd_c),
+        unset_pd_commit: Some(cb_pair_v),
+        alloc_chan_prep_shadow: None,
+        alloc_chan_abort_shadow: None,
+        is_shadowed_chan: None,
+        lookup_tsg_eng_type: None,
+        alloc_tsg_has_slot: None,
+        alloc_host_inst: None,
+        remap_root_client_in: Some(cb_remap),
+        alloc_chan_pre_protect_inst: Some(cb_pre_prot),
+        alloc_chan_rollback_inst: Some(cb_rollback),
+    };
+
+    // Build a valid GA102 channel GSP_RM_ALLOC (0xc56f) with 4 KiB-aligned FBMEM instanceMem at 0x2000.
+    let mut req = [0u8; 32 + 296];
+    req[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    req[4..8].copy_from_slice(&0x0080_0001u32.to_le_bytes());
+    req[8..12].copy_from_slice(&0x2222_0002u32.to_le_bytes());
+    req[12..16].copy_from_slice(&0xc56fu32.to_le_bytes());
+    req[32 + 144..32 + 152].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[32 + 152..32 + 160].copy_from_slice(&0x1000u64.to_le_bytes());
+    req[32 + 160..32 + 164].copy_from_slice(&2u32.to_le_bytes()); // ADDR_FBMEM
+
+    let mut insts = [0u64; 256];
+    let mut tx = [0u8; 32 + 296];
+    let mut rsp = [0u8; 32 + 296];
+
+    let invoke = |ops_ref: &VgpuRpcMedOpsC,
+                  insts_buf: &mut [u64; 256],
+                  tx_buf: &mut [u8; 32 + 296],
+                  rsp_buf: &mut [u8; 32 + 296],
+                  seq: u32| unsafe {
+        vgpu_mdev_handle_rpc_v2(
+            &raw const cfg,
+            ops_ref,
+            None,
+            insts_buf.as_mut_ptr(),
+            256,
+            103, // RPC_FN_GSP_RM_ALLOC
+            seq,
+            req.as_ptr(),
+            req.len(),
+            tx_buf.as_mut_ptr(),
+            tx_buf.len(),
+            rsp_buf.as_mut_ptr(),
+            rsp_buf.len(),
+        )
+    };
+
+    // 1. Pre-protect failure aborts strictly before firmware RPC.
+    mock.reset();
+    mock.pre_protect_ok = 0;
+    assert_eq!(invoke(&ops, &mut insts, &mut tx, &mut rsp, 1), VGPU_OK);
+    assert_eq!(mock.pre_protect_calls, 1);
+    assert_eq!(mock.pre_protect_base, 0x2000);
+    assert_eq!(mock.raw_calls, 0);
+    assert_eq!(mock.rollback_calls, 0);
+    assert_eq!(mock.commit_calls, 0);
+    assert_eq!(mock.reply_calls, 1);
+    assert_ne!(mock.last_reply_res, 0);
+
+    // 2. Pre-submit cancellation (VGPU_ERR_PRE_SUBMIT_CANCELED) triggers definitive rollback (1).
+    mock.reset();
+    mock.pre_protect_ok = 1;
+    mock.raw_rc = vgpu_ffi::VGPU_ERR_PRE_SUBMIT_CANCELED;
+    assert_eq!(invoke(&ops, &mut insts, &mut tx, &mut rsp, 2), VGPU_OK);
+    assert_eq!(mock.pre_protect_calls, 1);
+    assert_eq!(mock.raw_calls, 1);
+    assert_eq!(mock.rollback_calls, 1);
+    assert_eq!(mock.rollback_base, 0x2000);
+    assert_eq!(mock.rollback_def_rej, Some(1));
+    assert_eq!(mock.commit_calls, 0);
+
+    // 3. Definitive firmware rejection (outer rpc_res != 0) triggers definitive rollback (1).
+    mock.reset();
+    mock.raw_rc = 0;
+    mock.raw_res = 0x1f;
+    mock.raw_inner_status = 0x1f;
+    mock.raw_rlen = 32 + 296;
+    assert_eq!(invoke(&ops, &mut insts, &mut tx, &mut rsp, 3), VGPU_OK);
+    assert_eq!(mock.rollback_calls, 1);
+    assert_eq!(mock.rollback_def_rej, Some(1));
+    assert_eq!(mock.commit_calls, 0);
+
+    // 4. Definitive firmware rejection (outer 0, inner status != 0) triggers definitive rollback (1).
+    mock.reset();
+    mock.raw_rc = 0;
+    mock.raw_res = 0;
+    mock.raw_inner_status = 0x56;
+    mock.raw_rlen = 32 + 296;
+    assert_eq!(invoke(&ops, &mut insts, &mut tx, &mut rsp, 4), VGPU_OK);
+    assert_eq!(mock.rollback_calls, 1);
+    assert_eq!(mock.rollback_def_rej, Some(1));
+    assert_eq!(mock.commit_calls, 0);
+
+    // 5a. Ambiguous transport error (-5) passes definitely_rejected=0 to retain protection.
+    mock.reset();
+    mock.raw_rc = -5;
+    assert_eq!(invoke(&ops, &mut insts, &mut tx, &mut rsp, 5), VGPU_OK);
+    assert_eq!(mock.rollback_calls, 1);
+    assert_eq!(mock.rollback_base, 0x2000);
+    assert_eq!(mock.rollback_def_rej, Some(0));
+    assert_eq!(mock.commit_calls, 0);
+
+    // 5b. Ambiguous truncated success reply (< 32 + 296) passes definitely_rejected=0.
+    mock.reset();
+    mock.raw_rc = 0;
+    mock.raw_res = 0;
+    mock.raw_inner_status = 0;
+    mock.raw_rlen = 24;
+    assert_eq!(invoke(&ops, &mut insts, &mut tx, &mut rsp, 6), VGPU_OK);
+    assert_eq!(mock.rollback_calls, 1);
+    assert_eq!(mock.rollback_def_rej, Some(0));
+    assert_eq!(mock.commit_calls, 0);
+
+    // 6. Confirmed success commits channel ownership without invoking rollback.
+    mock.reset();
+    mock.raw_rc = 0;
+    mock.raw_res = 0;
+    mock.raw_inner_status = 0;
+    mock.raw_rlen = 32 + 296;
+    assert_eq!(invoke(&ops, &mut insts, &mut tx, &mut rsp, 7), VGPU_OK);
+    assert_eq!(mock.pre_protect_calls, 1);
+    assert_eq!(mock.raw_calls, 1);
+    assert_eq!(mock.rollback_calls, 0);
+    assert_eq!(mock.commit_calls, 1);
+    assert_eq!(mock.commit_inst_base, 0x2000);
+    assert_eq!(mock.last_reply_res, 0);
+}
+
+#[test]
+fn ffi_set_pd_commit_suppression_fails_closed() {
+    #[derive(Default)]
+    struct PdMock {
+        pd_commit_rc: i32,
+        pd_commit_calls: u32,
+        last_reply_res: u32,
+        last_reply_inner_status: u32,
+    }
+    unsafe extern "C" fn cb_post(
+        ctx: *mut c_void,
+        _fn_num: u32,
+        res: u32,
+        _seq: u32,
+        payload: *const u8,
+        len: usize,
+    ) {
+        let m = unsafe { &mut *ctx.cast::<PdMock>() };
+        m.last_reply_res = res;
+        m.last_reply_inner_status = if !payload.is_null() && len >= 16 {
+            let s = unsafe { core::slice::from_raw_parts(payload, len) };
+            u32::from_le_bytes([s[12], s[13], s[14], s[15]])
+        } else {
+            0xdead
+        };
+    }
+    unsafe extern "C" fn cb_raw(
+        _ctx: *mut c_void,
+        _fn_num: u32,
+        req: *const u8,
+        rlen: usize,
+        rsp: *mut u8,
+        cap: usize,
+        out_res: *mut u32,
+        out_rlen: *mut usize,
+    ) -> i32 {
+        let n = rlen.min(cap);
+        unsafe {
+            ptr::copy_nonoverlapping(req, rsp, n);
+            *out_res = 0;
+            *out_rlen = n;
+        }
+        0
+    }
+    extern "C" fn cb_snap(_: *mut c_void, _: *mut u8, _: usize, _: *mut usize) -> i32 { -5 }
+    extern "C" fn cb_remap(_: *mut c_void, h: u32) -> u32 { h }
+    extern "C" fn cb_zero(_: *mut c_void, _: u32) -> u32 { 0 }
+    extern "C" fn cb_pin(_: *mut c_void, _: u64, _: *mut u64) -> i32 { -5 }
+    extern "C" fn cb_pin_c(_: *mut c_void, _: u64, _: u64, _: *mut u64) -> i32 { -5 }
+    extern "C" fn cb_insts(_: *mut c_void, _: *mut u64, _: u32) -> u32 { 0 }
+    extern "C" fn cb_bar(_: *mut c_void, _: u32, _: u64, _: u64) {}
+    extern "C" fn cb_bool1(_: *mut c_void) -> u32 { 1 }
+    extern "C" fn cb_void0(_: *mut c_void) {}
+    extern "C" fn cb_root_c(_: *mut c_void, _: u32, _: u32, _: u32) -> u32 { 1 }
+    extern "C" fn cb_chan_c(_: *mut c_void, _: *const vgpu_ffi::VgpuChanAllocCommitC) {}
+    extern "C" fn cb_quad(_: *mut c_void, _: u32, _: u32, _: u32, _: u32) {}
+    extern "C" fn cb_eng_pre(_: *mut c_void, _: u32, _: u32, _: u32, _: u32) -> u32 { 0 }
+    extern "C" fn cb_sgl_fin(_: *mut c_void, _: u32, _: u32, _: u32) {}
+    extern "C" fn cb_vas(_: *mut c_void, _: u64, _: *mut vgpu_ffi::VgpuVasReserveLevelC, _: u32) -> u32 { 0 }
+    extern "C" fn cb_gtry(_: *mut c_void, _: u32, _: *const vgpu_ffi::VgpuPromoteEntryMetaC, _: u32) -> u32 { 0 }
+    extern "C" fn cb_grec(_: *mut c_void, _: u16, _: u32, _: u64, _: u64, _: u64, _: *mut u64) -> i32 { -5 }
+    extern "C" fn cb_void1(_: *mut c_void, _: u32) {}
+    extern "C" fn cb_bind(_: *mut c_void, _: u32, _: u32, _: u32, _: *mut u32) -> u32 { 0 }
+    extern "C" fn cb_pair_b(_: *mut c_void, _: u32, _: u32) -> u32 { 0 }
+    extern "C" fn cb_pair_v(_: *mut c_void, _: u32, _: u32) {}
+    unsafe extern "C" fn cb_pd_p(
+        _: *mut c_void,
+        _: u32,
+        _: u32,
+        _: u64,
+        _: u32,
+        out_slot: *mut i32,
+        out_dma: *mut u64,
+    ) -> i32 {
+        unsafe {
+            *out_slot = 0;
+            *out_dma = 0x4_0000_0000;
+        }
+        0
+    }
+    unsafe extern "C" fn cb_pd_c(
+        ctx: *mut c_void,
+        _: i32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u64,
+        _: u32,
+        _: u64,
+    ) -> i32 {
+        let m = unsafe { &mut *ctx.cast::<PdMock>() };
+        m.pd_commit_calls = m.pd_commit_calls.saturating_add(1);
+        m.pd_commit_rc
+    }
+
+    let mut mock = PdMock {
+        pd_commit_rc: -5,
+        ..PdMock::default()
+    };
+    let cfg = VgpuRpcVmCfgC {
+        vm_id: 1,
+        handle_prefix: 0xc1a1_0000,
+        slice_base: 0x1000_0000,
+        slice_size: 0x0800_0000,
+        guest_bar1_bytes: 0x1000_0000,
+        rusd_dma: 0,
+        has_rusd: 0,
+        profile_id: VGPU_CHIP_PROFILE_GA102_RTX3090,
+        gb10b_carveout_seen: 0,
+        reserved: 0,
+    };
+    let ops = VgpuRpcMedOpsC {
+        ctx: (&raw mut mock).cast::<c_void>(),
+        post_reply: Some(cb_post),
+        host_raw_rpc: Some(cb_raw),
+        copy_static_info_snapshot: Some(cb_snap),
+        remap_handle_in: Some(cb_remap),
+        is_internal_handle: Some(cb_zero),
+        pin_gpa: Some(cb_pin),
+        pin_contig_or_dma: Some(cb_pin_c),
+        snapshot_insts: Some(cb_insts),
+        on_update_bar_pde: Some(cb_bar),
+        on_unload_guest: Some(cb_bool1),
+        alloc_root_has_slot: Some(cb_bool1),
+        alloc_root_commit: Some(cb_root_c),
+        alloc_chan_has_slot: Some(cb_bool1),
+        alloc_chan_commit: Some(cb_chan_c),
+        alloc_tsg_commit: Some(cb_quad),
+        alloc_engine_pre: Some(cb_eng_pre),
+        alloc_engine_post: Some(cb_quad),
+        ctrl_singleton_acquire: Some(cb_zero),
+        ctrl_singleton_finish: Some(cb_sgl_fin),
+        ctrl_vas_copy_reserved_pdes: Some(cb_vas),
+        ctrl_golden_promote_try: Some(cb_gtry),
+        ctrl_golden_promote_record: Some(cb_grec),
+        ctrl_golden_promote_abort: Some(cb_void1),
+        ctrl_sync_vas: Some(cb_void1),
+        ctrl_query_unbound_tokens: Some(cb_void0),
+        ctrl_bind_work_token: Some(cb_bind),
+        free_check_emul_golden: Some(cb_pair_b),
+        free_commit: Some(cb_quad),
+        set_pd_prepare_and_mirror: Some(cb_pd_p),
+        set_pd_commit: Some(cb_pd_c),
+        unset_pd_commit: Some(cb_pair_v),
+        alloc_chan_prep_shadow: None,
+        alloc_chan_abort_shadow: None,
+        is_shadowed_chan: None,
+        lookup_tsg_eng_type: None,
+        alloc_tsg_has_slot: None,
+        alloc_host_inst: None,
+        remap_root_client_in: Some(cb_remap),
+        alloc_chan_pre_protect_inst: None,
+        alloc_chan_rollback_inst: None,
+    };
+
+    let mut insts = [0u64; 256];
+    let mut tx = [0u8; 128];
+    let mut rsp = [0u8; 128];
+
+    // 1. Standalone RPC_FN_SET_PAGE_DIR (fn=54): suppressed commit fails closed with 0x1f.
+    let mut req_spd = [0u8; 40];
+    req_spd[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    req_spd[4..8].copy_from_slice(&0x0080_0001u32.to_le_bytes());
+    req_spd[16..24].copy_from_slice(&0x2000_0000u64.to_le_bytes()); // gpa
+    req_spd[28..32].copy_from_slice(&0x09u32.to_le_bytes()); // SYS_COH | ALL_CHANNELS
+    req_spd[32..36].copy_from_slice(&0x5000_0001u32.to_le_bytes()); // hVASpace
+    let rc = unsafe {
+        vgpu_mdev_handle_rpc_v2(
+            &raw const cfg,
+            &raw const ops,
+            None,
+            insts.as_mut_ptr(),
+            256,
+            54,
+            1,
+            req_spd.as_ptr(),
+            req_spd.len(),
+            tx.as_mut_ptr(),
+            tx.len(),
+            rsp.as_mut_ptr(),
+            rsp.len(),
+        )
+    };
+    assert_eq!(rc, VGPU_OK);
+    assert_eq!(mock.pd_commit_calls, 1);
+    assert_eq!(mock.last_reply_res, 0x1f);
+
+    // 2. GSP_RM_CONTROL (fn=76) 0x0080_1813: suppressed commit fails closed on both outer & inner status.
+    let mut req_ctrl = [0u8; 24 + 32];
+    req_ctrl[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes()); // hc
+    req_ctrl[4..8].copy_from_slice(&0x0080_0001u32.to_le_bytes()); // ho (hDevice)
+    req_ctrl[8..12].copy_from_slice(&0x0080_1813u32.to_le_bytes()); // cmd
+    req_ctrl[16..20].copy_from_slice(&32u32.to_le_bytes()); // paramsSize
+    req_ctrl[24..32].copy_from_slice(&0x2000_0000u64.to_le_bytes()); // physAddress
+    req_ctrl[24 + 12..24 + 16].copy_from_slice(&0x09u32.to_le_bytes()); // flags (SYS | ALL_CHANS)
+    req_ctrl[24 + 16..24 + 20].copy_from_slice(&0x5000_0001u32.to_le_bytes()); // hVASpace
+    let rc2 = unsafe {
+        vgpu_mdev_handle_rpc_v2(
+            &raw const cfg,
+            &raw const ops,
+            None,
+            insts.as_mut_ptr(),
+            256,
+            76,
+            2,
+            req_ctrl.as_ptr(),
+            req_ctrl.len(),
+            tx.as_mut_ptr(),
+            tx.len(),
+            rsp.as_mut_ptr(),
+            rsp.len(),
+        )
+    };
+    assert_eq!(rc2, VGPU_OK);
+    assert_eq!(mock.pd_commit_calls, 2);
+    assert_eq!(mock.last_reply_res, 0x1f);
+    assert_eq!(mock.last_reply_inner_status, 0x1f);
+
+    // 3. When set_pd_commit returns 0, both standalone and CONTROL succeed with NV_OK.
+    mock.pd_commit_rc = 0;
+    let rc3 = unsafe {
+        vgpu_mdev_handle_rpc_v2(
+            &raw const cfg,
+            &raw const ops,
+            None,
+            insts.as_mut_ptr(),
+            256,
+            54,
+            3,
+            req_spd.as_ptr(),
+            req_spd.len(),
+            tx.as_mut_ptr(),
+            tx.len(),
+            rsp.as_mut_ptr(),
+            rsp.len(),
+        )
+    };
+    assert_eq!(rc3, VGPU_OK);
+    assert_eq!(mock.last_reply_res, 0);
+    let rc4 = unsafe {
+        vgpu_mdev_handle_rpc_v2(
+            &raw const cfg,
+            &raw const ops,
+            None,
+            insts.as_mut_ptr(),
+            256,
+            76,
+            4,
+            req_ctrl.as_ptr(),
+            req_ctrl.len(),
+            tx.as_mut_ptr(),
+            tx.len(),
+            rsp.as_mut_ptr(),
+            rsp.len(),
+        )
+    };
+    assert_eq!(rc4, VGPU_OK);
+    assert_eq!(mock.last_reply_res, 0);
+    assert_eq!(mock.last_reply_inner_status, 0);
 }

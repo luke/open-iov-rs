@@ -1,6 +1,6 @@
 # Defensive Hardening Audit (`v0.10.0` — `security/redteam-audit`)
 
-This document summarizes the defensive hardening batch implemented on `security/redteam-audit` (branched from `origin/main` `d93a0c1`), the 4-round adversarial static review (`codex exec -m gpt-6.3-astra`), formal verification status (Verus + Kani + `panic-never`), kernel build / ELF audit checks, and live 2-VM RTX 5090 (GB202) functional, performance, isolation, and soak regression results.
+This document summarizes the defensive hardening batch implemented on `security/redteam-audit` (branched from `origin/main` `d93a0c1`), the iterative adversarial static reviews (`codex exec -m gpt-6.3-astra`, ending in a clean **PASS**), formal verification status (Verus + Kani + `panic-never`), kernel build / ELF audit checks, and live 2-VM RTX 5090 (GB202) functional, performance, isolation, and soak regression results.
 
 ---
 
@@ -16,7 +16,7 @@ This document summarizes the defensive hardening batch implemented on `security/
 | **B-2** | Hardened `GSP_RM_CONTROL` & raw RPC allowlists | `core/src/allowlist.rs`, `core/src/rpc_med.rs`, `hw/src/mdev_rpc.rs` | Denied raw RPC `fn=66` (`RMFS_INIT`) and `fn=82` (`GMMU_UNREGISTER_FAULT_BUFFER`) in `spec_classify_rpc_fn`. Expanded `spec_is_privileged_ctrl` / `spec_classify_ctrl_local` to block mutating board-wide controls (`CLK_SET`, `PERF_BOOST_SET`, `PMGR_PWR_POLICIES_SET`, `FAN_COOLER_SET`, `THERMAL_POLICY_SET`, `FIFO_DISABLE_CHANNELS`, `RECOVER_ALL_COMPUTE_CONTEXTS`, `ECC_INJECT_ERROR`, `FBSR_SEND_REGION_INFO` — 53 verified OpenRM `570.144` IDs + legacy board-setting ranges) and tightened `classify_internal_ctrl`. |
 | **B-3** | Fail-closed root handle remapping & `ALLOC_ROOT(hc == 0)` validation | `kmod/mdev_rpc.c`, `core/src/allowlist.rs`, `core/src/rpc_med.rs`, `hw/src/mdev_rpc.rs`, `ffi/src/rpc_ffi.rs` | Split root-client remapping into a fail-closed `remap_root_client_in` callback requiring a `HandleMap` hit (no pass-through on miss), rejected `ALLOC_ROOT(hc == 0)` and `0xc200_xxxx` ranges, and extended `is_foreign_root_handle` to cover `0xc1d0_0000..=0xc1df_ffff` and `0xc200_0000..=0xc200_ffff`. |
 | **B-4** | Prevent self-overlapping channel descriptors | `hw/src/mdev_rpc.rs` | Appended `saved_inst_base` to `inst_snap` before validating descriptors `k = 1..6` so `userdMem`/`errorNotifierMem` cannot overlap `instanceMem`, and required FBMEM `ramfcMem` (`k = 2`) to be empty or match `(base == saved_inst_base && size <= saved_inst_sz)`. |
-| **C-1** | Complete drain & revocation in `vgpu_vfio_dma_unmap()` VM escalation | `kmod/mdev_vfio.c`, `kmod/mdev_mmu.c`, `kmod/mdev_rpc.c` | Revoked BAR1 (`bar1_revoked = true`, `bar1_mmap_active = false`, `unmap_mapping_range()`, cleared `set_pd3`), drained `active_doorbells == 0` (5 s) and `!rpc_alloc_inflight && !rpc_ctrl_bounce_inflight && !rpc_free_inflight && !rpc_pd_inflight` (32 s, escalating to PF stop on timeout) before `guest_free_all_root_clients()`. Serialized ALLOC/CONTROL/FREE/SET_PAGE_DIR admission under `chan_lock -> pin_lock`, gated stale SYS `SET_PAGE_DIR` commits on `dma_unmap_gen`, and added fail-closed `teardown_quarantined` guards in BAR1/VAS sync and `mdev_pin_gpa_ex()`. |
+| **C-1** | Complete drain & revocation in `vgpu_vfio_dma_unmap()` VM escalation | `kmod/mdev_vfio.c`, `kmod/mdev_mmu.c`, `kmod/mdev_rpc.c`, `hw/src/mdev_rpc.rs`, `ffi/src/rpc_ffi.rs`, `include/vgpu_rs.h` | Revoked BAR1 (`bar1_revoked = true`, `bar1_mmap_active = false`, `unmap_mapping_range()`, cleared `set_pd3`), drained `active_doorbells == 0` (5 s) and `!rpc_alloc_inflight && !rpc_ctrl_bounce_inflight && !rpc_free_inflight && !rpc_pd_inflight` (32 s, escalating to PF stop on timeout) before `guest_free_all_root_clients()`. Serialized ALLOC/CONTROL/FREE/SET_PAGE_DIR admission under `chan_lock -> pin_lock`. Made `set_pd_commit` return `int32_t`/`bool` so suppressed commits fail closed (`NV_ERR_GENERIC` on both standalone `RPC_FN_SET_PAGE_DIR` and `GSP_RM_CONTROL` `0x0080_1813`); tracked root-overlap (`rpc_pd_prep_unmapped`) to clear `set_pd3` + matching channel PDBs/RAMIN and revert firmware via synchronous `vgpu_rs_host_raw_rpc(RPC_FN_UNSET_PAGE_DIR)` (quarantining if either UNSET or VRAM RAMIN invalidation fails), while unrelated DMA unmaps commit consistently. Added fail-closed `teardown_quarantined` guards in BAR1/VAS sync and `mdev_pin_gpa_ex()`. |
 
 ### Priority 1 — Encoding, Scheduling, & Coordinator Resilience
 
@@ -44,11 +44,12 @@ This document summarizes the defensive hardening batch implemented on `security/
 
 ## 2. Adversarial Code Review (`codex exec -m gpt-6.3-astra`)
 
-Four iterative defensive review rounds were executed on the patch diff:
+Iterative defensive review rounds were executed on the full patch diff (`origin/main..HEAD`), ending in a clean **PASS**:
 - **Round 1**: Identified `mdev_mmu.c` quarantine return-code bugs, targeted `mdev_invalidate_inst_base_ptes` rollback, drain timeout gating before root teardown, interprocess UUID `flock`, Verus `bit_vector` purity, and `PT_BIG` hash bit-0 tag collision (`P2-2`) — all resolved.
 - **Round 2**: Confirmed x86-64/arm64 C/Rust ABI parity across all 41 `vgpu_rpc_med_ops` pointers (`328` bytes) and `vgpu_vas_pt_info` (`56` bytes); identified pre-enqueue error normalization, `CONTROL` tx_id isolation, `rpc_free_inflight` drain accounting, requester pre-pause durability, `StateTxn::drop` rollback, and FFI callback pairing — all resolved.
 - **Round 3**: Caught critical `P1-9` (RAMIN raw read redaction breaking initial VID PDB discovery -> fixed via narrow internal `mdev_read_chan_raw_pdb`), `kmod_queue_submit` pre-wp normalization (`wp_published` witness), immutable `rpc_alloc_untracked_tx_id`, FREE admission recheck, and atomic `guest_resumed=false` before pause — all resolved.
-- **Round 4**: Caught `P0-1` (2 callers of `vgpu_rs_host_raw_rpc_flags` in `vgpu_rs_kmod.c` missing `NULL` — fixed), `P1-4` (confirmed object/root FREE clearing matching `rpc_alloc_untracked` via shared `mdev_reconcile_untracked_alloc`), `P1-5c` (`rpc_pd_inflight` drain accounting + `dma_unmap_gen` gating on SYS `SET_PAGE_DIR` commit), `P1-8a/b` & `P1-10` (`HookOutcome::{Ok, NotStarted, Unknown}` + durable pre-pause transaction in `release_vram` and `sweep_idle`), `P2-3b`/`P2-7`/`P2-9`/`P2-10` (both FFI mismatch directions tested, error propagation, retry-safe directory ancestry sync, corrected OpenRM 570.144 RPC names for `66`/`82`) — all resolved.
+- **Round 4**: Caught `P0-1` (2 callers of `vgpu_rs_host_raw_rpc_flags` in `vgpu_rs_kmod.c` missing `NULL` — fixed), `P1-4` (confirmed object/root FREE clearing matching `rpc_alloc_untracked` via shared `mdev_reconcile_untracked_alloc`), `P1-5c` (`rpc_pd_inflight` drain accounting), `P1-8a/b` & `P1-10` (`HookOutcome::{Ok, NotStarted, Unknown}` + durable pre-pause transaction in `release_vram` and `sweep_idle`), `P2-3b`/`P2-7`/`P2-9`/`P2-10` — all resolved.
+- **Rounds 5–7 (Final Confirmation — PASS)**: Closed `P2-3b` with FFI-level channel `GSP_RM_ALLOC` lifecycle tests (`ffi_chan_alloc_pre_protect_rollback_lifecycle`) and non-`None` Kani pre-protect/rollback callbacks; closed `P1-5c` completely by making `set_pd_commit` return `int32_t`/`bool`, propagating `NV_ERR_GENERIC` on both standalone `RPC_FN_SET_PAGE_DIR` and `GSP_RM_CONTROL` `0x0080_1813` (`ffi_set_pd_commit_suppression_fails_closed`), tracking root overlap (`rpc_pd_prep_unmapped`), issuing public `vgpu_rs_host_raw_rpc(RPC_FN_UNSET_PAGE_DIR)` + checking `mdev_ramin_vram_update_pdbs()` return value with quarantine fallback; closed `P2-7` (combined compensation + waiter-resume error message) and `P2-9` (full ancestor directory sync excluding `/`). Confirmed **PASS** with 0 remaining P0/P1 findings.
 
 ---
 
@@ -56,12 +57,12 @@ Four iterative defensive review rounds were executed on the patch diff:
 
 | Gate | Result |
 | :--- | :--- |
-| `cargo test --locked` | **PASS** — all workspace crates (`vgpu-coord`: 7, `vgpu-core`: 25, `vgpu-ffi`: 10, `vgpu-hw`: 66) |
-| `cargo clippy --locked --all-targets -- -D warnings` | **PASS** — 0 warnings |
+| `cargo test --locked` | **PASS** — all workspace crates (`vgpu-coord`: 7, `vgpu-core`: 25, `vgpu-ffi`: 12, `vgpu-hw`: 66) |
+| `cargo clippy --locked --all-targets -- -D warnings` (macOS + Linux `musl`) | **PASS** — 0 warnings |
 | `bash -n scripts/*.sh` + `test-probe.sh` + `test-live-compute-bench.sh` + `test-dkms-packaging.sh` | **PASS** |
-| Zero Verus proof escapes (`assume`/`admit`/`external_body`/`external_fn_specification`/`#[verifier::external]` in `core/src/`) | **PASS** (full Verus check runs in GitHub CI `verus` job) |
-| `cargo kani -p vgpu-ffi` | **PASS** — 49/49 harnesses |
-| `make -C kmod rust-obj-check` (on `intel5090`, `panic-never` staticlib) | **PASS** — `132/132` `TCB_SYMS` defined, 0 unexpected reloc undefs, 3/3 negative controls PASS |
+| Verus (`./scripts/run-verus.sh --crate-type=lib core/src/lib.rs`, 0 proof escapes) | **PASS** — 825 verified, 0 errors |
+| `cargo kani -p vgpu-ffi` (with `#[cfg(kani)]` container bounds; `-j 2` on CI) | **PASS** — 49/49 harnesses (`1m36s` local / `~3m` CI) |
+| `make -C kmod rust-obj-check` (`panic-never` staticlib) | **PASS** — `132/132` `TCB_SYMS` defined, 0 unexpected reloc undefs, 3/3 negative controls PASS |
 | 3 kmod builds (`vgpu_rs.ko`, `vgpu_rs_fault_test.ko`, `vgpu_rs_host_video.ko`) with `KCFLAGS=-Werror W=1` + `make elf-audit` (Linux `7.0.14-30-pve`) | **PASS** — 0 compiler warnings/errors, production + positive-control ELF audits PASS |
 
 ---
@@ -95,3 +96,4 @@ Tested on `intel5090` (`7.0.14-30-pve`, NVIDIA GeForce RTX 5090 GB202 `0000:02:0
 - **Host & Guest `dmesg`**:
   - Zero kernel `WARNING`/`BUG`/`Oops`/`Call Trace`, zero quarantines, zero timeouts, zero guest `Xid`s.
   - Clean module unload: `M3.1 GB202 teardown CLEAN on 0000:02:00.0 (WPR2_HI=0x00000000 RISCV_CPUCTL=0x00000410 state=6)`.
+- **Guest Coverage Note**: Unmodified Linux `570.144` / CUDA `12.8` on RTX 5090 (`GB202`) was live-verified end-to-end above. Windows `572.83` (WDDM) and DGX Spark `GB10` (`580.178.04`) profiles are covered by unit/allowlist regression tests (`B-1`/`B-4`/`B-5`), with no Windows guest image staged on `intel5090`.
