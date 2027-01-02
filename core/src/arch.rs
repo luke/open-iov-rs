@@ -436,7 +436,7 @@ pub open spec fn spec_profile_engine_runlist_allowed(
         }
         Some(SupportedProfile::Tu102Rtx2080Ti) => {
             if req_runlist == 0u32 {
-                !has_work_token && !is_nvdec && !is_nvenc
+                !has_work_token && (!is_ce || has_gr) && !is_nvdec && !is_nvenc
             } else if (req_runlist == 8u32 || req_runlist == 9u32 || req_runlist == 10u32)
                 && is_ce
                 && !has_gr
@@ -1052,7 +1052,7 @@ pub fn profile_engine_runlist_allowed(
             )
         }
         Some(SupportedProfile::Tu102Rtx2080Ti) => match req_runlist {
-            0u32 => !has_work_token && !is_nvdec && !is_nvenc,
+            0u32 => !has_work_token && (!is_ce || has_gr) && !is_nvdec && !is_nvenc,
             8u32 | 9u32 | 10u32 => is_ce && !has_gr,
             1u32 | 6u32 | 7u32 => is_nvdec,
             2u32 | 4u32 => is_nvenc,

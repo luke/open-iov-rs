@@ -2,17 +2,17 @@
 
 Formal verification only proves `(Spec && Assumptions) => Properties`. This document states—without marketing inflation—exactly what `open-iov-rs` proves with Verus and Kani, what is **not** verified, what environmental assumptions the proofs rely on, and which known spec/wiring gaps exist today.
 
-## 1. Codebase & Verification Split (`74,111` LoC)
+## 1. Codebase & Verification Split (`95,360` LoC)
 
 | Layer | LoC | Share | Verification Status |
 | :--- | ---: | ---: | :--- |
-| `core/src/` (`vgpu-core`) | ~15,100 | ~20% | **Verus-verified** (`822` verified, `0` errors, `0` `assume`/`admit`/`external_body`/`external_fn_specification`, `#![forbid(unsafe_code)]`, **18/18 modules live-wired**) |
-| `hw/src/` (`vgpu-hw`) | ~24,000 | ~31% | **Unverified** `#![no_std]` `#![forbid(unsafe_code)]` Rust (unit/E2E tested; exported TCB roots checked by `panic-never`) |
-| `ffi/src/` (`vgpu-ffi`) | ~13,900 | ~18% | **Kani-checked** (`49` harnesses invoking **`132 / 132` (`100%`) `TCB_SYMS`** and **`141 / 187` (`75.4%`)** total `extern "C"` exports) |
-| `coord/src/` (`vgpu-coord`) | ~1,700 | ~2% | **Unverified** zero-dependency userspace Rust CLI/daemon (unit-tested, strict Clippy pedantic) |
-| `kmod/` (`vgpu_rs.ko`) | ~23,000 | ~29% | **Unverified** concurrent Linux kernel C (locking, VFIO pinning/unmap, DMA, PRAMIN, demand-fault BAR1 mmap, shadow CE submission, VAS fast-verify) |
+| `core/src/` (`vgpu-core`) | ~17,200 | ~18% | **Verus-verified** (`880` verified, `0` errors, `0` `assume`/`admit`/`external_body`/`external_fn_specification`, `#![forbid(unsafe_code)]`, **19/19 modules live-wired**) |
+| `hw/src/` (`vgpu-hw`) | ~27,000 | ~28% | **Unverified** `#![no_std]` `#![forbid(unsafe_code)]` Rust (unit/E2E/property-fuzz tested; exported TCB roots checked by `panic-never`) |
+| `ffi/src/` (`vgpu-ffi`) | ~15,400 | ~16% | **Kani-checked** (`52` harnesses invoking **`165 / 165` (`100%`) `TCB_SYMS`** and **`174 / 220` (`79.1%`)** total `extern "C"` exports) |
+| `coord/src/` (`vgpu-coord`) | ~3,900 | ~4% | **Unverified** zero-dependency userspace Rust CLI/daemon (unit + property-fuzz tested, strict Clippy pedantic) |
+| `kmod/` (`vgpu_rs.ko`) | ~31,800 | ~33% | **Unverified** concurrent Linux kernel C (locking, VFIO pinning/unmap, DMA, PRAMIN, demand-fault BAR1 mmap, shadow CE submission, VAS fast-verify) |
 
-> **Bottom line:** ~20% of the codebase (`core/src/`, 18/18 live-wired modules after pruning ~3.5k LoC of dead verified modules) is formally verified with Verus, and **`132/132` (`100%`) of `TCB_SYMS`** plus `141/187` (`75.4%`) total C ABI exports are bounded-model-checked by Kani (all `132/132` `TCB_SYMS` also pass the `panic-never` ELF relocation gate). Roughly **80%** of the total LoC (`hw/`, `kmod/`, `coord/`, and uncovered non-TCB boot/RM `ffi/` wrappers)—including all concurrency, DMA, hardware MMIO, and Linux kernel interactions—is **not** formally verified. In practice, almost every P0/P1 bug found in adversarial review (for example, PR #28's P0 PRAMIN write to `NV_RAMIN_SC_PAGE_DIR_BASE` and PR #29's P1 GB10 fast-verify/TLB-flush/TSG-sibling bugs) lived in unverified `kmod/` C or `hw/` Rust, not inside `core/`.
+> **Bottom line:** ~18% of the codebase (`core/src/`, 19/19 live-wired modules including the Phase 2 `rpc_ctrl.rs` `SetPdTable`/`RpcAdmissionState` control-plane state machines) is formally verified with Verus, and **`165/165` (`100%`) of `TCB_SYMS`** plus `174/220` (`79.1%`) total C ABI exports are bounded-model-checked by Kani (all `165/165` `TCB_SYMS` also pass the `panic-never` ELF relocation gate). Roughly **82%** of the total LoC (`hw/`, `kmod/`, `coord/`, and uncovered non-TCB boot/RM `ffi/` wrappers)—including all concurrency, DMA, hardware MMIO, and Linux kernel interactions—is **not** formally verified. In practice, almost every P0/P1 bug found in adversarial review (for example, PR #28's P0 PRAMIN write to `NV_RAMIN_SC_PAGE_DIR_BASE` and PR #29's P1 GB10 fast-verify/TLB-flush/TSG-sibling bugs) lived in unverified `kmod/` C or `hw/` Rust, not inside `core/`.
 
 ---
 
@@ -27,15 +27,17 @@ Formal verification only proves `(Spec && Assumptions) => Properties`. This docu
 | **CE shadow ring & monotonic precopy** (`core/src/{ce_shadow,ce_precopy}.rs`) | Live and pending shadow pushbuffer leases never overlap in the circular PB ring; `gpe_used < gpe_cap`; `abort_unpublished` leaves live FIFO untouched; `reset` requires `hw_isolated == true`; monotonic precopy rejects live PTE overwrite/unmap/sparse transitions. | Hardware writes completion fences strictly after fetching all GPEs (`SEM_EXECUTE` last); `hw/src/mdev_ce.rs` and `kmod/mdev_ce.c` write strictly within reserved sub-spans and pass every CE pushbuffer word through the scanner. |
 | **Teardown & doorbell submission monotonicity** (`core/src/{release,submission}.rs`) | 9-state teardown FSM forbids unpinning guest sysmem before `VasFreed` and forbids slice reuse before all prior steps succeed; `Quarantined` is terminal; doorbell commits require `Active` lifecycle, matching `incarnation`, `mirror_epoch >= req_epoch`, `pre_sync_ok`, and monotonic `seq`; `evaluate_fence_progress` proves exact `spec_gp_reached` `Completed`/`Pending` semantics; failed BAR1 sync preserves `spec_bar1_needs_sync`. | `ok: bool` witnesses passed by `kmod/` truthfully reflect completed GPU preempt, MMU invalidation, VAS teardown, and VRAM scrub under canonical lock order (`unmap_lock -> chan_lock -> pt_lock -> pin_lock`). |
 | **Fail-closed chip & runlist policy** (`core/src/{arch,allowlist}.rs`) | Unknown `profile_id` denies all classes, runlists, VA domains, and shadow `LAUNCH_DMA`; `PolicyMode::Enforced` never passes `Action::Deny`; SEC2 and out-of-bounds runlists are rejected. | PCI ID / `PMC_BOOT_0` / `PMC_BOOT_42` readings are genuine; chipset tables match NVIDIA `570.144`/`580.178.04` hardware and firmware. |
-| **Panic-freedom of Rust TCB exports** (`kmod/Makefile`) | Link-time ELF relocation check (`rust-obj-check` + 3 negative controls) verifies all `132` `TCB_SYMS` on `x86_64` and `aarch64` have zero reachable panic paths and zero unexpected strong/weak undefined relocations. | Boot-only/non-TCB exports built with `panic-handler` still rely on defensive bounds checks rather than the `panic-never` gate. |
+| **Panic-freedom of Rust TCB exports** (`kmod/Makefile`) | Link-time ELF relocation check (`rust-obj-check` + 3 negative controls) verifies all `165` `TCB_SYMS` on `x86_64` and `aarch64` have zero reachable panic paths and zero unexpected strong/weak undefined relocations. | Boot-only/non-TCB exports built with `panic-handler` still rely on defensive bounds checks rather than the `panic-never` gate. |
+| **Control-plane RPC admission & `set_pd3` lifecycle** (`core/src/rpc_ctrl.rs`) | `SetPdTable` proves root-overlap suppression on `VFIO_DMA_UNMAP` (`note_dma_unmap` sets `prep_unmapped`, suppressing stale commit and preserving prior table state), unique `(h_root, h_obj)` slots, and terminal session quarantine; `RpcAdmissionState` proves monotonic tx IDs, exact inflight accounting across ALLOC/CONTROL/FREE/PD, untracked-alloc reconciliation preservation across failed/quarantined teardowns, and `reset_for_reacquire` requiring all RPCs drained and `!unmap_inval_active`. | `kmod/mdev_rpc.c` / `kmod/mdev_vfio.c` hold canonical locks (`chan_lock → pin_lock`) around every FFI transition and faithfully invoke hardware UNSET/teardown when signaled. |
 | **Hardware & Firmware** | *Out of scope.* | NVIDIA GPU silicon, IOMMU/VT-d/SMMUv3, Linux VFIO/KVM, and proprietary NVIDIA GSP-RM firmware (`570.144`/`580.178.04`) are trusted. |
 
 ---
 
-## 3. Plain-English Inventory of Verus Modules (`core/src/`, 18/18 Live-Wired)
+## 3. Plain-English Inventory of Verus Modules (`core/src/`, 19/19 Live-Wired)
 
 Every module in `core/src/` is imported by live runtime code in `vgpu-hw` or `vgpu-ffi` (unwired standalone models `walk.rs`, `mirror.rs`, `rpc/*`, and selftest-only `ce_guard.rs` were pruned in Issue #44):
 
+- **`rpc_ctrl.rs`:** Verified control-plane `SetPdTable` (prep/commit/unmap/unset/purge/quarantine lifecycle) and `RpcAdmissionState` (ALLOC/CONTROL/FREE/PD admission, `unmap_inval_active` gating, and `untracked_alloc` reconciliation/preservation).
 - **`host_video.rs`:** Opt-in host-video (`VGPU_HOST_VIDEO=1`) isolation primitives: hybrid BAR0 page classification, 4 KiB PTE guard predicate, host VRAM slice validation/relocation, and display-only RPC/class allowlists disjoint from guest VMs.
 
 - **`fbheap.rs` (`1,914` LoC):** Block-level VRAM allocator & lifecycle state machine (`MAX_SLICES = 32`, `FreeDirty`, `Scrubbing`, `FreeClean`, `Assigned`, `Releasing`, `Reserved`, `Quarantined`), plus O(1) verified `in_slice_range_with_blocks`. Proves pairwise disjointness of live slices, separation from RM reservations, scrub-before-reuse, and terminal quarantine.
@@ -53,9 +55,9 @@ Every module in `core/src/` is imported by live runtime code in `vgpu-hw` or `vg
 
 ---
 
-## 4. Kani Harness Coverage (`ffi/src/kani_proofs.rs`, `49` Harnesses)
+## 4. Kani Harness Coverage (`ffi/src/kani_proofs.rs`, `52` Harnesses)
 
-Kani performs bounded model checking (`CBMC`) on `49` harnesses covering **`132 / 132` (`100%`) `TCB_SYMS`** and **`141 / 187` (`75.4%`)** total `extern "C"` exports (every runtime TCB FFI symbol is both Kani-checked and `panic-never`-gated; the remaining `46` uncovered exports are non-TCB host-boot, firmware-staging, and host-RM discovery wrappers):
+Kani performs bounded model checking (`CBMC`) on `52` harnesses covering **`165 / 165` (`100%`) `TCB_SYMS`** and **`174 / 220` (`79.1%`)** total `extern "C"` exports (every runtime TCB FFI symbol is both Kani-checked and `panic-never`-gated; the remaining `46` uncovered exports are non-TCB host-boot, firmware-staging, and host-RM discovery wrappers):
 
 | FFI File | Kani-Called / Total Exports | Coverage Notes & Remaining Uncovered Exports |
 | :--- | :---: | :--- |
@@ -63,7 +65,7 @@ Kani performs bounded model checking (`CBMC`) on `49` harnesses covering **`132 
 | `rpc_ffi.rs` | `4 / 4` | **100%** (`vgpu_mdev_handle_rpc_v2` ABI + fail-closed denial, work-token, profile alloc classifiers) |
 | `mmu_ffi.rs` | `17 / 17` | **100%** (`gmmu_walk_{v1,v3}`, `decode_pde_{v1,v3}`, `encode_vram_pde*_v3`, `bar1_mirror_pd0_{v1,v3_ept}`, `vas_mirror_{pd3_v1,pd4_v3}`, `node_level_{v1,v3}`, scratch sizes, `vgpu_siphash24_u64s_v1`, `vgpu_{bar1,vas}_scratch_set_hash_key_v1`) |
 | `ce_ffi.rs` | `21 / 21` | **100%** (all CE shadow ring, precopy, batch init/profile/carry/finish/dirty-masks, and `vgpu_ce_scan_pb_v1` ABI) |
-| `tcb_ffi.rs` | `41 / 41` | **100%** (all `ReleaseMachine` incl. `vgpu_release_reacquire_slice`, `ChannelSubmitState`, `FenceQueue`, `Bar1SyncState`, `bar1_layout`/`slot`, policy/runlist, and `5` `vgpu_host_video_*` exports) |
+| `tcb_ffi.rs` | `74 / 74` | **100%** (all `ReleaseMachine` incl. `vgpu_release_reacquire_slice`, `ChannelSubmitState`, `FenceQueue`, `Bar1SyncState`, `bar1_layout`/`slot`, policy/runlist, `5` `vgpu_host_video_*`, and `33` Phase 2 `vgpu_set_pd_*` / `vgpu_rpc_adm_*` exports) |
 | `lib.rs` | `17 / 19` | Uncovered: `vgpu_boot_init_profile`, `vgpu_decode_local_memory_range` *(note: `prove_boot_ffi_null_and_uninit_safety` checks NULL/uninit rejection + 1 concrete layout)* |
 | `heap_ffi.rs` | `11 / 15` | **100% of `FbHeap` FFI (`11/11`)** (bounded to 8 blocks under `#[cfg(kani)]`, including symbolic `addr`/`len` on `vgpu_fbheap_in_slice`); uncovered: host RM discovery RPC wrappers `vgpu_rm_*` (`4`) |
 | `mdev_ffi.rs` | `26 / 27` | **100% of `HandleMap` (`6/6`), `TokenMap` (`7/7`), `GuestBar0` (`12/12`), and `vgpu_rpc_encode_reply` (`1/1`)**; uncovered: non-TCB `vgpu_rm_raw_rpc` (`1`) |
@@ -87,8 +89,8 @@ Issue #44 closed the earlier self-audit spec/wiring gaps (`submission.rs`, `gmmu
 
 GitHub Actions (`.github/workflows/ci.yml`) runs four gates on every push and pull request to `main`:
 1. **`rust-and-scripts`:** `cargo test --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `bash -n scripts/*.sh`, `scripts/test-probe.sh`, `scripts/test-live-compute-bench.sh`, and `python3 -m py_compile scripts/extract_gb20b_bundle.py`.
-2. **`rust-obj-check`:** Runs `make -C kmod rust-obj-check`, enforcing the `132`-symbol `panic-never` ELF relocation check and 3 negative controls on every PR.
-3. **`verus`:** Verifies `0` `assume`/`admit`/`external_body`/`external_fn_specification`/`#[verifier::external]` in `core/src/` and runs Verus `0.2026.11.29.f823b28` on `core/src/lib.rs` (`0` errors).
-4. **`kani`:** Runs `cargo kani -p vgpu-ffi` (`Kani 0.68.0`, all `49` harnesses).
+2. **`rust-obj-check`:** Runs `make -C kmod rust-obj-check`, enforcing the `165`-symbol `panic-never` ELF relocation check and 3 negative controls on every PR.
+3. **`verus`:** Verifies `0` `assume`/`admit`/`external_body`/`external_fn_specification`/`#[verifier::external]` in `core/src/` and runs Verus `0.2026.11.29.f823b28` on `core/src/lib.rs` (`880` verified, `0` errors).
+4. **`kani`:** Runs `cargo kani -p vgpu-ffi` (`Kani 0.68.0`, all `52` harnesses).
 
-Release builds (`.github/workflows/release.yml`) additionally enforce the `132`-symbol `panic-never` ELF relocation check, 3 negative controls, and `aarch64` `x18`/FP/SIMD `objdump` verification on both `x86_64` and `aarch64`.
+Release builds (`.github/workflows/release.yml`) additionally enforce the `165`-symbol `panic-never` ELF relocation check, 3 negative controls, and `aarch64` `x18`/FP/SIMD `objdump` verification on both `x86_64` and `aarch64`.
