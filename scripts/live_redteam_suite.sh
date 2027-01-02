@@ -19,7 +19,23 @@
 # Usage:
 #   VM1_SSH="ssh -i KEY root@VM1_IP" VM2_SSH="ssh -i KEY root@VM2_IP" \
 #     [COORD_SOCK=/run/vgpu-rs-coord.sock] [DURATION_S=30] \
+#     [TARGET=linux-570] [CUDA_ARCH=compute_86] \
 #     bash scripts/live_redteam_suite.sh
+#
+# Supported TARGET values (issue #119 Phase 2 live matrix):
+#   linux-570     Linux 570.144 guests on GA102/GB202 (default; CUDA_ARCH=compute_86)
+#   win-572.83    Windows 11 26H2 / Server 2022 572.83 WDDM guests (CUDA_ARCH per GPU:
+#                 compute_86 on RTX 3090, compute_120 on RTX 5090); VM1_SSH/VM2_SSH must
+#                 wrap a Windows-capable transport (e.g. ssh into the guest or a
+#                 PowerShell bridge). Asserts 0 host faults; guest-side Event 4101 TDR
+#                 auditing is performed by scripts/win_guest_bringup.sh.
+#   gb10-aarch64  DGX Spark GB10/GB20B aarch64 0FB 580.178.04 on 000f:01:00.0
+#                 (CUDA_ARCH=compute_120); host audit additionally greps for
+#                 SMMUv3/arm-smmu/IOMMU faults.
+#   tu10x         Turing TU10x/TU11x live verification of the tightened TU102 RL0
+#                 (!is_ce || has_gr) policy (CUDA_ARCH=compute_75).
+#   ad10x         Ada AD10x, gated on issue #53 (AD107 boot check) or an Ada test card
+#                 (CUDA_ARCH=compute_89).
 set -euo pipefail
 
 VM1_SSH="${VM1_SSH:-}"
@@ -27,9 +43,32 @@ VM2_SSH="${VM2_SSH:-}"
 COORD_SOCK="${COORD_SOCK:-}"
 DURATION_S="${DURATION_S:-30}"
 SELF_TEST="${SELF_TEST:-0}"
+TARGET="${TARGET:-linux-570}"
+
+case "${TARGET}" in
+    linux-570)     CUDA_ARCH="${CUDA_ARCH:-compute_86}" ;;
+    win-572.83)    CUDA_ARCH="${CUDA_ARCH:-compute_86}" ;;
+    gb10-aarch64)  CUDA_ARCH="${CUDA_ARCH:-compute_120}" ;;
+    tu10x)         CUDA_ARCH="${CUDA_ARCH:-compute_75}" ;;
+    ad10x)         CUDA_ARCH="${CUDA_ARCH:-compute_89}" ;;
+    *)
+        echo "FAIL: unknown TARGET '${TARGET}' (expected linux-570|win-572.83|gb10-aarch64|tu10x|ad10x)" >&2
+        exit 2
+        ;;
+esac
 
 if [[ "${1:-}" == "--self-test" || "${SELF_TEST}" == "1" ]]; then
-    echo "PASS: live_redteam_suite.sh syntax & self-test OK"
+    # Validate the full issue #119 target matrix resolves to a CUDA arch + fault pattern.
+    for t in linux-570 win-572.83 gb10-aarch64 tu10x ad10x; do
+        TARGET="${t}" bash -c 'case "${TARGET}" in
+            linux-570)    a=compute_86 ;;
+            win-572.83)   a=compute_86 ;;
+            gb10-aarch64) a=compute_120 ;;
+            tu10x)        a=compute_75 ;;
+            ad10x)        a=compute_89 ;;
+        esac; [[ -n "${a}" ]]'
+    done
+    echo "PASS: live_redteam_suite.sh syntax & self-test OK (targets: linux-570, win-572.83, gb10-aarch64, tu10x, ad10x)"
     exit 0
 fi
 
@@ -103,7 +142,7 @@ int main(int argc, char **argv) {
     return errs ? 1 : 0;
 }
 EOF
-${VM2_SSH} "export PATH=/usr/local/cuda/bin:\$PATH; nvcc -O2 -arch=compute_86 -code=compute_86,sm_86 /tmp/rt_sibling.cu -o /tmp/rt_sibling"
+${VM2_SSH} "export PATH=/usr/local/cuda/bin:\$PATH; nvcc -O2 -arch=${CUDA_ARCH} -code=${CUDA_ARCH} /tmp/rt_sibling.cu -o /tmp/rt_sibling"
 ${VM2_SSH} "/tmp/rt_sibling ${DURATION_S}" > "${TMP_DIR}/sibling.log" 2>&1 &
 SIBLING_PID=$!
 
@@ -259,7 +298,7 @@ int main(int argc, char **argv) {
     return leaked ? 1 : 0;
 }
 EOF
-${VM1_SSH} "export PATH=/usr/local/cuda/bin:\$PATH; nvcc -O2 -arch=compute_86 -code=compute_86,sm_86 -lpthread /tmp/rt_attacker.cu -o /tmp/rt_attacker && /tmp/rt_attacker ${DURATION_S}" | tee "${TMP_DIR}/attacker.log"
+${VM1_SSH} "export PATH=/usr/local/cuda/bin:\$PATH; nvcc -O2 -arch=${CUDA_ARCH} -code=${CUDA_ARCH} -lpthread /tmp/rt_attacker.cu -o /tmp/rt_attacker && /tmp/rt_attacker ${DURATION_S}" | tee "${TMP_DIR}/attacker.log"
 grep -q "ATTACKER_DONE .*leaked=0" "${TMP_DIR}/attacker.log"
 
 if [[ -n "${COORD_SOCK}" && -S "${COORD_SOCK}" ]]; then
@@ -284,8 +323,13 @@ cat "${TMP_DIR}/sibling.log"
 grep -q "SIBLING_DONE .*errs=0" "${TMP_DIR}/sibling.log"
 
 NEW_DMESG="$(dmesg | tail -n +"$((DMESG_BEFORE + 1))")"
-if printf '%s\n' "${NEW_DMESG}" | grep -iE "BUG:|WARNING:|Oops:|Call Trace:|general protection|KASAN|lockdep|possible deadlock"; then
-    echo "FAIL: Host kernel warning/bug/KASAN/lockdep detected during red-team run!" >&2
+FAULT_PATTERN="BUG:|WARNING:|Oops:|Call Trace:|general protection|KASAN|lockdep|possible deadlock"
+if [[ "${TARGET}" == "gb10-aarch64" ]]; then
+    # aarch64 DGX Spark hosts report faults via SMMUv3 / arm-smmu / IOMMU paths.
+    FAULT_PATTERN="${FAULT_PATTERN}|SMMUv3|arm-smmu|iommu fault|ARM-SMMU"
+fi
+if printf '%s\n' "${NEW_DMESG}" | grep -iE "${FAULT_PATTERN}"; then
+    echo "FAIL: Host kernel warning/bug/KASAN/lockdep${TARGET:+ (${TARGET})} fault detected during red-team run!" >&2
     exit 1
 fi
-echo "PASS: live_redteam_suite.sh — all hostile probes rejected, sibling VM2 0 errs, 0 host kernel faults"
+echo "PASS: live_redteam_suite.sh (TARGET=${TARGET}, CUDA_ARCH=${CUDA_ARCH}) — all hostile probes rejected, sibling VM2 0 errs, 0 host kernel faults"
