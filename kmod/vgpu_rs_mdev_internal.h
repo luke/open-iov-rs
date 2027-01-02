@@ -521,11 +521,7 @@ struct vgpu_rs_mdev {
 		bool has_work_tok_notif_idx;
 	} chans[VGPU_MDEV_MAX_CHANS];
 	u32 chan_hi_water;                  /* pdb_lock & chan_lock monotonic high-water slot bound (<= ARRAY_SIZE(chans)) */
-	u64 pending_inst_base;              /* pdb_lock: pre-protected VID inst_base before GSP_RM_ALLOC completes */
-	u64 pending_inst_tx_id;             /* pdb_lock: originating rpc_alloc_tx_id for pending_inst_base (P1-4) */
-	u32 pending_inst_root;              /* pdb_lock: originating guest root handle for FREE reconciliation */
-	u32 pending_inst_ho;                /* pdb_lock: originating guest channel handle for FREE reconciliation */
-	bool pending_inst_protected;        /* pdb_lock: true iff mdev_protect_inst_base_ptes succeeded for pending_inst_base */
+	struct vgpu_pending_inst pending_inst; /* pdb_lock: Verus-verified pre-protected VID inst_base FSM (#116) */
 	DECLARE_BITMAP(inst_pdb_bloom, 4096); /* pdb_lock monotonic bloom of 4K VRAM pages containing channel inst+0x200 */
 	struct {
 		bool active;

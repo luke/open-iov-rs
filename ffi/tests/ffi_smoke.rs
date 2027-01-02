@@ -2507,3 +2507,81 @@ fn ffi_set_pd_table_and_rpc_admission_lifecycle() {
         assert_eq!(vgpu_rpc_adm_reset(adm), VGPU_OK);
     }
 }
+
+#[test]
+fn pending_inst_and_dma_unmap_escalation_ffi() {
+    use core::mem::MaybeUninit;
+    use vgpu_ffi::{
+        VGPU_ERR_INVAL, VGPU_OK, VgpuDmaUnmapEscC, VgpuPendingInstC,
+        vgpu_dma_unmap_eval_escalation, vgpu_pending_inst_get_base, vgpu_pending_inst_init,
+        vgpu_pending_inst_mark_protected, vgpu_pending_inst_overlaps,
+        vgpu_pending_inst_reconcile, vgpu_pending_inst_reserve, vgpu_pending_inst_reset,
+        vgpu_pending_inst_rollback, vgpu_pending_inst_take_commit,
+    };
+
+    let mut st = MaybeUninit::<VgpuPendingInstC>::zeroed();
+    let sp = st.as_mut_ptr();
+    let mut was_prot = 0u32;
+    unsafe {
+        assert_eq!(vgpu_pending_inst_init(core::ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_pending_inst_reserve(sp, 0x4000, 1, 0x10, 0x20), 0);
+        assert_eq!(vgpu_pending_inst_init(sp), VGPU_OK);
+        assert_eq!(vgpu_pending_inst_reserve(sp, 0x4001, 1, 0x10, 0x20), 0);
+        assert_eq!(vgpu_pending_inst_reserve(sp, 0x4000, 7, 0x10, 0x20), 1);
+        assert_eq!(vgpu_pending_inst_get_base(sp), 0x4000);
+        assert_eq!(vgpu_pending_inst_overlaps(sp, 0x4200, 8), 1);
+        assert_eq!(vgpu_pending_inst_overlaps(sp, 0x5000, 8), 0);
+        assert_eq!(vgpu_pending_inst_reserve(sp, 0x8000, 8, 0x10, 0x21), 0);
+        assert_eq!(vgpu_pending_inst_rollback(sp, 0x4000, 0), 0);
+        assert_eq!(vgpu_pending_inst_mark_protected(sp, 0x4000), 1);
+        assert_eq!(vgpu_pending_inst_take_commit(sp, 0x4000, &raw mut was_prot), 1);
+        assert_eq!(was_prot, 1);
+        assert_eq!(vgpu_pending_inst_get_base(sp), 0);
+
+        assert_eq!(vgpu_pending_inst_reserve(sp, 0x9000, 11, 0x10, 0x33), 1);
+        assert_eq!(vgpu_pending_inst_reconcile(sp, 0, 0, 0, 0, 0, 0x10, 0x99), 0);
+        assert_eq!(vgpu_pending_inst_reconcile(sp, 0, 0, 0, 0, 1, 0x10, 0), 0x9000);
+        assert_eq!(vgpu_pending_inst_get_base(sp), 0);
+
+        assert_eq!(vgpu_pending_inst_reserve(sp, 0xa000, 12, 0x10, 0x34), 1);
+        assert_eq!(vgpu_pending_inst_reset(sp), VGPU_OK);
+        assert_eq!(vgpu_pending_inst_get_base(sp), 0);
+
+        let mut dec = VgpuDmaUnmapEscC {
+            need_pf_halt: 0,
+            pf_involved: 0,
+            allow_dma_unmap: 0,
+            free_unmap_dmas: 0,
+            clear_vm_channels_on_pf_stop: 0,
+        };
+        assert_eq!(
+            vgpu_dma_unmap_eval_escalation(0, 1, 1, 1, 1, 0, 0, 0, core::ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        // Clean partial unmap: allow_dma_unmap=1, free_unmap_dmas=1, pf_involved=0.
+        assert_eq!(
+            vgpu_dma_unmap_eval_escalation(0, 1, 1, 1, 1, 0, 0, 0, &raw mut dec),
+            VGPU_OK
+        );
+        assert_eq!(dec.pf_involved, 0);
+        assert_eq!(dec.allow_dma_unmap, 1);
+        assert_eq!(dec.free_unmap_dmas, 1);
+        // RPC drain timeout during VM escalation without confirmed PF stop -> fail closed!
+        assert_eq!(
+            vgpu_dma_unmap_eval_escalation(1, 1, 0, 0, 1, 0, 0, 0, &raw mut dec),
+            VGPU_OK
+        );
+        assert_eq!(dec.need_pf_halt, 1);
+        assert_eq!(dec.pf_involved, 1);
+        assert_eq!(dec.allow_dma_unmap, 0);
+        assert_eq!(dec.free_unmap_dmas, 0);
+        // Once PF stop is confirmed -> allow_dma_unmap=1, clear_vm_channels_on_pf_stop=1.
+        assert_eq!(
+            vgpu_dma_unmap_eval_escalation(1, 1, 0, 0, 1, 0, 0, 1, &raw mut dec),
+            VGPU_OK
+        );
+        assert_eq!(dec.allow_dma_unmap, 1);
+        assert_eq!(dec.free_unmap_dmas, 0);
+        assert_eq!(dec.clear_vm_channels_on_pf_stop, 1);
+    }
+}

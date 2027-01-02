@@ -286,11 +286,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		memset(m->chans, 0, sizeof(m->chans));
 		m->chan_hi_water = 0;
-		m->pending_inst_base = 0ULL;
-		m->pending_inst_tx_id = 0ULL;
-		m->pending_inst_root = 0u;
-		m->pending_inst_ho = 0u;
-		m->pending_inst_protected = false;
+		(void)vgpu_pending_inst_reset(&m->pending_inst);
 		bitmap_zero(m->inst_pdb_bloom, 4096);
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		up_write(&m->inst_wr_sem);
@@ -2556,11 +2552,7 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 		down_write(&m->inst_wr_sem);
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		m->chan_hi_water = 0;
-		m->pending_inst_base = 0ULL;
-		m->pending_inst_tx_id = 0ULL;
-		m->pending_inst_root = 0u;
-		m->pending_inst_ho = 0u;
-		m->pending_inst_protected = false;
+		(void)vgpu_pending_inst_reset(&m->pending_inst);
 		bitmap_zero(m->inst_pdb_bloom, 4096);
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		up_write(&m->inst_wr_sem);
@@ -3665,6 +3657,11 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	u32 alias_ch_cnt = 0u;
 	bool has_overlap = false;
 	bool need_vm_escalate = false;
+	bool vm_escalated = false;
+	bool doorbell_drain_ok = true;
+	bool rpc_drain_ok = true;
+	bool roots_freed_ok = true;
+	bool hw_revoke_ok = true;
 	bool free_drain_timed_out = false;
 	bool need_pf_halt = false;
 	u32 unmap_host_cnt = 0u;
@@ -4300,6 +4297,11 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			long drain_rc;
 			unsigned long rflags;
 
+			vm_escalated = true;
+			doorbell_drain_ok = !free_drain_timed_out;
+			rpc_drain_ok = !free_drain_timed_out;
+			roots_freed_ok = false;
+
 			/* chan_lock will be dropped; leave coherent host_inst buffers on
 			 * contig_list for teardown/quarantine rather than freeing inline. */
 			unmap_host_cnt = 0u;
@@ -4342,7 +4344,8 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					pr_err("vgpu_rs[vm%u]: dma_unmap escalation timed out waiting for active_doorbells=0 (cnt=%u)\n",
 					       m->vm_id, READ_ONCE(m->active_doorbells));
 					drained_ok = false;
-					need_pf_halt = true;
+					doorbell_drain_ok = false;
+					rpc_drain_ok = false;
 				}
 			}
 			if (drained_ok) {
@@ -4357,11 +4360,12 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					       mdev_rpc_free_inflight(m) ? 1 : 0,
 					       mdev_rpc_pd_inflight(m) ? 1 : 0);
 					drained_ok = false;
-					need_pf_halt = true;
+					rpc_drain_ok = false;
 				}
 			}
 			if (drained_ok)
 				roots_freed = guest_free_all_root_clients(m);
+			roots_freed_ok = roots_freed;
 			mutex_lock(&m->chan_lock);
 			if (roots_freed) {
 				unsigned long pflags;
@@ -4383,11 +4387,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				down_write(&m->inst_wr_sem);
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				m->chan_hi_water = 0;
-				m->pending_inst_base = 0ULL;
-				m->pending_inst_tx_id = 0ULL;
-				m->pending_inst_root = 0u;
-				m->pending_inst_ho = 0u;
-				m->pending_inst_protected = false;
+				(void)vgpu_pending_inst_reset(&m->pending_inst);
 				bitmap_zero(m->inst_pdb_bloom, 4096);
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				up_write(&m->inst_wr_sem);
@@ -4397,10 +4397,6 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					mdev_rpc_adm_sync_mask_locked(m);
 				}
 				mutex_unlock(&m->pin_lock);
-			} else {
-				/* Drain timeout or VM root teardown failure: retain ownership
-				 * metadata until coordinated PF PCIe stop/reset confirms (P1-5b). */
-				need_pf_halt = true;
 			}
 			pr_warn("vgpu_rs[vm%u]: dma_unmap escalated to quarantined VM root teardown (drained=%d roots_freed=%d) before IOMMU revocation & unpin\n",
 				m->vm_id, drained_ok ? 1 : 0, roots_freed ? 1 : 0);
@@ -4413,24 +4409,40 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	 * by the unmapped [rel_lo .. rel_hi) release envelope so surviving channels'
 	 * in-flight VRAM and unrelated SYSMEM transfers complete uninterrupted
 	 * (Astra PR #4 Round-2 #5). On whole-VM escalation/quarantine, wipe everything. */
-	if (need_vm_escalate || m->teardown_quarantined) {
-		if (!mdev_revoke_vm_hw_mappings_locked(m, true))
-			need_pf_halt = true;
-	} else {
-		if (!mdev_revoke_unmapped_ptes_locked(m, rel_lo, rel_hi))
-			need_pf_halt = true;
-	}
+	if (need_vm_escalate || m->teardown_quarantined)
+		hw_revoke_ok = mdev_revoke_vm_hw_mappings_locked(m, true);
+	else
+		hw_revoke_ok = mdev_revoke_unmapped_ptes_locked(m, rel_lo, rel_hi);
 
-	/* Catastrophic hardware escalation + concurrent sibling synchronization:
+	/* Catastrophic hardware escalation + concurrent sibling synchronization via
+	 * Verus-verified vgpu_dma_unmap_eval_escalation() (C-1 / #116):
 	 * If this unmap requires PF halt OR any sibling has already entered PF stop
 	 * (d->pf_fatal_reset), drop per-mdev locks and wait for the single shared PF
 	 * stop leader's confirmed vs failed result (Astra R10 #10 & #11). */
 	{
-		bool pf_involved = need_pf_halt || READ_ONCE(d->pf_fatal_reset);
-		bool allow_dma_unmap = true;
+		struct vgpu_dma_unmap_esc esc = { 0 };
+		bool pf_fatal_now = READ_ONCE(d->pf_fatal_reset);
+		bool allow_dma_unmap = false;
 		bool owner_ok = true;
+		int32_t esc_rc;
 
-		if (pf_involved) {
+		esc_rc = vgpu_dma_unmap_eval_escalation(vm_escalated ? 1u : 0u,
+							doorbell_drain_ok ? 1u : 0u,
+							rpc_drain_ok ? 1u : 0u,
+							roots_freed_ok ? 1u : 0u,
+							hw_revoke_ok ? 1u : 0u,
+							need_pf_halt ? 1u : 0u,
+							pf_fatal_now ? 1u : 0u,
+							0u, &esc);
+		if (esc_rc != VGPU_OK) {
+			/* Fail-closed fallback on unexpected ABI error. */
+			esc.need_pf_halt = 1u;
+			esc.pf_involved = 1u;
+			esc.allow_dma_unmap = 0u;
+			esc.free_unmap_dmas = 0u;
+			esc.clear_vm_channels_on_pf_stop = 0u;
+		}
+		if (esc.pf_involved != 0u) {
 			bool pf_stop_confirmed;
 
 			mutex_unlock(&m->pin_lock);
@@ -4441,8 +4453,22 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				owner_ok = mdev_quarantine_ensure_owner(d);
 				WARN_ON_ONCE(!owner_ok);
 			}
+			esc_rc = vgpu_dma_unmap_eval_escalation(vm_escalated ? 1u : 0u,
+								doorbell_drain_ok ? 1u : 0u,
+								rpc_drain_ok ? 1u : 0u,
+								roots_freed_ok ? 1u : 0u,
+								hw_revoke_ok ? 1u : 0u,
+								need_pf_halt ? 1u : 0u,
+								pf_fatal_now ? 1u : 0u,
+								pf_stop_confirmed ? 1u : 0u,
+								&esc);
+			if (esc_rc != VGPU_OK) {
+				esc.allow_dma_unmap = 0u;
+				esc.free_unmap_dmas = 0u;
+				esc.clear_vm_channels_on_pf_stop = 0u;
+			}
 			mutex_lock(&m->chan_lock);
-			if (pf_stop_confirmed) {
+			if (esc.clear_vm_channels_on_pf_stop != 0u) {
 				unsigned long pflags;
 				u32 pci;
 
@@ -4462,21 +4488,17 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				down_write(&m->inst_wr_sem);
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				m->chan_hi_water = 0;
-				m->pending_inst_base = 0ULL;
-				m->pending_inst_tx_id = 0ULL;
-				m->pending_inst_root = 0u;
-				m->pending_inst_ho = 0u;
-				m->pending_inst_protected = false;
+				(void)vgpu_pending_inst_reset(&m->pending_inst);
 				bitmap_zero(m->inst_pdb_bloom, 4096);
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				up_write(&m->inst_wr_sem);
 			}
 			mutex_lock(&m->pt_lock);
 			mutex_lock(&m->pin_lock);
-			allow_dma_unmap = pf_stop_confirmed;
 			unmap_host_cnt = 0u;
 		}
-		free_unmap_dmas = allow_dma_unmap && !pf_involved;
+		allow_dma_unmap = (esc.allow_dma_unmap != 0u);
+		free_unmap_dmas = (esc.free_unmap_dmas != 0u);
 
 		/* Release VFIO external pins for [iova..end) cleanly in BOTH branches:
 		 * - When hardware stop / isolation is CONFIRMED (`allow_dma_unmap == true`):
@@ -5007,6 +5029,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	    vgpu_fence_queue_init(m->fence_q) != VGPU_OK ||
 	    vgpu_set_pd_init(m->set_pd_tbl) != VGPU_OK ||
 	    vgpu_rpc_adm_init(m->rpc_adm) != VGPU_OK ||
+	    vgpu_pending_inst_init(&m->pending_inst) != VGPU_OK ||
 	    vgpu_bar1_scratch_set_hash_key_v1(m->bar1_scratch, d->pt_hash_key[0],
 					      d->pt_hash_key[1]) != VGPU_OK ||
 	    vgpu_vas_scratch_set_hash_key_v1(m->vas_scratch, d->pt_hash_key[0],

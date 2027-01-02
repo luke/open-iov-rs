@@ -1,0 +1,43 @@
+[package]
+name = "vgpu-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vgpu-core = { path = "../core" }
+vgpu-hw = { path = "../hw" }
+vgpu-ffi = { path = "../ffi" }
+vgpu-coord = { path = "../coord" }
+
+[[bin]]
+name = "fuzz_rpc_med"
+path = "fuzz_targets/fuzz_rpc_med.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gmmu_mirror"
+path = "fuzz_targets/fuzz_gmmu_mirror.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ce_shadow_scan"
+path = "fuzz_targets/fuzz_ce_shadow_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_coord_wire"
+path = "fuzz_targets/fuzz_coord_wire.rs"
+test = false
+doc = false
+bench = false

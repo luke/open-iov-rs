@@ -25,7 +25,8 @@ use vgpu_core::bar1_rebar::{
 };
 use vgpu_core::release::{ReleaseError, ReleaseMachine, ReleaseState};
 use vgpu_core::rpc_ctrl::{
-    MAX_SET_PD3, RpcAdmissionState, SetPdCommitOutcome, SetPdSlot, SetPdTable,
+    DmaUnmapEscDecision, MAX_SET_PD3, PendingInstState, RpcAdmissionState, SetPdCommitOutcome,
+    SetPdSlot, SetPdTable, eval_dma_unmap_escalation,
 };
 use vgpu_core::submission::{
     Bar1SyncState, ChannelLifecycle, ChannelSubmitState, DoorbellTicket, FenceProgress, FenceQueue,
@@ -41,6 +42,7 @@ const VGPU_RELEASE_MAGIC: u32 = 0x5647_524c; // "VGRL"
 const VGPU_FENCEQ_MAGIC: u32 = 0x5647_4651; // "VGFQ"
 const VGPU_SETPD_MAGIC: u32 = 0x5647_5044; // "VGPD"
 const VGPU_RPCADM_MAGIC: u32 = 0x5647_5241; // "VGRA"
+const VGPU_PINST_MAGIC: u32 = 0x5647_5049; // "VGPI"
 
 // ---------------------------------------------------------------------------
 // 1. Verus-verified ReleaseMachine FFI
@@ -2203,6 +2205,373 @@ pub unsafe extern "C" fn vgpu_rpc_adm_status(
                 untracked_active: u32::from(s.state.untracked_active),
                 quarantined: u32::from(s.state.quarantined),
                 unmap_inval_active: u32::from(s.state.unmap_inval_active),
+            },
+        );
+    }
+    VGPU_OK
+}
+
+// ---------------------------------------------------------------------------
+// 8. Verus-verified PendingInstState & DmaUnmapEscDecision FFI (#116)
+// ---------------------------------------------------------------------------
+
+/// Caller-allocated C ABI storage for Verus [`PendingInstState`] (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VgpuPendingInstC {
+    pub magic: u32,
+    pub active: u8,
+    pub is_protected: u8,
+    pub pad: [u8; 2],
+    pub inst_base: u64,
+    pub tx_id: u64,
+    pub root: u32,
+    pub ho: u32,
+}
+
+const _: [(); 32] = [(); size_of::<VgpuPendingInstC>()];
+
+/// C ABI decision struct for [`eval_dma_unmap_escalation`] (20 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VgpuDmaUnmapEscC {
+    pub need_pf_halt: u32,
+    pub pf_involved: u32,
+    pub allow_dma_unmap: u32,
+    pub free_unmap_dmas: u32,
+    pub clear_vm_channels_on_pf_stop: u32,
+}
+
+const _: [(); 20] = [(); size_of::<VgpuDmaUnmapEscC>()];
+
+#[inline]
+fn pending_inst_from_c(c: &VgpuPendingInstC) -> Result<PendingInstState, i32> {
+    if c.magic != VGPU_PINST_MAGIC || c.active > 1 || c.is_protected > 1 {
+        return Err(VGPU_ERR_INVAL);
+    }
+    let active = c.active != 0;
+    let protected = c.is_protected != 0;
+    if !active {
+        if c.inst_base != 0 || c.tx_id != 0 || c.root != 0 || c.ho != 0 || protected {
+            return Err(VGPU_ERR_INVAL);
+        }
+    } else if c.inst_base == 0
+        || (c.inst_base & 0xfffu64) != 0
+        || c.inst_base > u64::MAX - 0x1000u64
+    {
+        return Err(VGPU_ERR_INVAL);
+    }
+    Ok(PendingInstState {
+        active,
+        protected,
+        inst_base: c.inst_base,
+        tx_id: c.tx_id,
+        root: c.root,
+        ho: c.ho,
+    })
+}
+
+#[inline]
+fn pending_inst_to_c(s: PendingInstState) -> VgpuPendingInstC {
+    VgpuPendingInstC {
+        magic: VGPU_PINST_MAGIC,
+        active: u8::from(s.active),
+        is_protected: u8::from(s.protected),
+        pad: [0; 2],
+        inst_base: s.inst_base,
+        tx_id: s.tx_id,
+        root: s.root,
+        ho: s.ho,
+    }
+}
+
+/// Initializes a caller-allocated [`VgpuPendingInstC`] to the empty state.
+///
+/// # Safety
+/// `st` must be non-null, aligned, and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_pending_inst_init(st: *mut VgpuPendingInstC) -> i32 {
+    if st.is_null() || !st.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `st` validated non-null and aligned.
+    unsafe {
+        ptr::write(st, pending_inst_to_c(PendingInstState::new()));
+    }
+    VGPU_OK
+}
+
+/// Reserves `inst_base` before submitting channel `GSP_RM_ALLOC` (`A-2` / `P1-4`).
+/// Returns `1` on reservation, `0` on rejection (busy, invalid/unaligned, or overflow).
+///
+/// # Safety
+/// `st` must point to an initialized [`VgpuPendingInstC`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_pending_inst_reserve(
+    st: *mut VgpuPendingInstC,
+    inst_base: u64,
+    tx_id: u64,
+    root: u32,
+    ho: u32,
+) -> u32 {
+    if st.is_null() || !st.is_aligned() {
+        return 0;
+    }
+    // SAFETY: `st` validated non-null and aligned.
+    let raw = unsafe { ptr::read(st) };
+    let Ok(mut state) = pending_inst_from_c(&raw) else {
+        return 0;
+    };
+    let ok = state.reserve(inst_base, tx_id, root, ho);
+    if ok {
+        // SAFETY: `st` validated non-null and aligned.
+        unsafe {
+            ptr::write(st, pending_inst_to_c(state));
+        }
+    }
+    u32::from(ok)
+}
+
+/// Marks the active reservation for `inst_base` as PTE-protected (`1` on match, `0` otherwise).
+///
+/// # Safety
+/// `st` must point to an initialized [`VgpuPendingInstC`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_pending_inst_mark_protected(
+    st: *mut VgpuPendingInstC,
+    inst_base: u64,
+) -> u32 {
+    if st.is_null() || !st.is_aligned() {
+        return 0;
+    }
+    // SAFETY: `st` validated non-null and aligned.
+    let raw = unsafe { ptr::read(st) };
+    let Ok(mut state) = pending_inst_from_c(&raw) else {
+        return 0;
+    };
+    let ok = state.mark_protected(inst_base);
+    if ok {
+        // SAFETY: `st` validated non-null and aligned.
+        unsafe {
+            ptr::write(st, pending_inst_to_c(state));
+        }
+    }
+    u32::from(ok)
+}
+
+/// Rolls back `inst_base` ONLY if `definitely_rejected != 0` (`P1-3`).
+/// Returns the cleared `inst_base` (or `0` if retained/unmatched).
+///
+/// # Safety
+/// `st` must point to an initialized [`VgpuPendingInstC`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_pending_inst_rollback(
+    st: *mut VgpuPendingInstC,
+    inst_base: u64,
+    definitely_rejected: u32,
+) -> u64 {
+    if st.is_null() || !st.is_aligned() {
+        return 0;
+    }
+    // SAFETY: `st` validated non-null and aligned.
+    let raw = unsafe { ptr::read(st) };
+    let Ok(mut state) = pending_inst_from_c(&raw) else {
+        return 0;
+    };
+    let cleared = state.rollback(inst_base, definitely_rejected != 0);
+    if cleared != 0 {
+        // SAFETY: `st` validated non-null and aligned.
+        unsafe {
+            ptr::write(st, pending_inst_to_c(state));
+        }
+    }
+    cleared
+}
+
+/// Consumes a matching pending reservation on channel commit.
+/// Returns `1` on match (and writes `was_protected` into `out_was_protected` if non-null), `0` otherwise.
+///
+/// # Safety
+/// `st` must point to an initialized [`VgpuPendingInstC`]; `out_was_protected` may be null or aligned/writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_pending_inst_take_commit(
+    st: *mut VgpuPendingInstC,
+    inst_base: u64,
+    out_was_protected: *mut u32,
+) -> u32 {
+    if !out_was_protected.is_null() {
+        if !out_was_protected.is_aligned() {
+            return 0;
+        }
+        // SAFETY: `out_was_protected` validated non-null and aligned.
+        unsafe {
+            ptr::write(out_was_protected, 0);
+        }
+    }
+    if st.is_null() || !st.is_aligned() {
+        return 0;
+    }
+    // SAFETY: `st` validated non-null and aligned.
+    let raw = unsafe { ptr::read(st) };
+    let Ok(mut state) = pending_inst_from_c(&raw) else {
+        return 0;
+    };
+    let (matched, was_protected) = state.take_on_commit(inst_base);
+    if matched {
+        // SAFETY: `st` validated non-null and aligned.
+        unsafe {
+            ptr::write(st, pending_inst_to_c(state));
+        }
+        if !out_was_protected.is_null() {
+            // SAFETY: `out_was_protected` validated non-null and aligned.
+            unsafe {
+                ptr::write(out_was_protected, u32::from(was_protected));
+            }
+        }
+    }
+    u32::from(matched)
+}
+
+/// Reconciles an unresolved pending reservation on FREE or DMA-unmap tx_id cleanup (`P1-4`).
+/// Returns the cleared `inst_base` (or `0` if unmatched).
+///
+/// # Safety
+/// `st` must point to an initialized [`VgpuPendingInstC`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_pending_inst_reconcile(
+    st: *mut VgpuPendingInstC,
+    by_tx_id: u32,
+    tx_id: u64,
+    cleared_untracked: u32,
+    matched_tx: u64,
+    is_root_free: u32,
+    hr: u32,
+    ho: u32,
+) -> u64 {
+    if st.is_null() || !st.is_aligned() {
+        return 0;
+    }
+    // SAFETY: `st` validated non-null and aligned.
+    let raw = unsafe { ptr::read(st) };
+    let Ok(mut state) = pending_inst_from_c(&raw) else {
+        return 0;
+    };
+    let cleared = state.reconcile(
+        by_tx_id != 0,
+        tx_id,
+        cleared_untracked != 0,
+        matched_tx,
+        is_root_free != 0,
+        hr,
+        ho,
+    );
+    if cleared != 0 {
+        // SAFETY: `st` validated non-null and aligned.
+        unsafe {
+            ptr::write(st, pending_inst_to_c(state));
+        }
+    }
+    cleared
+}
+
+/// Returns the active pending `inst_base` (or `0` if inactive or invalid).
+///
+/// # Safety
+/// `st` must point to an initialized [`VgpuPendingInstC`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_pending_inst_get_base(st: *const VgpuPendingInstC) -> u64 {
+    if st.is_null() || !st.is_aligned() {
+        return 0;
+    }
+    // SAFETY: `st` validated non-null and aligned.
+    let raw = unsafe { ptr::read(st) };
+    let Ok(state) = pending_inst_from_c(&raw) else {
+        return 0;
+    };
+    if state.active { state.inst_base } else { 0 }
+}
+
+/// Returns `1` iff the active 4 KiB pending instance block overlaps `[pa, pa + len)`.
+///
+/// # Safety
+/// `st` must point to an initialized [`VgpuPendingInstC`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_pending_inst_overlaps(
+    st: *const VgpuPendingInstC,
+    pa: u64,
+    len: u64,
+) -> u32 {
+    if st.is_null() || !st.is_aligned() {
+        return 0;
+    }
+    // SAFETY: `st` validated non-null and aligned.
+    let raw = unsafe { ptr::read(st) };
+    let Ok(state) = pending_inst_from_c(&raw) else {
+        return 0;
+    };
+    u32::from(state.overlaps_range(pa, len))
+}
+
+/// Unconditionally clears a pending reservation during full teardown/reset.
+/// Always reinitializes the storage to the clean empty state (fail-safe even if
+/// prior bytes were uninitialized or corrupted).
+///
+/// # Safety
+/// `st` must be non-null, aligned, and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_pending_inst_reset(st: *mut VgpuPendingInstC) -> i32 {
+    if st.is_null() || !st.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    let mut state = PendingInstState::new();
+    state.reset();
+    // SAFETY: `st` validated non-null and aligned.
+    unsafe {
+        ptr::write(st, pending_inst_to_c(state));
+    }
+    VGPU_OK
+}
+
+/// Evaluates the Verus-verified `VFIO_DMA_UNMAP` escalation & IOMMU unmap safety
+/// decision (`C-1` / `#116`), writing the fail-closed outcome into `out_dec`.
+///
+/// # Safety
+/// `out_dec` must be non-null, aligned, and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_dma_unmap_eval_escalation(
+    need_vm_escalate: u32,
+    doorbell_drain_ok: u32,
+    rpc_drain_ok: u32,
+    roots_freed_ok: u32,
+    hw_revoke_ok: u32,
+    need_pf_halt_in: u32,
+    pf_fatal_already: u32,
+    pf_stop_confirmed: u32,
+    out_dec: *mut VgpuDmaUnmapEscC,
+) -> i32 {
+    if out_dec.is_null() || !out_dec.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    let d: DmaUnmapEscDecision = eval_dma_unmap_escalation(
+        need_vm_escalate != 0,
+        doorbell_drain_ok != 0,
+        rpc_drain_ok != 0,
+        roots_freed_ok != 0,
+        hw_revoke_ok != 0,
+        need_pf_halt_in != 0,
+        pf_fatal_already != 0,
+        pf_stop_confirmed != 0,
+    );
+    // SAFETY: `out_dec` validated non-null and aligned.
+    unsafe {
+        ptr::write(
+            out_dec,
+            VgpuDmaUnmapEscC {
+                need_pf_halt: u32::from(d.need_pf_halt),
+                pf_involved: u32::from(d.pf_involved),
+                allow_dma_unmap: u32::from(d.allow_dma_unmap),
+                free_unmap_dmas: u32::from(d.free_unmap_dmas),
+                clear_vm_channels_on_pf_stop: u32::from(d.clear_vm_channels_on_pf_stop),
             },
         );
     }
