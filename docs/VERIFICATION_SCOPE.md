@@ -69,7 +69,7 @@ Kani performs bounded model checking (`CBMC`) on `49` harnesses covering **`132 
 | `mdev_ffi.rs` | `26 / 27` | **100% of `HandleMap` (`6/6`), `TokenMap` (`7/7`), `GuestBar0` (`12/12`), and `vgpu_rpc_encode_reply` (`1/1`)**; uncovered: non-TCB `vgpu_rm_raw_rpc` (`1`) |
 | `boot_ffi.rs` | `1 / 40` | `vgpu_rpc_decode_record` (`1/1` TCB symbol in `boot_ffi.rs`); uncovered: non-TCB host boot/staging/teardown FFI (`vgpu_fw_*`, `vgpu_wpr_*`, `vgpu_gb202_*`, `vgpu_gb20b_*`, `vgpu_boot_*`, `39`, covered by `vgpu-hw` unit/sim tests) |
 
-Several harnesses use bounded container sizes or traces to keep CBMC tractable (e.g., `HEAP_MAX_BLOCKS_128G = 8` under `#[cfg(kani)]`, `pb_cap = 64`/`256`, `gpe_cap = 8`, 2-entry `HandleMap`/`TokenMap`, 16-byte `PreCopy` arrays, and minimal mock callbacks for `vgpu_mdev_handle_rpc_v2` / `vgpu_ce_scan_pb_v1` / `vgpu_bar1_mirror_*` / `vgpu_vas_mirror_*`).
+Several harnesses use bounded container sizes or traces to keep CBMC tractable (e.g., `HEAP_MAX_BLOCKS_128G = 8`, `MAX_SLICES = 4`, `MAX_SCRUB_OPS = 2`, `MAX_RM_ALLOCS = 4`, and `MAX_HANDLES = MAX_TOKENS = 4` under `#[cfg(kani)]` while Verus verifies full production capacities `65536`/`32`/`8`/`64`/`256`; `pb_cap = 64`/`256`, `gpe_cap = 8`, 16-byte `PreCopy` arrays, and minimal mock callbacks for `vgpu_mdev_handle_rpc_v2` / `vgpu_ce_scan_pb_v1` / `vgpu_bar1_mirror_*` / `vgpu_vas_mirror_*`).
 
 ---
 

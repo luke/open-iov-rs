@@ -2701,7 +2701,7 @@ fn prove_tokenmap_storage_and_purge_isolation() {
 }
 
 #[kani::proof]
-#[kani::unwind(33)]
+#[kani::unwind(9)]
 fn prove_fbheap_ffi_init_build_and_avail() {
     assert_eq!(vgpu_fbheap_storage_size(), size_of::<VgpuFbHeap>());
     unsafe {
@@ -2720,7 +2720,7 @@ fn prove_fbheap_ffi_init_build_and_avail() {
 }
 
 #[kani::proof]
-#[kani::unwind(33)]
+#[kani::unwind(9)]
 fn prove_fbheap_ffi_scrub_and_avail() {
     unsafe {
         let mut h = VgpuFbHeap::built_for_kani();
@@ -2745,7 +2745,7 @@ fn prove_fbheap_ffi_scrub_and_avail() {
 }
 
 #[kani::proof]
-#[kani::unwind(33)]
+#[kani::unwind(9)]
 fn prove_fbheap_ffi_alloc_and_in_slice() {
     unsafe {
         assert_eq!(vgpu_fbheap_in_slice(ptr::null(), ptr::null(), 0, 4096), 0);
@@ -2776,7 +2776,7 @@ fn prove_fbheap_ffi_alloc_and_in_slice() {
 }
 
 #[kani::proof]
-#[kani::unwind(33)]
+#[kani::unwind(9)]
 fn prove_fbheap_ffi_release_slice() {
     unsafe {
         let (mut h, sh) = VgpuFbHeap::assigned_for_kani();
