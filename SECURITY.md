@@ -3,7 +3,7 @@
 This document gives a plain, unvarnished account of how `open-iov-rs` is designed for security, what we have formally verified and red-teamed, what remains **unverified or structurally limited**, and where `open-iov-rs` should—and should **not**—be deployed today.
 
 > [!WARNING]
-> **Bottom Line:** `open-iov-rs` is experimental kernel software that mediates consumer and workstation NVIDIA GPUs that have **no hardware SR-IOV** and **no Confidential Computing (TEE)**. We have invested heavily in defense-in-depth, formal verification (`core/` + `ffi/`), link-time panic-freedom, fuzzing, and live hostile-guest red-teaming—but roughly **82% of the codebase is unverified C/Rust**, all guests share one **closed-source NVIDIA GSP-RM firmware** instance, and there has been **no independent human security audit** yet.
+> **Bottom Line:** `open-iov-rs` is an **actively hardened, pre-1.0 out-of-tree Linux kernel driver** mediating consumer and workstation NVIDIA GPUs that have **no hardware SR-IOV** and **no Confidential Computing (TEE)**. We have invested heavily in defense-in-depth, formal verification (`core/` + `ffi/`), link-time panic-freedom, fuzzing, and live hostile-guest red-teaming—but roughly **82% of the codebase is unverified C/Rust**, all guests share one **closed-source NVIDIA GSP-RM firmware** instance, and there has been **no independent human security audit** yet.
 >
 > - **Reasonable fit today:** Homelabs, private AI workstations, internal dev/CI/research clusters, and trusted or semi-trusted multi-tenant environments where defense-in-depth, VRAM isolation, and crash containment are valuable.
 > - **Not a fit today:** Hostile, untrusted public multi-tenant cloud workloads requiring hardware-enforced isolation or side-channel resistance.

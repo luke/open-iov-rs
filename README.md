@@ -4,7 +4,7 @@
 > **Part of the [Open-IOV](https://open-iov.org) project by Arthur Rasmusson ([@arthurrasmusson](https://github.com/arthurrasmusson)).**
 > This work builds directly on the origin of the idea and proof-of-concept in **[arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov)** — read Arthur's writeup **[Open-IOV: vGSP](https://vgpu.io/blog/open-iov-vgsp/)** for the pioneering RTX 2080 (TU104) breakthrough that showed unmodified NVIDIA guest drivers can run over an open-source GSP-RM VFIO-mdev layer without patching drivers, firmware, or hypervisors. This Rust implementation with a Verus-verified isolation core (`core/`) is intended to live under Open-IOV.
 
-**Experimental Rust vGPU with a Verus-verified isolation core (`core/`, ~18% of the codebase) for NVIDIA Turing (`TU10x`/`TU11x`, verified on RTX 2080 SUPER Max-Q `TU104`), Ampere (`GA10x`, verified on RTX 3090 `GA102`), Ada Lovelace (`AD10x`), Blackwell (`GB20x`, verified on RTX 5090 `GB202`), and GB10 / GB20B (NVIDIA DGX Spark `aarch64` `0FB`) on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
+**Pre-1.0 Rust vGPU with a Verus-verified isolation core (`core/`, ~18% of the codebase) for NVIDIA Turing (`TU10x`/`TU11x`, verified on RTX 2080 SUPER Max-Q `TU104`), Ampere (`GA10x`, verified on RTX 3090 `GA102`), Ada Lovelace (`AD10x`), Blackwell (`GB20x`, verified on RTX 5090 `GB202`), and GB10 / GB20B (NVIDIA DGX Spark `aarch64` `0FB`) on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
 
 `open-iov-rs` partitions **up to 8 physical NVIDIA GPUs per host** (Multi-PF `bdf=<bdf1>,<bdf2>,...`) across discrete RTX 20xx/30xx/40xx/50xx GPUs into isolated, contiguous 2 MiB-aligned real VRAM slices (`vgpu_rs-512m`, `vgpu_rs-1g`, `vgpu_rs-2g`, `vgpu_rs-4g`, `vgpu_rs-8g`) with up to **32 simultaneous active / 128 parked VMs per GPU**, elastic **evict & resize-on-resume without VM reboot** (`vram_evict`, `vram_resume_mb`), and native 8 GiB PF ReBAR EPT BAR1 (or legacy 256 MiB BAR1 EPT + trapped fallback), and partitions unified-memory DGX Spark GB10 (`aarch64`, `0FB`) GPUs across isolated KVM guests over IOMMU-pinned guest sysmem — combining a Verus-verified `#![no_std]` `#![forbid(unsafe_code)]` Rust isolation core (`core/`, 19/19 modules live-wired), Kani bounded model checking on the `unsafe` C ABI (`ffi/`, `52` harnesses covering `165/165` (`100%`) `TCB_SYMS` and `174/220` exports), an unverified `hw/` Rust hardware/driver-protocol layer, a zero-dependency single-host Rust coordinator (`coord/`, `vgpu-rs-coord`), and an unverified Linux VFIO-mdev C kernel module (`kmod/`). See [`SECURITY.md`](SECURITY.md) for our honest security posture, threat model, open issues, and residual risks, and [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact proved properties and assumptions.
 
@@ -128,14 +128,14 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 
 ---
 
-## Status: experimental
+## Status: pre-1.0 (actively hardened)
 
 > [!WARNING]
-> This is experimental kernel code that takes full control of a GPU. It can crash the host or lose data. Do not rely on it to isolate guests you do not trust.
+> This is a pre-1.0 out-of-tree Linux kernel driver that takes full control of a GPU over NVIDIA's undocumented GSP-RM firmware ABI. It can crash the host or lose data. Do not rely on it to isolate untrusted public multi-tenant guests — see [`SECURITY.md`](SECURITY.md) for the honest posture and open risks.
 
 **What has been tested**
 
-- Three GPU models: GeForce RTX 3090 (GA102, 24 GiB, `x86_64`), GeForce RTX 5090 (GB202, 32 GiB, `x86_64`), and NVIDIA DGX Spark GB10 (GB20B, `0FB` unified sysmem, `aarch64`).
+- Four GPU models: GeForce RTX 2080 SUPER Max-Q (TU104, 8 GiB, `x86_64`), GeForce RTX 3090 (GA102, 24 GiB, `x86_64`), GeForce RTX 5090 (GB202, 32 GiB, `x86_64`), and NVIDIA DGX Spark GB10 (GB20B, `0FB` unified sysmem, `aarch64`).
 - Linux `7.0` hosts: Proxmox VE `7.0` (`7.0.14-25/28-pve`, RTX 3090 bare metal), Ubuntu `7.0` (`7.0.0-44-generic`, RTX 5090 inside a nested VFIO L1 test host), and DGX OS / Ubuntu `7.0` (`7.0.0-1019-nvidia` `aarch64`, DGX Spark bare metal).
 - Linux guests running unmodified NVIDIA `570.144` (GA102/GB202) and `580.178.04` (GB10 `aarch64`, up to 9 concurrent VMs covering CUDA `sm_121`, Vulkan `1.4.312`, and OpenGL `4.6.0`).
 - Windows Server 2022 guests running the unmodified NVIDIA `572.83` WDDM driver on both RTX 3090 and RTX 5090 (including concurrent Windows + Linux dual-OS runs on both GPUs).
