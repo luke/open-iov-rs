@@ -1019,7 +1019,12 @@ impl RpcAdmissionState {
         ensures
             final(self).wf(),
             ok <==> (old(self).ctrl_inflight && old(self).active_ctrl_tx_id == tx_id),
-            ok ==> (!final(self).ctrl_inflight && final(self).active_ctrl_tx_id == 0),
+            ok ==> (
+                !final(self).ctrl_inflight
+                && final(self).active_ctrl_tx_id == 0
+                && spec_same_untracked(*final(self), *old(self))
+                && final(self).quarantined == old(self).quarantined
+            ),
             !ok ==> (*final(self) == *old(self)),
     {
         if !self.ctrl_inflight || self.active_ctrl_tx_id != tx_id {
@@ -1043,7 +1048,11 @@ impl RpcAdmissionState {
                 && !old(self).unmap_inval_active
                 && !old(self).free_inflight
             ),
-            ok ==> final(self).free_inflight,
+            ok ==> (
+                final(self).free_inflight
+                && spec_same_untracked(*final(self), *old(self))
+                && final(self).quarantined == old(self).quarantined
+            ),
             !ok ==> (*final(self) == *old(self)),
     {
         if self.quarantined || !admission_open || self.unmap_inval_active || self.free_inflight {
@@ -1060,6 +1069,8 @@ impl RpcAdmissionState {
         ensures
             final(self).wf(),
             !final(self).free_inflight,
+            spec_same_untracked(*final(self), *old(self)),
+            final(self).quarantined == old(self).quarantined,
     {
         self.free_inflight = false;
     }
@@ -1071,7 +1082,11 @@ impl RpcAdmissionState {
         ensures
             final(self).wf(),
             ok <==> (!old(self).quarantined && admission_open && !old(self).pd_inflight),
-            ok ==> final(self).pd_inflight,
+            ok ==> (
+                final(self).pd_inflight
+                && spec_same_untracked(*final(self), *old(self))
+                && final(self).quarantined == old(self).quarantined
+            ),
             !ok ==> (*final(self) == *old(self)),
     {
         if self.quarantined || !admission_open || self.pd_inflight {
@@ -1088,6 +1103,8 @@ impl RpcAdmissionState {
         ensures
             final(self).wf(),
             !final(self).pd_inflight,
+            spec_same_untracked(*final(self), *old(self)),
+            final(self).quarantined == old(self).quarantined,
     {
         self.pd_inflight = false;
     }
@@ -1123,14 +1140,15 @@ impl RpcAdmissionState {
     }
 
     /// Resets admission state for a clean VM restart iff all locally tracked RPC
-    /// classes are drained (caller is still responsible for confirming external
-    /// teardown prerequisites such as doorbell drain and root-client free).
+    /// classes are drained AND no VFIO DMA-unmap invalidation window is active
+    /// (`R2-01`). Caller is still responsible for confirming external teardown
+    /// prerequisites such as doorbell drain and root-client free.
     pub fn reset_for_reacquire(&mut self) -> (ok: bool)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            ok <==> spec_all_rpcs_drained(*old(self)),
+            ok <==> (spec_all_rpcs_drained(*old(self)) && !old(self).unmap_inval_active),
             ok ==> (
                 !final(self).quarantined
                 && !final(self).unmap_inval_active
@@ -1140,7 +1158,7 @@ impl RpcAdmissionState {
             ),
             !ok ==> (*final(self) == *old(self)),
     {
-        if !self.all_rpcs_drained() {
+        if !self.all_rpcs_drained() || self.unmap_inval_active {
             return false;
         }
         let saved_seq = self.tx_seq;

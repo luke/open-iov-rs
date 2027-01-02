@@ -3862,17 +3862,13 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		m->rpc_alloc_is_chan = false;
 		m->rpc_alloc_submitted = false;
 		m->rpc_alloc_ambiguous_reply = false;
-		if (!bounce_tx_id && m->rpc_adm) {
-			(void)vgpu_rpc_adm_end_alloc(m->rpc_adm, bounce_tx_id);
-			mdev_rpc_adm_sync_mask_locked(m);
-		}
 		mutex_unlock(&m->pin_lock);
 		for (rbi = 0; rbi < rb_host_cnt; rbi++)
 			mdev_free_contig_by_dma(m, rb_host_dmas[rbi]);
 		mdev_finalize_rpc_bounces(m, bounce_tx_id, bounce_rb, bounce_ambig);
 		if (bounce_tx_id) {
 			mutex_lock(&m->pin_lock);
-			if (m->rpc_adm) {
+			if (m->rpc_adm && mdev_rpc_alloc_inflight(m)) {
 				(void)vgpu_rpc_adm_end_alloc(m->rpc_adm, bounce_tx_id);
 				mdev_rpc_adm_sync_mask_locked(m);
 			}

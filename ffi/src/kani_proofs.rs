@@ -3543,6 +3543,10 @@ fn prove_rpc_admission_ffi_untracked_and_drain() {
         assert_eq!(vgpu_rpc_adm_clear_untracked(ap), VGPU_OK);
         assert_eq!(vgpu_rpc_adm_status(ap, &mut st), VGPU_OK);
         assert_eq!(st.all_drained, 1);
+        // Active unmap_inval_active blocks reset even when all RPCs are drained (R2-01).
+        assert_eq!(vgpu_rpc_adm_set_unmap_inval(ap, 1), VGPU_OK);
+        assert_eq!(vgpu_rpc_adm_reset(ap), VGPU_ERR_DENIED);
+        assert_eq!(vgpu_rpc_adm_set_unmap_inval(ap, 0), VGPU_OK);
         assert_eq!(vgpu_rpc_adm_reset(ap), VGPU_OK);
     }
 }

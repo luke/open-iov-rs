@@ -295,17 +295,15 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		up_write(&m->inst_wr_sem);
 		memset(m->tsgs, 0, sizeof(m->tsgs));
+		/* Keep set_pd_tbl quarantined across teardown/unpin and NEVER reset
+		 * rpc_adm here: failed root teardown must retain unresolved untracked
+		 * ALLOC ownership evidence, and a concurrent VFIO DMA unmap must never
+		 * have unmap_inval_active cleared prematurely (Astra R2-01, R2-02). */
 		if (m->set_pd_tbl)
-			(void)vgpu_set_pd_reset(m->set_pd_tbl);
+			(void)vgpu_set_pd_quarantine(m->set_pd_tbl);
 		mdev_alloc_mem_clear_all_locked(m);
 		if (m->fence_q)
 			(void)vgpu_fence_queue_reset(m->fence_q);
-		mutex_lock(&m->pin_lock);
-		if (m->rpc_adm) {
-			(void)vgpu_rpc_adm_reset(m->rpc_adm);
-			mdev_rpc_adm_sync_mask_locked(m);
-		}
-		mutex_unlock(&m->pin_lock);
 		memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 		memset(m->fence_unapplied_pt, 0, sizeof(m->fence_unapplied_pt));
 		m->mmu_flush_pending = false;
@@ -1759,6 +1757,46 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 	return 0;
 }
 
+/* Cleanly reset both verified control-plane FSMs only when the session is
+ * non-quarantined, all RPCs are drained, and no VFIO DMA unmap invalidation
+ * window is active (Astra R2-01, R2-02, R2-04). Caller holds chan_lock. */
+static bool mdev_reset_ctrl_fsms_locked(struct vgpu_rs_mdev *m)
+{
+	int rc = VGPU_OK;
+
+	if (m->teardown_quarantined) {
+		if (m->set_pd_tbl)
+			(void)vgpu_set_pd_quarantine(m->set_pd_tbl);
+		mutex_lock(&m->pin_lock);
+		if (m->rpc_adm) {
+			(void)vgpu_rpc_adm_quarantine(m->rpc_adm);
+			mdev_rpc_adm_sync_mask_locked(m);
+		}
+		mutex_unlock(&m->pin_lock);
+		return false;
+	}
+	mutex_lock(&m->pin_lock);
+	if (m->rpc_adm) {
+		rc = vgpu_rpc_adm_reset(m->rpc_adm);
+		mdev_rpc_adm_sync_mask_locked(m);
+	}
+	mutex_unlock(&m->pin_lock);
+	if (rc != VGPU_OK ||
+	    (m->set_pd_tbl && vgpu_set_pd_reset(m->set_pd_tbl) != VGPU_OK)) {
+		m->teardown_quarantined = true;
+		if (m->set_pd_tbl)
+			(void)vgpu_set_pd_quarantine(m->set_pd_tbl);
+		mutex_lock(&m->pin_lock);
+		if (m->rpc_adm) {
+			(void)vgpu_rpc_adm_quarantine(m->rpc_adm);
+			mdev_rpc_adm_sync_mask_locked(m);
+		}
+		mutex_unlock(&m->pin_lock);
+		return false;
+	}
+	return true;
+}
+
 /* Unified checked drain & teardown sequence shared by reset, implicit driver
  * reload, VFIO close, and final mdev remove (Astra Round-2 #4 & R6 #4):
  * Returns true iff admission closed, active hw ops drained, root clients freed,
@@ -1850,7 +1888,8 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 	mdev_unpin_all_locked(m);
 	if (restart_session && !m->teardown_quarantined && !m->slice_evicted && m->rel_fsm &&
 	    vgpu_release_can_restart_same_owner(m->rel_fsm) == 1u) {
-		(void)mdev_release_init_vm(m);
+		if (mdev_reset_ctrl_fsms_locked(m))
+			(void)mdev_release_init_vm(m);
 	}
 	clean_ok = !m->teardown_quarantined &&
 		   (!m->rel_fsm || vgpu_release_is_quarantined(m->rel_fsm) == 0u);
@@ -1859,22 +1898,25 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 }
 
 /* Reopen admission ONLY AFTER caller finishes BAR1/TSG/queue cleanup, and report
- * whether admission actually reopened cleanly (Astra R7/R9 #4). */
+ * whether admission actually reopened cleanly (Astra R7/R9 #4, R2-01/R2-04). */
 bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m)
 {
 	bool reopened;
 
+	mutex_lock(&m->unmap_lock);
 	mutex_lock(&m->chan_lock);
 	m->gb10b_carveout_seen = false;
 	if (!m->teardown_quarantined && !m->slice_evicted &&
 	    !READ_ONCE(m->parent->pf_fatal_reset) &&
 	    m->rel_fsm && vgpu_release_can_restart_same_owner(m->rel_fsm) == 1u) {
-		(void)mdev_release_init_vm(m);
+		if (mdev_reset_ctrl_fsms_locked(m))
+			(void)mdev_release_init_vm(m);
 	}
 	reopened = !m->teardown_quarantined && !m->slice_evicted &&
 		   !READ_ONCE(m->parent->pf_fatal_reset) &&
 		   (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
 	mutex_unlock(&m->chan_lock);
+	mutex_unlock(&m->unmap_lock);
 	return reopened;
 }
 
@@ -1959,21 +2001,22 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 	if (atomic_inc_return(&m->open_count) == 1) {
 		unsigned long flags;
 
+		mutex_lock(&m->unmap_lock);
 		mutex_lock(&m->chan_lock);
 		if (m->fence_q)
 			(void)vgpu_fence_queue_reset(m->fence_q);
-		if (m->set_pd_tbl)
-			(void)vgpu_set_pd_reset(m->set_pd_tbl);
-		mutex_lock(&m->pin_lock);
-		if (m->rpc_adm) {
-			(void)vgpu_rpc_adm_reset(m->rpc_adm);
-			mdev_rpc_adm_sync_mask_locked(m);
+		if (!mdev_reset_ctrl_fsms_locked(m)) {
+			mutex_unlock(&m->chan_lock);
+			mutex_unlock(&m->unmap_lock);
+			atomic_dec(&m->open_count);
+			mutex_unlock(&m->evict_lock);
+			return -EIO;
 		}
-		mutex_unlock(&m->pin_lock);
 		memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 		memset(m->fence_unapplied_pt, 0, sizeof(m->fence_unapplied_pt));
 		m->mmu_flush_pending = false;
 		mutex_unlock(&m->chan_lock);
+		mutex_unlock(&m->unmap_lock);
 		spin_lock_irqsave(&m->bar0_lock, flags);
 		vgpu_guest_bar0_reset(m->bar0_model);
 		m->pending_gb202_cot = false;
@@ -5671,14 +5714,21 @@ static int mdev_resume_vram_slice(struct vgpu_rs_mdev *m, u64 target_bytes)
 
 	if (m->fence_q)
 		(void)vgpu_fence_queue_reset(m->fence_q);
-	if (m->set_pd_tbl)
-		(void)vgpu_set_pd_reset(m->set_pd_tbl);
-	mutex_lock(&m->pin_lock);
-	if (m->rpc_adm) {
-		(void)vgpu_rpc_adm_reset(m->rpc_adm);
-		mdev_rpc_adm_sync_mask_locked(m);
+	if (!mdev_reset_ctrl_fsms_locked(m)) {
+		int scrub_rc;
+		mutex_unlock(&m->chan_lock);
+		scrub_rc = mdev_release_and_scrub_slice(d, new_vm_id, new_gen, &new_slice, true, NULL);
+		if (scrub_rc == 0) {
+			mutex_lock(&d->mdev_lock);
+			if (new_vm_id >= 1u && new_vm_id <= VGPU_MDEV_MAX_VMS)
+				clear_bit(new_vm_id - 1u, &d->vm_id_bitmap);
+			if (new_bar1_slot < d->bar1_max_slots)
+				clear_bit(new_bar1_slot, &d->bar1_slot_bitmap);
+			mutex_unlock(&d->mdev_lock);
+		}
+		ret = -EIO;
+		goto out_unlock;
 	}
-	mutex_unlock(&m->pin_lock);
 	memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 	memset(m->fence_unapplied_pt, 0, sizeof(m->fence_unapplied_pt));
 	memset(m->bar1_pd0_cache, 0, sizeof(m->bar1_pd0_cache));

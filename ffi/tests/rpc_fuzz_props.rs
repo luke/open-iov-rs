@@ -907,7 +907,7 @@ fn fuzz_set_pd_table_and_rpc_admission_model_check() {
                 }
                 _ => {
                     let rc = vgpu_rpc_adm_reset(adm);
-                    let drained = !alloc_in && !ctrl_in && !free_in && !pd_in;
+                    let drained = !alloc_in && !ctrl_in && !free_in && !pd_in && !unmap_in;
                     if drained {
                         assert_eq!(rc, VGPU_OK);
                         quar = false;
