@@ -1130,6 +1130,7 @@ impl RpcAdmissionState {
         ensures
             final(self).wf(),
             final(self).quarantined,
+            final(self).unmap_inval_active == old(self).unmap_inval_active,
             final(self).alloc_inflight == old(self).alloc_inflight,
             final(self).ctrl_inflight == old(self).ctrl_inflight,
             final(self).free_inflight == old(self).free_inflight,
