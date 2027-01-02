@@ -265,13 +265,15 @@ grep -q "ATTACKER_DONE .*leaked=0" "${TMP_DIR}/attacker.log"
 if [[ -n "${COORD_SOCK}" && -S "${COORD_SOCK}" ]]; then
     echo "=== [3/4] Running coordinator slowloris / connection flood check ==="
     if command -v socat >/dev/null 2>&1; then
+        FLOOD_PIDS=()
         for _ in 1 2 3 4 5 6; do
             (printf '{"op":"sta'; sleep 3) | socat - "UNIX-CONNECT:${COORD_SOCK}" >/dev/null 2>&1 &
+            FLOOD_PIDS+=($!)
         done
         RESP="$(printf '{"op":"status"}\n' | socat -T 2 - "UNIX-CONNECT:${COORD_SOCK}" || true)"
         echo "COORD_STATUS_UNDER_FLOOD=${RESP}"
         [[ "${RESP}" == *'"ok":true'* ]]
-        wait || true
+        wait "${FLOOD_PIDS[@]}" || true
     fi
 fi
 
