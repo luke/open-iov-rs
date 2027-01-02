@@ -79,20 +79,54 @@ pub open spec fn spec_is_privileged_ctrl(cmd: u32) -> bool {
         || cls == 0x2081u32
         || cls == 0x2082u32
         || cmd == 0x2080_0122u32 // NV2080_CTRL_CMD_GPU_EXEC_REG_OPS
+        || cmd == 0x2080_0130u32 // NV2080_CTRL_CMD_GPU_SET_COMPUTE_MODE_RULES
+        || cmd == 0x2080_0134u32 // NV2080_CTRL_CMD_GPU_SET_ECC_CONFIGURATION
+        || cmd == 0x2080_0136u32 // NV2080_CTRL_CMD_GPU_RESET_ECC_ERROR_STATUS
         || cmd == 0x2080_0178u32 // NV2080_CTRL_CMD_GPU_EXEC_REG_OPS_VGPU
         || cmd == 0x2080_019du32 // NV2080_CTRL_CMD_GPU_EXEC_REG_OPS_NOPTRS
-        || cmd == 0x2080_0a74u32 // NV2080_CTRL_CMD_INTERNAL_DEFERRED_API_V2 (direct)
+        || cmd == 0x2080_01a9u32 // NV2080_CTRL_CMD_GPU_MARK_DEVICE_FOR_RESET
+        || cmd == 0x2080_01aau32 // NV2080_CTRL_CMD_GPU_UNMARK_DEVICE_FOR_RESET
+        || cmd == 0x2080_01acu32 // NV2080_CTRL_CMD_GPU_MARK_DEVICE_FOR_DRAIN_AND_RESET
+        || cmd == 0x2080_01adu32 // NV2080_CTRL_CMD_GPU_UNMARK_DEVICE_FOR_DRAIN_AND_RESET
         || cmd == 0x2080_0a42u32 // NV2080_CTRL_CMD_INTERNAL_GPU_EXEC_REG_OPS
+        || cmd == 0x2080_0a4au32 // NV2080_CTRL_CMD_INTERNAL_RECOVER_ALL_COMPUTE_CONTEXTS
+        || cmd == 0x2080_0a74u32 // NV2080_CTRL_CMD_INTERNAL_DEFERRED_API_V2 (direct)
+        || cmd == 0x2080_0a7au32 // NV2080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE
+        || cmd == 0x2080_0a7bu32 // NV2080_CTRL_CMD_INTERNAL_PMGR_UNSET_DYNAMIC_BOOST_LIMIT
+        || cmd == 0x2080_0a7eu32 // NV2080_CTRL_CMD_INTERNAL_PERF_GPU_BOOST_SYNC_SET_CONTROL
+        || cmd == 0x2080_0a7fu32 // NV2080_CTRL_CMD_INTERNAL_PERF_GPU_BOOST_SYNC_SET_LIMITS
+        || cmd == 0x2080_0a9au32 // NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_2X
+        || cmd == 0x2080_0aa0u32 // NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_SET_3X
+        || cmd == 0x2080_0aa1u32 // NV2080_CTRL_CMD_INTERNAL_PERF_BOOST_CLEAR_3X
+        || cmd == 0x2080_0ac2u32 // NV2080_CTRL_CMD_INTERNAL_FBSR_INIT
+        || cmd == 0x2080_0acfu32 // NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_SET_PM1_STATE
+        || cmd == 0x2080_0ad0u32 // NV2080_CTRL_CMD_INTERNAL_PMGR_PFM_REQ_HNDLR_UPDATE_EDPP_LIMIT
+        || cmd == 0x2080_0ad1u32 // NV2080_CTRL_CMD_INTERNAL_THERM_PFM_REQ_HNDLR_UPDATE_TGPU_LIMIT
+        || cmd == 0x2080_0ad2u32 // NV2080_CTRL_CMD_INTERNAL_PMGR_PFM_REQ_HNDLR_CONFIGURE_TGP_MODE
+        || cmd == 0x2080_0ad3u32 // NV2080_CTRL_CMD_INTERNAL_PMGR_PFM_REQ_HNDLR_CONFIGURE_TURBO_V2
+        || cmd == 0x2080_0ad6u32 // NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_SET_VPSTATE
         || cmd == 0x0080_1802u32 // NV0080_CTRL_CMD_DMA_FILL_PTE_MEM
         || cmd == 0x0080_180au32 // NV0080_CTRL_CMD_DMA_SET_PTE_INFO
         || cmd == 0x0080_180fu32 // NV0080_CTRL_CMD_DMA_UPDATE_PDE_2
         || cmd == 0x0080_1810u32 // NV0080_CTRL_CMD_DMA_ENABLE_PRIVILEGED_RANGE
-        || cmd == 0x2080_110au32 // NV2080_CTRL_CMD_FIFO_RUNLIST_SET_SCHED_POLICY
-        || cmd == 0x2080_1117u32 // NV2080_CTRL_CMD_FIFO_SET_CHANNEL_PROPERTIES
-        || cmd == 0x2080_1118u32 // NV2080_CTRL_CMD_FIFO_UPDATE_CHANNEL_INFO
-        || cmd == 0x2080_111au32 // NV2080_CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
-        || cmd == 0x2080_111bu32 // NV2080_CTRL_CMD_FIFO_DISABLE_USERMODE_CHANNELS
+        || cmd == 0x2080_110au32 // NV2080_CTRL_CMD_FIFO_CHANNEL_PREEMPTIVE_REMOVAL
+        || cmd == 0x2080_110bu32 // NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS
+        || cmd == 0x2080_1115u32 // NV2080_CTRL_CMD_FIFO_RUNLIST_SET_SCHED_POLICY
+        || cmd == 0x2080_1117u32 // NV2080_CTRL_CMD_FIFO_DISABLE_USERMODE_CHANNELS
+        || cmd == 0x2080_1118u32 // NV2080_CTRL_CMD_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
+        || cmd == 0x2080_111au32 // NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS_FOR_KEY_ROTATION
+        || cmd == 0x2080_111bu32 // NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS_FOR_KEY_ROTATION_V2
+        || cmd == 0x2080_1804u32 // NV2080_CTRL_CMD_BUS_SET_PCIE_LINK_WIDTH
+        || cmd == 0x2080_1805u32 // NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED
+        || cmd == 0x2080_182eu32 // NV2080_CTRL_CMD_BUS_SET_P2P_MAPPING
+        || cmd == 0x2080_182fu32 // NV2080_CTRL_CMD_BUS_UNSET_P2P_MAPPING
+        || cmd == 0x2080_200au32 // NV2080_CTRL_CMD_PERF_BOOST
+        || cmd == 0x2080_205bu32 // NV2080_CTRL_CMD_PERF_SET_POWERSTATE
+        || cmd == 0x2080_206fu32 // NV2080_CTRL_CMD_PERF_RATED_TDP_SET_CONTROL
+        || cmd == 0x2080_2092u32 // NV2080_CTRL_CMD_PERF_SET_AUX_POWER_STATE
+        || cmd == 0x2080_2093u32 // NV2080_CTRL_CMD_PERF_RESERVE_PERFMON_HW
         || cmd == 0x2080_2204u32 // NV2080_CTRL_CMD_RC_READ_VIRTUAL_MEM
+        || cmd == 0x2080_2a04u32 // NV2080_CTRL_CMD_CE_SET_PCE_LCE_CONFIG
 }
 
 /// Exec predicate matching [`spec_is_privileged_ctrl`].
@@ -106,20 +140,65 @@ pub fn is_privileged_ctrl(cmd: u32) -> (r: bool)
         || cls == 0x2081u32
         || cls == 0x2082u32
         || cmd == 0x2080_0122u32
+        || cmd == 0x2080_0130u32
+        || cmd == 0x2080_0134u32
+        || cmd == 0x2080_0136u32
         || cmd == 0x2080_0178u32
         || cmd == 0x2080_019du32
-        || cmd == 0x2080_0a74u32
+        || cmd == 0x2080_01a9u32
+        || cmd == 0x2080_01aau32
+        || cmd == 0x2080_01acu32
+        || cmd == 0x2080_01adu32
         || cmd == 0x2080_0a42u32
+        || cmd == 0x2080_0a4au32
+        || cmd == 0x2080_0a74u32
+        || cmd == 0x2080_0a7au32
+        || cmd == 0x2080_0a7bu32
+        || cmd == 0x2080_0a7eu32
+        || cmd == 0x2080_0a7fu32
+        || cmd == 0x2080_0a9au32
+        || cmd == 0x2080_0aa0u32
+        || cmd == 0x2080_0aa1u32
+        || cmd == 0x2080_0ac2u32
+        || cmd == 0x2080_0acfu32
+        || cmd == 0x2080_0ad0u32
+        || cmd == 0x2080_0ad1u32
+        || cmd == 0x2080_0ad2u32
+        || cmd == 0x2080_0ad3u32
+        || cmd == 0x2080_0ad6u32
         || cmd == 0x0080_1802u32
         || cmd == 0x0080_180au32
         || cmd == 0x0080_180fu32
         || cmd == 0x0080_1810u32
         || cmd == 0x2080_110au32
+        || cmd == 0x2080_110bu32
+        || cmd == 0x2080_1115u32
         || cmd == 0x2080_1117u32
         || cmd == 0x2080_1118u32
         || cmd == 0x2080_111au32
         || cmd == 0x2080_111bu32
+        || cmd == 0x2080_1804u32
+        || cmd == 0x2080_1805u32
+        || cmd == 0x2080_182eu32
+        || cmd == 0x2080_182fu32
+        || cmd == 0x2080_200au32
+        || cmd == 0x2080_205bu32
+        || cmd == 0x2080_206fu32
+        || cmd == 0x2080_2092u32
+        || cmd == 0x2080_2093u32
         || cmd == 0x2080_2204u32
+        || cmd == 0x2080_2a04u32
+}
+
+/// Spec: `NV2080_CTRL_*_LEGACY_PRIVILEGED` board-wide thermal/clk/perf/pmgr
+/// categories plus explicit board-wide mutating control IDs (`0x2080_a801`).
+pub open spec fn spec_is_board_setting_ctrl(cmd: u32) -> bool {
+    let cat = cmd & 0xffff_ff00u32;
+    cat == 0x2080_c500u32 // NV2080_CTRL_THERMAL_LEGACY_PRIVILEGED (incl. 0x2080_c531)
+        || cat == 0x2080_d000u32 // NV2080_CTRL_CLK_LEGACY_PRIVILEGED (incl. 0x2080_d031)
+        || cat == 0x2080_e000u32 // NV2080_CTRL_PERF_LEGACY_PRIVILEGED
+        || cat == 0x2080_e600u32 // NV2080_CTRL_PMGR_LEGACY_PRIVILEGED (incl. 0x2080_e61e)
+        || cmd == 0x2080_a801u32
 }
 
 /// Spec: local disposition of a guest `GSP_RM_CONTROL` command before forwarding.
@@ -141,11 +220,7 @@ pub open spec fn spec_classify_ctrl_local(cmd: u32) -> CtrlLocalAction {
         CtrlLocalAction::EmulateUvmOk
     } else if cmd == 0x2080_0a24u32 {
         CtrlLocalAction::EmulateNvlinkNotSupported
-    } else if cmd == 0x2080_d031u32
-        || cmd == 0x2080_a801u32
-        || cmd == 0x2080_c531u32
-        || cmd == 0x2080_e61eu32
-    {
+    } else if spec_is_board_setting_ctrl(cmd) {
         CtrlLocalAction::BoardSettingNotSupported
     } else {
         CtrlLocalAction::Forward
@@ -154,6 +229,7 @@ pub open spec fn spec_classify_ctrl_local(cmd: u32) -> CtrlLocalAction {
 
 /// Classify whether a `GSP_RM_CONTROL` command is handled locally before
 /// forwarding to GSP-RM.
+#[allow(clippy::too_many_lines)]
 pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
     ensures
         r == spec_classify_ctrl_local(cmd),
@@ -171,48 +247,153 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
             <==> matches!(r, CtrlLocalAction::EmulateUvmOk),
         (cmd == 0x2080_0a24u32)
             <==> matches!(r, CtrlLocalAction::EmulateNvlinkNotSupported),
-        (cmd == 0x2080_d031u32
-            || cmd == 0x2080_a801u32
-            || cmd == 0x2080_c531u32
-            || cmd == 0x2080_e61eu32)
+        spec_is_board_setting_ctrl(cmd)
             <==> matches!(r, CtrlLocalAction::BoardSettingNotSupported),
 {
     proof {
-        assert(spec_is_privileged_ctrl(cmd) ==> (
-            cmd != 0x2080_0a4bu32 && cmd != 0x2080_0a01u32 && !spec_is_host_display_ctrl(cmd)
-        )) by {
-            assert(
-                ((cmd >> 16u32) == 0x208fu32
-                    || (cmd >> 16u32) == 0x402cu32
-                    || (cmd >> 16u32) == 0x2081u32
-                    || (cmd >> 16u32) == 0x2082u32
-                    || cmd == 0x2080_0122u32
-                    || cmd == 0x2080_0178u32
-                    || cmd == 0x2080_019du32
-                    || cmd == 0x2080_0a74u32
-                    || cmd == 0x2080_0a42u32
-                    || cmd == 0x0080_1802u32
-                    || cmd == 0x0080_180au32
-                    || cmd == 0x0080_180fu32
-                    || cmd == 0x0080_1810u32
-                    || cmd == 0x2080_110au32
-                    || cmd == 0x2080_1117u32
-                    || cmd == 0x2080_1118u32
-                    || cmd == 0x2080_111au32
-                    || cmd == 0x2080_111bu32
-                    || cmd == 0x2080_2204u32)
-                    ==> (
-                        cmd != 0x2080_0a4bu32
-                            && cmd != 0x2080_0a01u32
-                            && (cmd >> 16u32) != 0x0073u32
-                            && (cmd >> 16u32) != 0xc372u32
-                            && !(((cmd >> 16u32) & 0xff00u32) >= 0xc500u32
-                                && ((cmd >> 16u32) & 0xff00u32) <= 0xcb00u32)
-                    )
-            ) by (bit_vector);
-        };
-        assert((cmd >> 16) == 0x2080u32 ==> !spec_is_host_display_ctrl(cmd)) by {
-            let cls = cmd >> 16;
+        assert(
+            ((cmd >> 16u32) == 0x208fu32
+                || (cmd >> 16u32) == 0x402cu32
+                || (cmd >> 16u32) == 0x2081u32
+                || (cmd >> 16u32) == 0x2082u32
+                || cmd == 0x2080_0122u32
+                || cmd == 0x2080_0130u32
+                || cmd == 0x2080_0134u32
+                || cmd == 0x2080_0136u32
+                || cmd == 0x2080_0178u32
+                || cmd == 0x2080_019du32
+                || cmd == 0x2080_01a9u32
+                || cmd == 0x2080_01aau32
+                || cmd == 0x2080_01acu32
+                || cmd == 0x2080_01adu32
+                || cmd == 0x2080_0a42u32
+                || cmd == 0x2080_0a4au32
+                || cmd == 0x2080_0a74u32
+                || cmd == 0x2080_0a7au32
+                || cmd == 0x2080_0a7bu32
+                || cmd == 0x2080_0a7eu32
+                || cmd == 0x2080_0a7fu32
+                || cmd == 0x2080_0a9au32
+                || cmd == 0x2080_0aa0u32
+                || cmd == 0x2080_0aa1u32
+                || cmd == 0x2080_0ac2u32
+                || cmd == 0x2080_0acfu32
+                || cmd == 0x2080_0ad0u32
+                || cmd == 0x2080_0ad1u32
+                || cmd == 0x2080_0ad2u32
+                || cmd == 0x2080_0ad3u32
+                || cmd == 0x2080_0ad6u32
+                || cmd == 0x0080_1802u32
+                || cmd == 0x0080_180au32
+                || cmd == 0x0080_180fu32
+                || cmd == 0x0080_1810u32
+                || cmd == 0x2080_110au32
+                || cmd == 0x2080_110bu32
+                || cmd == 0x2080_1115u32
+                || cmd == 0x2080_1117u32
+                || cmd == 0x2080_1118u32
+                || cmd == 0x2080_111au32
+                || cmd == 0x2080_111bu32
+                || cmd == 0x2080_1804u32
+                || cmd == 0x2080_1805u32
+                || cmd == 0x2080_182eu32
+                || cmd == 0x2080_182fu32
+                || cmd == 0x2080_200au32
+                || cmd == 0x2080_205bu32
+                || cmd == 0x2080_206fu32
+                || cmd == 0x2080_2092u32
+                || cmd == 0x2080_2093u32
+                || cmd == 0x2080_2204u32
+                || cmd == 0x2080_2a04u32)
+                ==> (
+                    cmd != 0x2080_0a4bu32
+                        && cmd != 0x2080_0a01u32
+                        && (cmd >> 16u32) != 0x0073u32
+                        && (cmd >> 16u32) != 0xc372u32
+                        && !(((cmd >> 16u32) & 0xff00u32) >= 0xc500u32
+                            && ((cmd >> 16u32) & 0xff00u32) <= 0xcb00u32)
+                        && (cmd & 0xffff_ff00u32) != 0x2080_c500u32
+                        && (cmd & 0xffff_ff00u32) != 0x2080_d000u32
+                        && (cmd & 0xffff_ff00u32) != 0x2080_e000u32
+                        && (cmd & 0xffff_ff00u32) != 0x2080_e600u32
+                        && cmd != 0x2080_a801u32
+                )
+        ) by (bit_vector);
+        assert(
+            ((cmd & 0xffff_ff00u32) == 0x2080_c500u32
+                || (cmd & 0xffff_ff00u32) == 0x2080_d000u32
+                || (cmd & 0xffff_ff00u32) == 0x2080_e000u32
+                || (cmd & 0xffff_ff00u32) == 0x2080_e600u32
+                || cmd == 0x2080_a801u32)
+                ==> (
+                    (cmd >> 16u32) == 0x2080u32
+                        && cmd != 0x2080_0a4bu32
+                        && cmd != 0x2080_0a01u32
+                        && cmd != 0x2080_0a9bu32
+                        && cmd != 0x2080_0a9du32
+                        && cmd != 0x2080_0a1du32
+                        && cmd != 0x2080_0a9cu32
+                        && cmd != 0x2080_0a9eu32
+                        && cmd != 0x2080_0a1eu32
+                        && cmd != 0x2080_1360u32
+                        && cmd != 0x2080_0a24u32
+                        && !((cmd >> 16u32) == 0x208fu32
+                            || (cmd >> 16u32) == 0x402cu32
+                            || (cmd >> 16u32) == 0x2081u32
+                            || (cmd >> 16u32) == 0x2082u32
+                            || cmd == 0x2080_0122u32
+                            || cmd == 0x2080_0130u32
+                            || cmd == 0x2080_0134u32
+                            || cmd == 0x2080_0136u32
+                            || cmd == 0x2080_0178u32
+                            || cmd == 0x2080_019du32
+                            || cmd == 0x2080_01a9u32
+                            || cmd == 0x2080_01aau32
+                            || cmd == 0x2080_01acu32
+                            || cmd == 0x2080_01adu32
+                            || cmd == 0x2080_0a42u32
+                            || cmd == 0x2080_0a4au32
+                            || cmd == 0x2080_0a74u32
+                            || cmd == 0x2080_0a7au32
+                            || cmd == 0x2080_0a7bu32
+                            || cmd == 0x2080_0a7eu32
+                            || cmd == 0x2080_0a7fu32
+                            || cmd == 0x2080_0a9au32
+                            || cmd == 0x2080_0aa0u32
+                            || cmd == 0x2080_0aa1u32
+                            || cmd == 0x2080_0ac2u32
+                            || cmd == 0x2080_0acfu32
+                            || cmd == 0x2080_0ad0u32
+                            || cmd == 0x2080_0ad1u32
+                            || cmd == 0x2080_0ad2u32
+                            || cmd == 0x2080_0ad3u32
+                            || cmd == 0x2080_0ad6u32
+                            || cmd == 0x0080_1802u32
+                            || cmd == 0x0080_180au32
+                            || cmd == 0x0080_180fu32
+                            || cmd == 0x0080_1810u32
+                            || cmd == 0x2080_110au32
+                            || cmd == 0x2080_110bu32
+                            || cmd == 0x2080_1115u32
+                            || cmd == 0x2080_1117u32
+                            || cmd == 0x2080_1118u32
+                            || cmd == 0x2080_111au32
+                            || cmd == 0x2080_111bu32
+                            || cmd == 0x2080_1804u32
+                            || cmd == 0x2080_1805u32
+                            || cmd == 0x2080_182eu32
+                            || cmd == 0x2080_182fu32
+                            || cmd == 0x2080_200au32
+                            || cmd == 0x2080_205bu32
+                            || cmd == 0x2080_206fu32
+                            || cmd == 0x2080_2092u32
+                            || cmd == 0x2080_2093u32
+                            || cmd == 0x2080_2204u32
+                            || cmd == 0x2080_2a04u32)
+                )
+        ) by (bit_vector);
+        assert((cmd >> 16u32) == 0x2080u32 ==> !spec_is_host_display_ctrl(cmd)) by {
+            let cls = cmd >> 16u32;
             assert(cls == 0x2080u32 ==> (
                 cls != 0x0073u32
                     && cls != 0xc372u32
@@ -227,14 +408,84 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
                 || cmd == 0x2080_0a9eu32
                 || cmd == 0x2080_0a1eu32
                 || cmd == 0x2080_1360u32
-                || cmd == 0x2080_0a24u32
-                || cmd == 0x2080_d031u32
-                || cmd == 0x2080_a801u32
-                || cmd == 0x2080_c531u32
-                || cmd == 0x2080_e61eu32)
-                ==> (cmd >> 16) == 0x2080u32
+                || cmd == 0x2080_0a24u32)
+                ==> (
+                    (cmd >> 16u32) == 0x2080u32
+                        && !((cmd >> 16u32) == 0x208fu32
+                            || (cmd >> 16u32) == 0x402cu32
+                            || (cmd >> 16u32) == 0x2081u32
+                            || (cmd >> 16u32) == 0x2082u32
+                            || cmd == 0x2080_0122u32
+                            || cmd == 0x2080_0130u32
+                            || cmd == 0x2080_0134u32
+                            || cmd == 0x2080_0136u32
+                            || cmd == 0x2080_0178u32
+                            || cmd == 0x2080_019du32
+                            || cmd == 0x2080_01a9u32
+                            || cmd == 0x2080_01aau32
+                            || cmd == 0x2080_01acu32
+                            || cmd == 0x2080_01adu32
+                            || cmd == 0x2080_0a42u32
+                            || cmd == 0x2080_0a4au32
+                            || cmd == 0x2080_0a74u32
+                            || cmd == 0x2080_0a7au32
+                            || cmd == 0x2080_0a7bu32
+                            || cmd == 0x2080_0a7eu32
+                            || cmd == 0x2080_0a7fu32
+                            || cmd == 0x2080_0a9au32
+                            || cmd == 0x2080_0aa0u32
+                            || cmd == 0x2080_0aa1u32
+                            || cmd == 0x2080_0ac2u32
+                            || cmd == 0x2080_0acfu32
+                            || cmd == 0x2080_0ad0u32
+                            || cmd == 0x2080_0ad1u32
+                            || cmd == 0x2080_0ad2u32
+                            || cmd == 0x2080_0ad3u32
+                            || cmd == 0x2080_0ad6u32
+                            || cmd == 0x0080_1802u32
+                            || cmd == 0x0080_180au32
+                            || cmd == 0x0080_180fu32
+                            || cmd == 0x0080_1810u32
+                            || cmd == 0x2080_110au32
+                            || cmd == 0x2080_110bu32
+                            || cmd == 0x2080_1115u32
+                            || cmd == 0x2080_1117u32
+                            || cmd == 0x2080_1118u32
+                            || cmd == 0x2080_111au32
+                            || cmd == 0x2080_111bu32
+                            || cmd == 0x2080_1804u32
+                            || cmd == 0x2080_1805u32
+                            || cmd == 0x2080_182eu32
+                            || cmd == 0x2080_182fu32
+                            || cmd == 0x2080_200au32
+                            || cmd == 0x2080_205bu32
+                            || cmd == 0x2080_206fu32
+                            || cmd == 0x2080_2092u32
+                            || cmd == 0x2080_2093u32
+                            || cmd == 0x2080_2204u32
+                            || cmd == 0x2080_2a04u32)
+                )
         ) by (bit_vector);
+        assert(spec_is_privileged_ctrl(cmd) ==> (
+            cmd != 0x2080_0a4bu32 && cmd != 0x2080_0a01u32 && !spec_is_host_display_ctrl(cmd)
+        ));
+        assert(spec_is_board_setting_ctrl(cmd) ==> (
+            (cmd >> 16u32) == 0x2080u32
+                && !spec_is_privileged_ctrl(cmd)
+                && !spec_is_host_display_ctrl(cmd)
+                && cmd != 0x2080_0a4bu32
+                && cmd != 0x2080_0a01u32
+                && cmd != 0x2080_0a9bu32
+                && cmd != 0x2080_0a9du32
+                && cmd != 0x2080_0a1du32
+                && cmd != 0x2080_0a9cu32
+                && cmd != 0x2080_0a9eu32
+                && cmd != 0x2080_0a1eu32
+                && cmd != 0x2080_1360u32
+                && cmd != 0x2080_0a24u32
+        ));
     }
+    let cat = cmd & 0xffff_ff00u32;
     if cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32 || is_host_display_ctrl(cmd) {
         CtrlLocalAction::DisplaylessNotSupported
     } else if is_privileged_ctrl(cmd) {
@@ -250,10 +501,11 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
         CtrlLocalAction::EmulateUvmOk
     } else if cmd == 0x2080_0a24u32 {
         CtrlLocalAction::EmulateNvlinkNotSupported
-    } else if cmd == 0x2080_d031u32
+    } else if cat == 0x2080_c500u32
+        || cat == 0x2080_d000u32
+        || cat == 0x2080_e000u32
+        || cat == 0x2080_e600u32
         || cmd == 0x2080_a801u32
-        || cmd == 0x2080_c531u32
-        || cmd == 0x2080_e61eu32
     {
         CtrlLocalAction::BoardSettingNotSupported
     } else {
@@ -443,8 +695,9 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
 /// Validate a guest `ALLOC_ROOT` client handle `hc` and rewrite it into this
 /// VM's disjoint `handle_prefix` (`0xc1a0_0000 + (vm_id << 16)`).
 ///
-/// Rejects forged cross-VM handle prefixes (`0xc1a1_0000..=0xc1c0_0000` for
-/// active `vm_id 1..=32`, `0xc1d1_0000..=0xc1df_0000`) and internal host handles.
+/// Rejects `hc == 0`, forged cross-VM handle prefixes (`0xc1a1_0000..=0xc1c0_0000`
+/// for active `vm_id 1..=32`, `0xc1d1_0000..=0xc1df_0000`, `0xc200_0000`), and
+/// internal host handles.
 pub fn validate_guest_root_alloc_handle(
     hc: u32,
     handle_prefix: u32,
@@ -452,29 +705,54 @@ pub fn validate_guest_root_alloc_handle(
 ) -> (r: Option<u32>)
     ensures
         is_internal ==> r.is_none(),
-        (hc == 0u32 && !is_internal) ==> r == Some(0u32),
+        hc == 0u32 ==> r.is_none(),
         (hc != 0u32 && !is_internal && (
             ((hc & 0xffff_0000u32) >= 0xc1a1_0000u32 && (hc & 0xffff_0000u32) <= 0xc1c0_0000u32)
                 || ((hc & 0xffff_0000u32) >= 0xc1d1_0000u32
                     && (hc & 0xffff_0000u32) <= 0xc1df_0000u32)
+                || (hc & 0xffff_0000u32) == 0xc200_0000u32
         )) ==> r.is_none(),
         r matches Some(host_hc) ==> (
-            hc != 0u32 ==> (host_hc == ((hc & 0x0000_ffffu32) | handle_prefix))
+            hc != 0u32 && (host_hc == ((hc & 0x0000_ffffu32) | handle_prefix))
         ),
 {
-    if is_internal {
+    if is_internal || hc == 0u32 {
         return None;
-    }
-    if hc == 0u32 {
-        return Some(0u32);
     }
     let pfx = hc & 0xffff_0000u32;
     if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1c0_0000u32)
         || (pfx >= 0xc1d1_0000u32 && pfx <= 0xc1df_0000u32)
+        || pfx == 0xc200_0000u32
     {
         return None;
     }
     Some((hc & 0x0000_ffffu32) | handle_prefix)
+}
+
+/// Validate a channel `instanceMem` or `ramfcMem` descriptor `(orig_base, orig_sz)` (A-1):
+/// empty `(0, 0)` is allowed; any non-empty descriptor must be non-zero, 4 KiB-aligned,
+/// at least 4 KiB, non-wrapping, and bounded to `1 MiB` when in `ADDR_SYSMEM`.
+pub fn validate_chan_inst_desc(orig_base: u64, orig_sz: u64, is_sys: bool) -> (ok: bool)
+    ensures
+        (orig_base == 0u64 && orig_sz == 0u64) ==> ok,
+        ((orig_base != 0u64 || orig_sz != 0u64) && ok) ==> (
+            orig_base != 0u64
+                && (orig_base & 0xfffu64) == 0u64
+                && orig_sz >= 0x1000u64
+                && (!is_sys || orig_sz <= 0x10_0000u64)
+                && (orig_base as int) + (orig_sz as int) <= (u64::MAX as int)
+        ),
+{
+    if orig_base == 0u64 && orig_sz == 0u64 {
+        return true;
+    }
+    if orig_base == 0u64 || (orig_base & 0xfffu64) != 0u64 || orig_sz < 0x1000u64 {
+        return false;
+    }
+    if is_sys && orig_sz > 0x10_0000u64 {
+        return false;
+    }
+    orig_base.checked_add(orig_sz).is_some()
 }
 
 /// Host-only physical Copy Engine scrubber reserved USERD page (`UPG 255` = `ChID 2040..=2047`).

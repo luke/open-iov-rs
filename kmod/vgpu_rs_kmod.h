@@ -16,6 +16,7 @@
 #include <linux/types.h>
 
 #include "vgpu_rs.h"
+#include "vgpu_rs_ce_shadow.h"
 
 struct clk;
 struct icc_path;
@@ -215,6 +216,7 @@ struct vgpu_rs_dev {
 
 	/* Status queue cursor */
 	bool stat_linked;
+	bool last_rpc_wp_published;
 	u32 stat_msg_count;
 	u32 stat_entry_off;
 	u32 stat_rp;
@@ -260,6 +262,7 @@ struct vgpu_rs_dev {
 
 	/* Per-PF CE shadow channel quota & persistent DMA quarantine state */
 	atomic_t pf_shadow_chans;
+	struct vgpu_ce_shadow_quarantine shadow_quarantine;
 	spinlock_t dma_quarantine_lock;
 	struct list_head dma_quarantined_pins;
 	struct list_head dma_quarantined_runs;
@@ -328,6 +331,7 @@ struct vgpu_rs_dev {
 	bool golden_ctx_done;
 	bool golden_quarantined;
 	u32 golden_owner_vm_id;
+	u64 golden_owner_gen;
 	struct vgpu_golden_buf golden_bufs[3];
 	struct vgpu_golden_buf golden_retired[VGPU_GOLDEN_RETIRED_MAX];
 	u32 golden_retired_cnt;
@@ -353,6 +357,12 @@ void vgpu_rs_ce_scrub_exit(struct vgpu_rs_dev *d);
 int vgpu_rs_ce_scrub_quiesce_and_disable(struct vgpu_rs_dev *d);
 int vgpu_rs_ce_scrub_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
 void vgpu_rs_ce_scrub_mark_stopped(struct vgpu_rs_dev *d);
+int vgpu_rs_host_raw_rpc_ex(struct vgpu_rs_dev *d, u32 function,
+			    const void *req, size_t req_len,
+			    u32 *out_rpc_result,
+			    void *out_reply, size_t out_cap,
+			    size_t *out_reply_len,
+			    bool *out_wp_published);
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,
 			 u32 *out_rpc_result,

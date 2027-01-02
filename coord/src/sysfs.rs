@@ -1,7 +1,7 @@
 //! Direct `/sys/bus/mdev/devices/<uuid>/vram_*` backend and `MdevBackend` trait.
 
-use crate::CoordError;
 use crate::json::json_str;
+use crate::{CoordError, normalize_uuid};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -37,6 +37,20 @@ impl SliceInfo {
             self.generation,
             self.vm_id,
             json_str(&self.bar1_slot),
+            json_str(&self.state),
+        );
+        out
+    }
+
+    /// Render a tenant-redacted JSON object (omits host `base`, `vm_id`, and `bar1_slot`, F-4).
+    #[must_use]
+    pub fn to_guest_json(&self) -> String {
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "{{\"size_mb\":{},\"gen\":{},\"state\":{}}}",
+            self.size_mb,
+            self.generation,
             json_str(&self.state),
         );
         out
@@ -156,11 +170,12 @@ impl SysfsBackend {
     }
 
     fn mdev_dir(&self, uuid: &str) -> Result<PathBuf, CoordError> {
-        let dir = self.root.join(uuid);
+        let norm = normalize_uuid(uuid)?;
+        let dir = self.root.join(&norm);
         if !dir.exists() {
             return Err(CoordError::new(
                 "ENOENT",
-                format!("mdev {uuid} not found under {}", self.root.display()),
+                format!("mdev {norm} not found under {}", self.root.display()),
             ));
         }
         Ok(dir)

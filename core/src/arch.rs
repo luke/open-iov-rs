@@ -244,31 +244,75 @@ pub open spec fn spec_profile_is_ce_class(profile: Option<SupportedProfile>, cls
     }
 }
 
+/// Spec for common guest runtime classes required by unmodified Linux `570.144`,
+/// GB10 `580.178.04`, and Windows `572.83` drivers beyond the minimal headless
+/// baseline in `allowlist::spec_classify_alloc_class` (never includes display,
+/// privileged `0x00c2`/`0x0071`/`0x208f`/`0x402c`/`0x2082`, or denied `*6f`).
+/// Note: `0x2081` (`NV2081_BINAPI`) handle allocation is required by unmodified
+/// `nvidia-uvm`/`libcuda.so` during CUDA init, while all `0x2081_xxxx` RM controls
+/// remain unconditionally denied by `spec_is_privileged_ctrl`.
+pub open spec fn spec_common_guest_extra_alloc_class(class_id: u32) -> bool {
+    class_id == 0x0005u32 // NV01_EVENT
+        || class_id == 0x00dau32 // NV_SEMAPHORE_SURFACE
+        || class_id == 0x2081u32 // NV2081_BINAPI (inert alloc for UVM/CUDA init; controls denied)
+        || class_id == 0x5080u32 // NV50_DEFERRED_API_CLASS
+        || class_id == 0x83deu32 // GT200_DEBUGGER (event)
+        || class_id == 0x902du32 // FERMI_TWOD_A
+        || class_id == 0x9068u32 // GF100_INDIRECT_FRAMEBUFFER
+        || class_id == 0x9096u32 // GF100_ZBC_CLEAR
+        || class_id == 0xa140u32 // KEPLER_INLINE_TO_MEMORY_B
+        || class_id == 0xb8b0u32 // NVB8B0_VIDEO_DECODER
+        || class_id == 0xc361u32 // VOLTA_USERMODE_A
+        || class_id == 0xc4b0u32 // NVC4B0_VIDEO_DECODER
+        || class_id == 0xc4b7u32 // NVC4B7_VIDEO_ENCODER
+        || class_id == 0xc574u32 // ReturnClient
+        || class_id == 0xc6b0u32 // NVC6B0_VIDEO_DECODER
+        || class_id == 0xc6b7u32 // NVC6B7_VIDEO_ENCODER
+        || class_id == 0xc797u32 // AMPERE_B (3D)
+        || class_id == 0xc7b0u32 // NVC7B0_VIDEO_DECODER
+        || class_id == 0xc7b7u32 // NVC7B7_VIDEO_ENCODER
+        || class_id == 0xc7d1u32 // NVC7D1_VIDEO_NVJPG
+        || class_id == 0xc7fau32 // NVC7FA_VIDEO_OFA
+        || (((class_id & 0xffu32) == 0xb5u32) && class_id >= 0xc0b5u32 && class_id <= 0xc9b5u32)
+}
+
 /// Spec for profile-gated strict `GSP_RM_ALLOC` allowlist decision.
 pub open spec fn spec_profile_allowlist_alloc_class(
     profile: Option<SupportedProfile>,
     class_id: u32,
 ) -> Action {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => spec_classify_alloc_class(class_id),
+        Some(SupportedProfile::Ga102Rtx3090) => {
+            if spec_common_guest_extra_alloc_class(class_id) {
+                Action::Forward
+            } else {
+                spec_classify_alloc_class(class_id)
+            }
+        }
         Some(SupportedProfile::Tu102Rtx2080Ti) => {
             if class_id == 0xc461u32 {
                 Action::Emulate
-            } else if spec_tu102_extra_alloc_class(class_id) {
+            } else if spec_tu102_extra_alloc_class(class_id)
+                || spec_common_guest_extra_alloc_class(class_id)
+            {
                 Action::Forward
             } else {
                 spec_classify_alloc_class(class_id)
             }
         }
         Some(SupportedProfile::Ad102Rtx4090) => {
-            if spec_ad102_extra_alloc_class(class_id) {
+            if spec_ad102_extra_alloc_class(class_id)
+                || spec_common_guest_extra_alloc_class(class_id)
+            {
                 Action::Forward
             } else {
                 spec_classify_alloc_class(class_id)
             }
         }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
-            if spec_gb202_extra_alloc_class(class_id) {
+            if spec_gb202_extra_alloc_class(class_id)
+                || spec_common_guest_extra_alloc_class(class_id)
+            {
                 Action::Forward
             } else {
                 spec_classify_alloc_class(class_id)
@@ -741,19 +785,51 @@ pub fn profile_is_ce_class(profile: Option<SupportedProfile>, cls16: u32) -> (r:
     }
 }
 
-/// Profile-gated strict `GSP_RM_ALLOC` allowlist decision (exact `b8e7397`
-/// parity on GA102, Turing classes on TU102, Ada classes on AD102, Blackwell
-/// classes on GB202/GB10, unconditional `Action::Deny` for unsupported profiles).
+fn is_common_guest_extra_alloc_class(class_id: u32) -> (r: bool)
+    ensures
+        r == spec_common_guest_extra_alloc_class(class_id),
+{
+    class_id == 0x0005u32
+        || class_id == 0x00dau32
+        || class_id == 0x2081u32
+        || class_id == 0x5080u32
+        || class_id == 0x83deu32
+        || class_id == 0x902du32
+        || class_id == 0x9068u32
+        || class_id == 0x9096u32
+        || class_id == 0xa140u32
+        || class_id == 0xb8b0u32
+        || class_id == 0xc361u32
+        || class_id == 0xc4b0u32
+        || class_id == 0xc4b7u32
+        || class_id == 0xc574u32
+        || class_id == 0xc6b0u32
+        || class_id == 0xc6b7u32
+        || class_id == 0xc797u32
+        || class_id == 0xc7b0u32
+        || class_id == 0xc7b7u32
+        || class_id == 0xc7d1u32
+        || class_id == 0xc7fau32
+        || is_ce_class(class_id)
+}
+
+/// Profile-gated strict `GSP_RM_ALLOC` allowlist decision (explicit guest
+/// runtime classes for Linux `570.144`, GB10 `580.178.04`, and Windows `572.83`,
+/// Turing classes on TU102, Ada classes on AD102, Blackwell classes on GB202/GB10,
+/// and unconditional `Action::Deny` for unlisted or unsupported profiles).
 pub fn profile_allowlist_alloc_class(profile: Option<SupportedProfile>, class_id: u32) -> (r: Action)
     ensures
         r == spec_profile_allowlist_alloc_class(profile, class_id),
         profile.is_none() ==> (r == Action::Deny),
-        matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
-            r == spec_classify_alloc_class(class_id)
-        ),
 {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => classify_alloc_class(class_id),
+        Some(SupportedProfile::Ga102Rtx3090) => {
+            if is_common_guest_extra_alloc_class(class_id) {
+                Action::Forward
+            } else {
+                classify_alloc_class(class_id)
+            }
+        }
         Some(SupportedProfile::Tu102Rtx2080Ti) => {
             if class_id == 0xc461u32 {
                 Action::Emulate
@@ -764,6 +840,7 @@ pub fn profile_allowlist_alloc_class(profile: Option<SupportedProfile>, class_id
                 || class_id == 0xc4b0u32
                 || class_id == 0xc4b7u32
                 || class_id == 0xc4d1u32
+                || is_common_guest_extra_alloc_class(class_id)
             {
                 Action::Forward
             } else {
@@ -777,6 +854,7 @@ pub fn profile_allowlist_alloc_class(profile: Option<SupportedProfile>, class_id
                 || class_id == 0xc9b7u32
                 || class_id == 0xc9d1u32
                 || class_id == 0xc9fau32
+                || is_common_guest_extra_alloc_class(class_id)
             {
                 Action::Forward
             } else {
@@ -802,6 +880,7 @@ pub fn profile_allowlist_alloc_class(profile: Option<SupportedProfile>, class_id
                 || class_id == 0xcfd1u32
                 || class_id == 0xcdfau32
                 || class_id == 0xcffau32
+                || is_common_guest_extra_alloc_class(class_id)
             {
                 Action::Forward
             } else {

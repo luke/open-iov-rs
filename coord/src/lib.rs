@@ -19,20 +19,32 @@ use crate::json::{JsonVal, json_str, json_str_array, parse_flat_object};
 use crate::sysfs::{MdevBackend, SliceInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write as _;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const O_NOFOLLOW: i32 = 0;
+
+static TMP_STATE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Sanity ceiling for single-mdev VRAM requests (1 TiB in MiB).
 pub const MAX_VRAM_MB_LIMIT: u64 = 1024 * 1024;
 
 const STATE_HEADER: &str = "vgpu-rs-coord-v1";
 const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
 const LOCK_UN: i32 = 8;
 
 unsafe extern "C" {
@@ -340,21 +352,26 @@ pub struct RegisterParams {
     pub allow_hooks: bool,
 }
 
-/// Execute the default host-configured guest pause/resume command with `shell = false`.
-#[must_use]
-pub fn run_default_guest_hook(policy: &VmPolicy, action: HookAction, size_mb: u64) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookOutcome {
+    Ok,
+    NotStarted,
+    Unknown,
+}
+
+fn run_default_guest_hook_outcome(policy: &VmPolicy, action: HookAction, size_mb: u64) -> HookOutcome {
     let cmd = match action {
         HookAction::Pause => policy.guest_pause_cmd.as_deref(),
         HookAction::Resume => policy.guest_resume_cmd.as_deref(),
     };
     let Some(cmd_str) = cmd else {
-        return true;
+        return HookOutcome::Ok;
     };
     let Ok(tokens) = split_argv(cmd_str) else {
-        return false;
+        return HookOutcome::NotStarted;
     };
     let Some((prog, args)) = tokens.split_first() else {
-        return false;
+        return HookOutcome::NotStarted;
     };
     let Ok(mut child) = Command::new(prog)
         .args(args)
@@ -364,29 +381,41 @@ pub fn run_default_guest_hook(policy: &VmPolicy, action: HookAction, size_mb: u6
         .env("VGPU_SIZE_MB", size_mb.to_string())
         .spawn()
     else {
-        return false;
+        return HookOutcome::NotStarted;
     };
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(30))
         .unwrap_or_else(Instant::now);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                return if status.success() {
+                    HookOutcome::Ok
+                } else {
+                    HookOutcome::Unknown
+                };
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    return HookOutcome::Unknown;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return HookOutcome::Unknown;
             }
         }
     }
+}
+
+/// Execute the default host-configured guest pause/resume command with `shell = false`.
+#[must_use]
+pub fn run_default_guest_hook(policy: &VmPolicy, action: HookAction, size_mb: u64) -> bool {
+    run_default_guest_hook_outcome(policy, action, size_mb) == HookOutcome::Ok
 }
 
 fn system_clock_secs() -> u64 {
@@ -583,11 +612,68 @@ impl Drop for FlockGuard {
     }
 }
 
-fn acquire_state_lock(state_path: &Path) -> Result<FlockGuard, CoordError> {
-    if let Some(parent) = state_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| CoordError::new("EIO", e.to_string()))?;
+fn sync_dir_path(dir: &Path) -> Result<(), CoordError> {
+    let df = File::open(dir).map_err(|e| {
+        CoordError::new("EIO", format!("failed to open dir {}: {e}", dir.display()))
+    })?;
+    df.sync_all().map_err(|e| {
+        CoordError::new("EIO", format!("failed to sync dir {}: {e}", dir.display()))
+    })
+}
+
+fn ensure_private_dir(parent: &Path) -> Result<(), CoordError> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut to_sync = Vec::new();
+    if parent.exists() {
+        // P2-9: Sync directory and its parent on retries too so a prior failed
+        // parent sync cannot be skipped once creation has succeeded.
+        to_sync.push(parent.to_path_buf());
+        if let Some(anc) = parent.parent() {
+            to_sync.push(if anc.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                anc.to_path_buf()
+            });
         }
+    } else {
+        let mut cur = Some(parent);
+        while let Some(p) = cur {
+            if p.as_os_str().is_empty() || p.exists() {
+                break;
+            }
+            to_sync.push(p.to_path_buf());
+            if let Some(anc) = p.parent() {
+                to_sync.push(if anc.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    anc.to_path_buf()
+                });
+            }
+            cur = p.parent();
+        }
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| CoordError::new("EIO", e.to_string()))?;
+    }
+    let mut seen = BTreeSet::new();
+    for anc in to_sync {
+        if seen.insert(anc.clone()) {
+            sync_dir_path(&anc)?;
+        }
+    }
+    Ok(())
+}
+
+fn acquire_state_lock(state_path: &Path, dir_synced: &AtomicBool) -> Result<FlockGuard, CoordError> {
+    if !dir_synced.load(Ordering::Acquire) {
+        if let Some(parent) = state_path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        dir_synced.store(true, Ordering::Release);
     }
     let mut lock_os = state_path.as_os_str().to_os_string();
     lock_os.push(".lock");
@@ -596,6 +682,8 @@ fn acquire_state_lock(state_path: &Path) -> Result<FlockGuard, CoordError> {
         .create(true)
         .read(true)
         .append(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
         .open(&lock_path)
         .map_err(|e| CoordError::new("EIO", e.to_string()))?;
     // SAFETY: `file` is a valid open file descriptor; `LOCK_EX` is a standard POSIX/BSD flock op.
@@ -605,45 +693,94 @@ fn acquire_state_lock(state_path: &Path) -> Result<FlockGuard, CoordError> {
     Ok(FlockGuard { file })
 }
 
+fn acquire_uuid_flock(
+    state_path: &Path,
+    uuid: &str,
+    blocking: bool,
+    dir_synced: &AtomicBool,
+) -> Result<Option<FlockGuard>, CoordError> {
+    if !dir_synced.load(Ordering::Acquire) {
+        if let Some(parent) = state_path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        dir_synced.store(true, Ordering::Release);
+    }
+    let mut lock_os = state_path.as_os_str().to_os_string();
+    lock_os.push(format!(".{uuid}.lock"));
+    let lock_path = PathBuf::from(lock_os);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|e| CoordError::new("EIO", e.to_string()))?;
+    let op = if blocking { LOCK_EX } else { LOCK_EX | LOCK_NB };
+    // SAFETY: `file` is a valid open file descriptor; `LOCK_EX`/`LOCK_NB` are standard POSIX/BSD flock ops.
+    if unsafe { flock(file.as_raw_fd(), op) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if !blocking && err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(CoordError::new("EIO", err.to_string()));
+    }
+    Ok(Some(FlockGuard { file }))
+}
+
 fn atomic_write_state(state_path: &Path, policies: &BTreeMap<String, VmPolicy>) -> Result<(), CoordError> {
     if let Some(parent) = state_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| CoordError::new("EIO", e.to_string()))?;
-        }
+        ensure_private_dir(parent)?;
     }
     let pid = std::process::id();
     let tid = format!("{:?}", thread::current().id());
+    let seq = TMP_STATE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = state_path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{pid}.{tid}"));
+    tmp_os.push(format!(".tmp.{pid}.{tid}.{seq}"));
     let tmp_path = PathBuf::from(tmp_os);
     let payload = serialize_policies(policies);
     let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
         .open(&tmp_path)
         .map_err(|e| CoordError::new("EIO", e.to_string()))?;
-    file.write_all(payload.as_bytes())
-        .map_err(|e| CoordError::new("EIO", e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| CoordError::new("EIO", e.to_string()))?;
+    let write_res = (|| -> Result<(), CoordError> {
+        file.write_all(payload.as_bytes())
+            .map_err(|e| CoordError::new("EIO", e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| CoordError::new("EIO", e.to_string()))?;
+        Ok(())
+    })();
     drop(file);
-    fs::rename(&tmp_path, state_path).map_err(|e| CoordError::new("EIO", e.to_string()))?;
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = fs::rename(&tmp_path, state_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoordError::new("EIO", e.to_string()));
+    }
     if let Some(parent) = state_path.parent() {
         let dir = if parent.as_os_str().is_empty() {
             Path::new(".")
         } else {
             parent
         };
-        if let Ok(df) = File::open(dir) {
-            let _ = df.sync_all();
-        }
+        let df = File::open(dir).map_err(|e| {
+            CoordError::new("EIO", format!("failed to open state dir {}: {e}", dir.display()))
+        })?;
+        df.sync_all().map_err(|e| {
+            CoordError::new("EIO", format!("failed to sync state dir {}: {e}", dir.display()))
+        })?;
     }
     Ok(())
 }
 
 struct StateTxn<'a> {
     policies: MutexGuard<'a, BTreeMap<String, VmPolicy>>,
+    rollback_policies: Option<BTreeMap<String, VmPolicy>>,
     state_file: Option<&'a Path>,
     write: bool,
     loaded_ok: bool,
@@ -665,9 +802,11 @@ impl StateTxn<'_> {
 
 impl Drop for StateTxn<'_> {
     fn drop(&mut self) {
-        if self.write && self.loaded_ok && !self.committed {
-            if let Some(path) = self.state_file {
-                let _ = atomic_write_state(path, &self.policies);
+        // Explicit commit() is the sole persistence operation (P2-7).
+        // Restore the pre-transaction in-memory map if a write transaction did not commit.
+        if self.write && !self.committed {
+            if let Some(prev) = self.rollback_policies.take() {
+                *self.policies = prev;
             }
         }
     }
@@ -677,11 +816,19 @@ type GuestHookFn = Box<dyn Fn(&VmPolicy, HookAction, u64) -> bool + Send + Sync>
 type ClockFn = Box<dyn Fn() -> u64 + Send + Sync>;
 
 /// Thread-safe and process-safe single-host elastic VRAM coordinator.
+///
+/// Lock order: per-UUID lock (`uuid_locks[uuid]`) -> per-UUID interprocess flock
+/// (`<state_file>.<uuid>.lock`) -> `policies` mutex -> state-file `flock`.
+/// Slow external guest hooks run with `policies` and state-file `flock` released
+/// so unrelated guests are never blocked, while same-UUID operations remain
+/// serialized across both threads and processes (P1-6).
 pub struct Coordinator<B: MdevBackend> {
     backend: B,
     guest_hook: Option<GuestHookFn>,
     clock: ClockFn,
     state_file: Option<PathBuf>,
+    dir_synced: AtomicBool,
+    uuid_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     policies: Mutex<BTreeMap<String, VmPolicy>>,
 }
 
@@ -709,6 +856,8 @@ impl<B: MdevBackend> Coordinator<B> {
             guest_hook,
             clock,
             state_file,
+            dir_synced: AtomicBool::new(false),
+            uuid_locks: Mutex::new(BTreeMap::new()),
             policies: Mutex::new(BTreeMap::new()),
         };
         if coord.state_file.as_ref().is_some_and(|p| p.exists()) {
@@ -717,13 +866,31 @@ impl<B: MdevBackend> Coordinator<B> {
         Ok(coord)
     }
 
+    fn uuid_lock(&self, uuid: &str) -> Result<Arc<Mutex<()>>, CoordError> {
+        let mut map = self
+            .uuid_locks
+            .lock()
+            .map_err(|_| CoordError::new("EIO", "coordinator uuid_locks mutex poisoned"))?;
+        Ok(Arc::clone(
+            map.entry(uuid.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        ))
+    }
+
+    fn acquire_uuid_file_lock(&self, uuid: &str, blocking: bool) -> Result<Option<FlockGuard>, CoordError> {
+        match self.state_file.as_deref() {
+            Some(path) => acquire_uuid_flock(path, uuid, blocking, &self.dir_synced),
+            None => Ok(None),
+        }
+    }
+
     fn begin_txn(&self, write: bool) -> Result<StateTxn<'_>, CoordError> {
         let mut guard = self
             .policies
             .lock()
             .map_err(|_| CoordError::new("EIO", "coordinator mutex poisoned"))?;
         let flock = if let Some(path) = self.state_file.as_deref() {
-            let fl = acquire_state_lock(path)?;
+            let fl = acquire_state_lock(path, &self.dir_synced)?;
             if path.exists() {
                 let raw = fs::read_to_string(path).map_err(|e| {
                     CoordError::new("EIO", format!("failed to read {}: {e}", path.display()))
@@ -734,8 +901,10 @@ impl<B: MdevBackend> Coordinator<B> {
         } else {
             None
         };
+        let rollback_policies = write.then(|| guard.clone());
         Ok(StateTxn {
             policies: guard,
+            rollback_policies,
             state_file: self.state_file.as_deref(),
             write,
             loaded_ok: true,
@@ -748,74 +917,101 @@ impl<B: MdevBackend> Coordinator<B> {
         self.guest_hook.is_none()
     }
 
-    fn invoke_hook(&self, pol: &VmPolicy, action: HookAction, size_mb: u64) -> bool {
+    fn invoke_hook(&self, pol: &VmPolicy, action: HookAction, size_mb: u64) -> HookOutcome {
         match self.guest_hook.as_ref() {
-            Some(f) => f(pol, action, size_mb),
-            None => run_default_guest_hook(pol, action, size_mb),
+            Some(f) => {
+                if f(pol, action, size_mb) {
+                    HookOutcome::Ok
+                } else {
+                    // Custom hook bool does not distinguish spawn failure from post-exec failure.
+                    HookOutcome::Unknown
+                }
+            }
+            None => run_default_guest_hook_outcome(pol, action, size_mb),
         }
     }
 
-    fn resume_guest(&self, pol: &mut VmPolicy, size_mb: u64) -> bool {
+    fn run_resume_hook(&self, pol: &VmPolicy, size_mb: u64) -> bool {
         if self.is_default_hook()
             && pol.guest_pause_cmd.is_some()
             && pol.guest_resume_cmd.is_none()
         {
-            pol.guest_resumed = false;
             return false;
         }
-        let ok = self.invoke_hook(pol, HookAction::Resume, size_mb);
-        pol.guest_resumed = ok;
-        ok
+        self.invoke_hook(pol, HookAction::Resume, size_mb) == HookOutcome::Ok
     }
 
-    fn graceful_evict(
+    /// Execute pause hook, kernel eviction, and optional compensating resume hook
+    /// WITHOUT holding `policies`/`flock`. Caller holds the target's per-UUID lock.
+    /// Returns `(evict_result, new_guest_resumed, pause_outcome)`.
+    fn graceful_evict_unlocked(
         &self,
-        pol: &mut VmPolicy,
+        pol: &VmPolicy,
         cur_mb: u64,
         allow_force: bool,
         require_pause_hook: bool,
-    ) -> Result<SliceInfo, CoordError> {
+    ) -> (Result<SliceInfo, CoordError>, bool, HookOutcome) {
         if require_pause_hook
             && self.is_default_hook()
             && pol.guest_pause_cmd.is_none()
             && !(allow_force && pol.force_evict_on_timeout)
         {
-            return Err(CoordError::new(
-                "EBUSY",
-                format!(
-                    "refusing automatic eviction of {} ({}) without guest_pause_cmd or force_evict",
-                    pol.uuid, pol.name
-                ),
-            ));
+            return (
+                Err(CoordError::new(
+                    "EBUSY",
+                    format!(
+                        "refusing automatic eviction of {} ({}) without guest_pause_cmd or force_evict",
+                        pol.uuid, pol.name
+                    ),
+                )),
+                pol.guest_resumed,
+                HookOutcome::NotStarted,
+            );
         }
-        let paused = self.invoke_hook(pol, HookAction::Pause, cur_mb);
+        let pause_outcome = self.invoke_hook(pol, HookAction::Pause, cur_mb);
+        let paused = pause_outcome == HookOutcome::Ok;
         if !(paused || (allow_force && pol.force_evict_on_timeout)) {
-            return Err(CoordError::new(
-                "EBUSY",
-                format!("guest pause hook failed for {} ({})", pol.uuid, pol.name),
-            ));
+            return (
+                Err(CoordError::new(
+                    "EBUSY",
+                    format!("guest pause hook failed for {} ({})", pol.uuid, pol.name),
+                )),
+                if pause_outcome == HookOutcome::NotStarted {
+                    pol.guest_resumed
+                } else {
+                    false
+                },
+                pause_outcome,
+            );
         }
-        if paused {
-            pol.guest_resumed = false;
-        }
+        let mut guest_resumed = if pause_outcome == HookOutcome::NotStarted {
+            pol.guest_resumed
+        } else {
+            false
+        };
         match self.backend.evict(&pol.uuid) {
-            Ok(evicted) => {
-                pol.guest_resumed = false;
-                Ok(evicted)
-            }
+            Ok(evicted) => (Ok(evicted), false, pause_outcome),
             Err(err) => {
                 // Compensate paused guest ONLY if kernel slice is still active
                 // (never resume a guest into a quarantined or evicted slice).
                 if paused {
                     if let Ok(post) = self.backend.get_slice(&pol.uuid) {
                         if post.state == "active" {
-                            let _ = self.resume_guest(pol, cur_mb);
+                            guest_resumed = self.run_resume_hook(pol, cur_mb);
                         }
                     }
                 }
-                Err(err)
+                (Err(err), guest_resumed, pause_outcome)
             }
         }
+    }
+
+    fn commit_guest_resumed(&self, uuid: &str, guest_resumed: bool) -> Result<(), CoordError> {
+        let mut txn = self.begin_txn(true)?;
+        if let Some(pol) = txn.policies.get_mut(uuid) {
+            pol.guest_resumed = guest_resumed;
+        }
+        txn.commit()
     }
 
     fn select_victim_uuids(
@@ -842,87 +1038,160 @@ impl<B: MdevBackend> Coordinator<B> {
             .collect()
     }
 
-    fn try_resume_preempted(&self, policies: &mut BTreeMap<String, VmPolicy>) -> Vec<String> {
-        let mut waiters: Vec<(i32, u64, String)> = policies
-            .values()
-            .filter(|p| p.preempted_want_mb > 0)
-            .map(|p| (p.priority, p.preempted_at_s, p.uuid.clone()))
-            .collect();
-        // Highest priority first, then earliest preempted_at_s.
-        waiters.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    fn clear_waiter(&self, uuid: &str) -> Result<(), CoordError> {
+        let mut txn = self.begin_txn(true)?;
+        if let Some(p) = txn.policies.get_mut(uuid) {
+            p.preempted_want_mb = 0;
+            p.preempted_at_s = 0;
+        }
+        txn.commit()
+    }
+
+    fn finish_waiter_resume(&self, pol: &VmPolicy, size_mb: u64, resumed: &mut Vec<String>) -> Result<(), CoordError> {
+        let ok = self.run_resume_hook(pol, size_mb);
+        let mut txn = self.begin_txn(true)?;
+        if let Some(p) = txn.policies.get_mut(&pol.uuid) {
+            p.guest_resumed = ok;
+            if ok {
+                p.last_active_s = (self.clock)();
+                p.preempted_want_mb = 0;
+                p.preempted_at_s = 0;
+            }
+        }
+        txn.commit()?;
+        if ok {
+            resumed.push(pol.uuid.clone());
+        }
+        Ok(())
+    }
+
+    /// Retry queued preempted waiters without holding `StateTxn` across slow hooks.
+    /// Uses `try_lock` on each waiter's per-UUID lock so callers holding their own
+    /// UUID lock skip themselves cleanly and unrelated guests never block.
+    fn try_resume_preempted_unlocked(&self) -> Result<Vec<String>, CoordError> {
+        let waiters: Vec<(i32, u64, String)> = {
+            let txn = self.begin_txn(false)?;
+            let mut w: Vec<(i32, u64, String)> = txn
+                .policies
+                .values()
+                .filter(|p| p.preempted_want_mb > 0)
+                .map(|p| (p.priority, p.preempted_at_s, p.uuid.clone()))
+                .collect();
+            w.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            w
+        };
 
         let mut resumed = Vec::new();
+        let mut first_err: Option<CoordError> = None;
         for (_, _, u) in waiters {
-            let Some(pol) = policies.get_mut(&u) else {
+            let Ok(u_lock) = self.uuid_lock(&u) else {
                 continue;
             };
-            let want_mb = pol.preempted_want_mb.min(pol.max_vram_mb);
-            if !fb_mb_exact(want_mb) {
-                pol.preempted_want_mb = 0;
-                pol.preempted_at_s = 0;
+            let Ok(_wg) = u_lock.try_lock() else {
+                continue;
+            };
+            let Ok(wf_opt) = self.acquire_uuid_file_lock(&u, false) else {
+                continue;
+            };
+            if self.state_file.is_some() && wf_opt.is_none() {
                 continue;
             }
-            let Ok(cur) = self.backend.get_slice(&pol.uuid) else {
-                continue;
-            };
-            if cur.state == "active" {
-                if pol.guest_resumed {
-                    pol.preempted_want_mb = 0;
-                    pol.preempted_at_s = 0;
+            let _wf = wf_opt;
+            let (pol, want_mb) = {
+                let txn = self.begin_txn(false)?;
+                let Some(pol) = txn.policies.get(&u).cloned() else {
+                    continue;
+                };
+                if pol.preempted_want_mb == 0 {
                     continue;
                 }
-                if self.resume_guest(pol, cur.size_mb) {
-                    pol.last_active_s = (self.clock)();
-                    pol.preempted_want_mb = 0;
-                    pol.preempted_at_s = 0;
-                    resumed.push(pol.uuid.clone());
+                let want = pol.preempted_want_mb.min(pol.max_vram_mb);
+                (pol, want)
+            };
+            let step_res = if !fb_mb_exact(want_mb) {
+                self.clear_waiter(&u)
+            } else if let Ok(cur) = self.backend.get_slice(&pol.uuid) {
+                if cur.state == "active" {
+                    if pol.guest_resumed {
+                        self.clear_waiter(&u)
+                    } else {
+                        self.finish_waiter_resume(&pol, cur.size_mb, &mut resumed)
+                    }
+                } else if cur.state != "evicted" {
+                    self.clear_waiter(&u)
+                } else if self.backend.resume(&pol.uuid, Some(want_mb)).is_ok() {
+                    self.finish_waiter_resume(&pol, want_mb, &mut resumed)
+                } else {
+                    Ok(())
                 }
-                continue;
-            }
-            if cur.state != "evicted" {
-                pol.preempted_want_mb = 0;
-                pol.preempted_at_s = 0;
-                continue;
-            }
-            if self.backend.resume(&pol.uuid, Some(want_mb)).is_ok() {
-                if self.resume_guest(pol, want_mb) {
-                    pol.last_active_s = (self.clock)();
-                    pol.preempted_want_mb = 0;
-                    pol.preempted_at_s = 0;
-                    resumed.push(pol.uuid.clone());
+            } else {
+                Ok(())
+            };
+            if let Err(err) = step_res {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
             }
         }
-        resumed
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(resumed)
     }
 
-    fn compensate_failed_request(
-        &self,
-        policies: &mut BTreeMap<String, VmPolicy>,
-        uuid: &str,
-        prev_active_mb: Option<u64>,
-    ) {
+    fn merge_comp_err(orig: CoordError, comp_res: Result<(), CoordError>) -> CoordError {
+        match comp_res {
+            Ok(()) => orig,
+            Err(comp_err) => CoordError::new(
+                orig.code,
+                format!("{}; compensation failed: {}: {}", orig.message, comp_err.code, comp_err.message),
+            ),
+        }
+    }
+
+    /// Compensate a failed request while the caller already holds `uuid`'s per-UUID lock.
+    fn compensate_failed_request_unlocked(&self, uuid: &str, prev_active_mb: Option<u64>) -> Result<(), CoordError> {
+        let mut comp_err: Option<CoordError> = None;
         if let Some(prev_mb) = prev_active_mb {
-            if let Some(pol) = policies.get_mut(uuid) {
+            let pol_opt = self.begin_txn(false)?.policies.get(uuid).cloned();
+            if let Some(pol) = pol_opt {
                 let restore_mb = prev_mb.min(pol.max_vram_mb);
                 if fb_mb_exact(restore_mb) {
                     if self.backend.resume(&pol.uuid, Some(restore_mb)).is_ok() {
-                        if self.resume_guest(pol, restore_mb) {
-                            pol.preempted_want_mb = 0;
-                            pol.preempted_at_s = 0;
-                        } else {
-                            pol.preempted_want_mb = restore_mb;
-                            pol.preempted_at_s = (self.clock)();
+                        let ok = self.run_resume_hook(&pol, restore_mb);
+                        let mut txn = self.begin_txn(true)?;
+                        if let Some(p) = txn.policies.get_mut(uuid) {
+                            p.guest_resumed = ok;
+                            if ok {
+                                p.preempted_want_mb = 0;
+                                p.preempted_at_s = 0;
+                            } else {
+                                p.preempted_want_mb = restore_mb;
+                                p.preempted_at_s = (self.clock)();
+                            }
+                        }
+                        if let Err(e) = txn.commit() {
+                            comp_err = Some(e);
                         }
                     } else {
-                        pol.guest_resumed = false;
-                        pol.preempted_want_mb = restore_mb;
-                        pol.preempted_at_s = (self.clock)();
+                        let mut txn = self.begin_txn(true)?;
+                        if let Some(p) = txn.policies.get_mut(uuid) {
+                            p.guest_resumed = false;
+                            p.preempted_want_mb = restore_mb;
+                            p.preempted_at_s = (self.clock)();
+                        }
+                        if let Err(e) = txn.commit() {
+                            comp_err = Some(e);
+                        }
                     }
                 }
             }
         }
-        let _ = self.try_resume_preempted(policies);
+        let resume_res = self.try_resume_preempted_unlocked();
+        if let Some(e) = comp_err {
+            return Err(e);
+        }
+        resume_res.map(|_| ())
     }
 
     /// Register or update a per-mdev policy and return a JSON response.
@@ -945,6 +1214,12 @@ impl<B: MdevBackend> Coordinator<B> {
                 "guest command hooks may only be set via host CLI",
             ));
         }
+
+        let u_lock = self.uuid_lock(&uuid)?;
+        let _ug = u_lock
+            .lock()
+            .map_err(|_| CoordError::new("EIO", "per-UUID mutex poisoned"))?;
+        let _uf = self.acquire_uuid_file_lock(&uuid, true)?;
 
         let mut txn = self.begin_txn(true)?;
         if let Some(cid) = params.guest_cid {
@@ -1022,12 +1297,21 @@ impl<B: MdevBackend> Coordinator<B> {
     /// # Errors
     /// Returns `CoordError("ENOENT", ...)` if `uuid` is not registered.
     pub fn heartbeat(&self, uuid: &str) -> Result<String, CoordError> {
+        self.heartbeat_checked(uuid, None)
+    }
+
+    fn heartbeat_checked(&self, uuid: &str, expected_cid: Option<u32>) -> Result<String, CoordError> {
         let u = normalize_uuid(uuid)?;
         let mut txn = self.begin_txn(true)?;
         let pol = txn
             .policies
             .get_mut(&u)
             .ok_or_else(|| CoordError::new("ENOENT", format!("mdev {u} is not registered")))?;
+        if let Some(cid) = expected_cid {
+            if pol.guest_cid != Some(cid) {
+                return Err(CoordError::new("EACCES", "guest CID binding changed"));
+            }
+        }
         pol.last_active_s = (self.clock)();
         let out = format!(
             "{{\"ok\":true,\"uuid\":{},\"last_active_s\":{}}}",
@@ -1038,9 +1322,8 @@ impl<B: MdevBackend> Coordinator<B> {
         Ok(out)
     }
 
-    fn preempt_and_resume(
+    fn preempt_and_resume_unlocked(
         &self,
-        policies: &mut BTreeMap<String, VmPolicy>,
         req_uuid: &str,
         req_name: &str,
         req_prio: i32,
@@ -1048,36 +1331,76 @@ impl<B: MdevBackend> Coordinator<B> {
         prev_active_mb: Option<u64>,
     ) -> Result<(SliceInfo, Vec<String>), CoordError> {
         let mut preempted_uuids: Vec<String> = Vec::new();
-        let victims = self.select_victim_uuids(policies, req_uuid, req_prio);
-        for (vu, vmb) in victims {
-            let evict_res = {
-                let Some(vpol) = policies.get_mut(&vu) else {
+        let victims = {
+            let txn = self.begin_txn(false)?;
+            self.select_victim_uuids(&txn.policies, req_uuid, req_prio)
+        };
+        for (vu, _stale_vmb) in victims {
+            let Ok(v_lock) = self.uuid_lock(&vu) else {
+                continue;
+            };
+            let Ok(_vg) = v_lock.try_lock() else {
+                continue;
+            };
+            let Ok(vf_opt) = self.acquire_uuid_file_lock(&vu, false) else {
+                continue;
+            };
+            if self.state_file.is_some() && vf_opt.is_none() {
+                continue;
+            }
+            let _vf = vf_opt;
+            let vpol = {
+                let Ok(txn) = self.begin_txn(false) else {
                     continue;
                 };
-                self.graceful_evict(vpol, vmb, true, true)
+                let Some(vp) = txn.policies.get(&vu).cloned() else {
+                    continue;
+                };
+                if !vp.preemptible || vp.priority >= req_prio {
+                    continue;
+                }
+                vp
             };
+            // P1-7: Re-read victim slice AFTER acquiring its per-UUID lock.
+            let Ok(vcur) = self.backend.get_slice(&vu) else {
+                continue;
+            };
+            if vcur.state != "active" {
+                continue;
+            }
+            let vmb = vcur.size_mb;
+            // P1-8a/b: Persist recovery intent AND conservative guest_resumed=false
+            // atomically BEFORE pause so crash/commit failure never leaves a paused guest
+            // marked guest_resumed=true.
+            let prev_want = vpol.preempted_want_mb;
+            let prev_at = vpol.preempted_at_s;
+            let prev_resumed = vpol.guest_resumed;
+            let want_restore = vmb.min(vpol.max_vram_mb);
+            self.set_waiter_intent(&vu, want_restore, (self.clock)(), false)?;
+            let (evict_res, guest_resumed, pause_outcome) =
+                self.graceful_evict_unlocked(&vpol, vmb, true, true);
             let mut victim_evicted = false;
             if evict_res.is_ok() {
-                if let Some(vpol) = policies.get_mut(&vu) {
-                    vpol.preempted_want_mb = vmb.min(vpol.max_vram_mb);
-                    vpol.preempted_at_s = (self.clock)();
-                }
+                self.commit_guest_resumed(&vu, false)?;
                 preempted_uuids.push(vu);
                 victim_evicted = true;
-            } else if let Some(vpol) = policies.get_mut(&vu) {
-                // If sysfs evict write succeeded before readback error, track victim as preempted
-                // and immediately retry allocation rather than needlessly evicting more VMs.
+            } else {
+                // If sysfs evict write succeeded before readback error, keep the durable
+                // recovery intent (guest_resumed=false) and retry allocation.
                 match self.backend.get_slice(&vu) {
                     Ok(post) if post.state == "evicted" => {
-                        vpol.preempted_want_mb = vmb.min(vpol.max_vram_mb);
-                        vpol.preempted_at_s = (self.clock)();
-                        preempted_uuids.push(vu.clone());
+                        self.commit_guest_resumed(&vu, false)?;
+                        preempted_uuids.push(vu);
                         victim_evicted = true;
                     }
-                    Err(_) if !vpol.guest_resumed => {
-                        vpol.preempted_want_mb = vmb.min(vpol.max_vram_mb);
-                        vpol.preempted_at_s = (self.clock)();
+                    Ok(post) if post.state == "active" => {
+                        if pause_outcome == HookOutcome::NotStarted {
+                            self.set_waiter_intent(&vu, prev_want, prev_at, prev_resumed)?;
+                        } else if guest_resumed {
+                            self.set_waiter_intent(&vu, prev_want, prev_at, true)?;
+                        }
                     }
+                    Err(_) if !guest_resumed => {}
                     _ => {}
                 }
             }
@@ -1087,54 +1410,60 @@ impl<B: MdevBackend> Coordinator<B> {
             match self.backend.resume(req_uuid, Some(want_mb)) {
                 Ok(sl) => return Ok((sl, preempted_uuids)),
                 Err(re_err) if re_err.code != "ENOSPC" => {
-                    self.compensate_failed_request(policies, req_uuid, prev_active_mb);
-                    return Err(re_err);
+                    let comp = self.compensate_failed_request_unlocked(req_uuid, prev_active_mb);
+                    return Err(Self::merge_comp_err(re_err, comp));
                 }
                 Err(_) => {}
             }
         }
-        self.compensate_failed_request(policies, req_uuid, prev_active_mb);
-        Err(CoordError::new(
-            "ENOSPC",
-            format!("insufficient free/preemptible VRAM for {want_mb} MiB request by {req_name}"),
+        let comp = self.compensate_failed_request_unlocked(req_uuid, prev_active_mb);
+        Err(Self::merge_comp_err(
+            CoordError::new(
+                "ENOSPC",
+                format!("insufficient free/preemptible VRAM for {want_mb} MiB request by {req_name}"),
+            ),
+            comp,
         ))
     }
 
-    fn handle_same_size_request(
+    fn handle_same_size_request_unlocked(
         &self,
-        mut txn: StateTxn<'_>,
         u: &str,
         want_mb: u64,
         cur: &SliceInfo,
+        pol: &VmPolicy,
+        guest_redact: bool,
     ) -> Result<String, CoordError> {
         let now = (self.clock)();
-        let (action, guest_ok) = {
-            let pol = txn
-                .policies
-                .get_mut(u)
-                .ok_or_else(|| CoordError::new("ENOENT", format!("mdev {u} is not registered")))?;
-            let act = if pol.guest_resumed {
-                "noop"
-            } else {
-                let _ = self.resume_guest(pol, want_mb);
-                "resumed_guest"
-            };
-            pol.last_active_s = now;
-            if pol.guest_resumed {
-                pol.preempted_want_mb = 0;
-                pol.preempted_at_s = 0;
-            } else {
-                pol.preempted_want_mb = want_mb;
-                pol.preempted_at_s = now;
-            }
-            (act, pol.guest_resumed)
+        let (action, guest_ok) = if pol.guest_resumed {
+            ("noop", true)
+        } else {
+            let ok = self.run_resume_hook(pol, want_mb);
+            ("resumed_guest", ok)
         };
+        let mut txn = self.begin_txn(true)?;
+        if let Some(p) = txn.policies.get_mut(u) {
+            p.guest_resumed = guest_ok;
+            p.last_active_s = now;
+            if guest_ok {
+                p.preempted_want_mb = 0;
+                p.preempted_at_s = 0;
+            } else {
+                p.preempted_want_mb = want_mb;
+                p.preempted_at_s = now;
+            }
+        }
         txn.commit()?;
+        let slice_json = if guest_redact {
+            cur.to_guest_json()
+        } else {
+            cur.to_json()
+        };
         Ok(format!(
             "{{\"ok\":true,\"action\":{},\"guest_resumed\":{},\"slice\":{},\"preempted\":[],\"auto_resumed\":[]}}",
             json_str(action),
             guest_ok,
-            cur.to_json(),
+            slice_json,
         ))
     }
 
@@ -1144,21 +1473,194 @@ impl<B: MdevBackend> Coordinator<B> {
     /// # Errors
     /// Returns `CoordError` on quota violation, quarantine, hook failure, or `-ENOSPC`.
     pub fn request_vram(&self, uuid: &str, want_mb: u64) -> Result<String, CoordError> {
+        self.request_vram_inner(uuid, want_mb, false, None)
+    }
+
+    fn format_request_vram_resp(
+        action: &str,
+        guest_ok: bool,
+        new_sl: &SliceInfo,
+        preempted_uuids: &[String],
+        auto_resumed: &[String],
+        guest_redact: bool,
+    ) -> String {
+        let slice_json = if guest_redact {
+            new_sl.to_guest_json()
+        } else {
+            new_sl.to_json()
+        };
+        let preempted_json = if guest_redact {
+            String::from("[]")
+        } else {
+            json_str_array(preempted_uuids)
+        };
+        let auto_json = if guest_redact {
+            String::from("[]")
+        } else {
+            json_str_array(auto_resumed)
+        };
+        format!(
+            "{{\"ok\":true,\"action\":{},\"guest_resumed\":{guest_ok},\"slice\":{slice_json},\"preempted\":{preempted_json},\"auto_resumed\":{auto_json}}}",
+            json_str(action),
+        )
+    }
+
+    fn finish_request_resume_unlocked(
+        &self,
+        u: &str,
+        fallback_pol: VmPolicy,
+        want_mb: u64,
+    ) -> Result<(bool, Vec<String>), CoordError> {
+        let post_pol = self
+            .begin_txn(false)?
+            .policies
+            .get(u)
+            .cloned()
+            .unwrap_or(fallback_pol);
+        let now = (self.clock)();
+        let guest_ok = self.run_resume_hook(&post_pol, want_mb);
+        {
+            let mut txn = self.begin_txn(true)?;
+            let p = txn
+                .policies
+                .get_mut(u)
+                .ok_or_else(|| CoordError::new("ENOENT", format!("mdev {u} is not registered")))?;
+            p.guest_resumed = guest_ok;
+            p.last_active_s = now;
+            if guest_ok {
+                p.preempted_want_mb = 0;
+                p.preempted_at_s = 0;
+            } else {
+                p.preempted_want_mb = want_mb;
+                p.preempted_at_s = now;
+            }
+            txn.commit()?;
+        }
+        Ok((guest_ok, self.try_resume_preempted_unlocked()?))
+    }
+
+    fn set_waiter_intent(
+        &self,
+        uuid: &str,
+        want_mb: u64,
+        at_s: u64,
+        guest_resumed: bool,
+    ) -> Result<(), CoordError> {
+        let mut txn = self.begin_txn(true)?;
+        if let Some(p) = txn.policies.get_mut(uuid) {
+            p.preempted_want_mb = want_mb;
+            p.preempted_at_s = at_s;
+            p.guest_resumed = guest_resumed;
+        }
+        txn.commit()
+    }
+
+    fn execute_evict_and_resume_requester(
+        &self,
+        u: &str,
+        pol: &VmPolicy,
+        want_mb: u64,
+        prev_active_mb: Option<u64>,
+    ) -> Result<(SliceInfo, Vec<String>), CoordError> {
+        if let Some(prev_mb) = prev_active_mb {
+            // P1-8a/b: Persist requester recovery intent AND conservative guest_resumed=false
+            // atomically BEFORE initial eviction/pause.
+            let prev_want = pol.preempted_want_mb;
+            let prev_at = pol.preempted_at_s;
+            let prev_resumed = pol.guest_resumed;
+            self.set_waiter_intent(u, prev_mb.min(pol.max_vram_mb), (self.clock)(), false)?;
+            let (ev_res, guest_resumed, pause_outcome) =
+                self.graceful_evict_unlocked(pol, prev_mb, false, false);
+            if let Err(err) = ev_res {
+                let comp = match self.backend.get_slice(u) {
+                    Ok(post) if post.state == "active" => {
+                        if pause_outcome == HookOutcome::NotStarted {
+                            self.set_waiter_intent(u, prev_want, prev_at, prev_resumed)
+                        } else if guest_resumed {
+                            self.set_waiter_intent(u, prev_want, prev_at, true)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Ok(post) if post.state == "evicted" => {
+                        self.compensate_failed_request_unlocked(u, prev_active_mb)
+                    }
+                    Err(_) if !guest_resumed => {
+                        self.compensate_failed_request_unlocked(u, prev_active_mb)
+                    }
+                    _ => Ok(()),
+                };
+                return Err(Self::merge_comp_err(err, comp));
+            }
+            if let Err(err) = self.commit_guest_resumed(u, guest_resumed) {
+                let comp = self.compensate_failed_request_unlocked(u, prev_active_mb);
+                return Err(Self::merge_comp_err(err, comp));
+            }
+        }
+        match self.backend.resume(u, Some(want_mb)) {
+            Ok(sl) => Ok((sl, Vec::new())),
+            Err(err) if err.code != "ENOSPC" => {
+                let comp = self.compensate_failed_request_unlocked(u, prev_active_mb);
+                Err(Self::merge_comp_err(err, comp))
+            }
+            Err(_) => {
+                let res = self.preempt_and_resume_unlocked(
+                    u,
+                    &pol.name,
+                    pol.priority,
+                    want_mb,
+                    prev_active_mb,
+                );
+                if let Err(err) = res {
+                    if prev_active_mb.is_some()
+                        && self.backend.get_slice(u).is_ok_and(|s| s.state == "evicted")
+                    {
+                        let comp = self.compensate_failed_request_unlocked(u, prev_active_mb);
+                        return Err(Self::merge_comp_err(err, comp));
+                    }
+                    return Err(err);
+                }
+                res
+            }
+        }
+    }
+
+    fn request_vram_inner(
+        &self,
+        uuid: &str,
+        want_mb: u64,
+        guest_redact: bool,
+        expected_cid: Option<u32>,
+    ) -> Result<String, CoordError> {
         let want_mb = validate_size_mb(want_mb)?;
         let u = normalize_uuid(uuid)?;
-        let mut txn = self.begin_txn(true)?;
+        let u_lock = self.uuid_lock(&u)?;
+        let _ug = u_lock
+            .lock()
+            .map_err(|_| CoordError::new("EIO", "per-UUID mutex poisoned"))?;
+        let _uf = self.acquire_uuid_file_lock(&u, true)?;
 
-        let (req_name, req_prio, max_mb) = {
+        let pol = {
+            let txn = self.begin_txn(false)?;
             let pol = txn
                 .policies
                 .get(&u)
+                .cloned()
                 .ok_or_else(|| CoordError::new("ENOENT", format!("mdev {u} is not registered")))?;
-            (pol.name.clone(), pol.priority, pol.max_vram_mb)
+            if let Some(cid) = expected_cid {
+                if pol.guest_cid != Some(cid) {
+                    return Err(CoordError::new("EACCES", "guest CID binding changed"));
+                }
+            }
+            pol
         };
-        if want_mb > max_mb {
+        if want_mb > pol.max_vram_mb {
             return Err(CoordError::new(
                 "EACCES",
-                format!("requested {want_mb} MiB exceeds quota {max_mb} MiB for {req_name}"),
+                format!(
+                    "requested {want_mb} MiB exceeds quota {} MiB for {}",
+                    pol.max_vram_mb, pol.name
+                ),
             ));
         }
 
@@ -1168,79 +1670,26 @@ impl<B: MdevBackend> Coordinator<B> {
         }
 
         if cur.state == "active" && cur.size_mb == want_mb {
-            return self.handle_same_size_request(txn, &u, want_mb, &cur);
+            return self.handle_same_size_request_unlocked(&u, want_mb, &cur, &pol, guest_redact);
         }
 
         let prev_active_mb = (cur.state == "active").then_some(cur.size_mb);
-        if let Some(prev_mb) = prev_active_mb {
-            let ev_res = {
-                let pol = txn
-                    .policies
-                    .get_mut(&u)
-                    .ok_or_else(|| CoordError::new("ENOENT", format!("mdev {u} is not registered")))?;
-                self.graceful_evict(pol, prev_mb, false, false)
-            };
-            if let Err(err) = ev_res {
-                // If sysfs evict write succeeded before readback failed, compensate/queue requester.
-                let guest_paused = txn.policies.get(&u).is_some_and(|p| !p.guest_resumed);
-                let needs_comp = match self.backend.get_slice(&u) {
-                    Ok(post) => post.state == "evicted",
-                    Err(_) => guest_paused,
-                };
-                if needs_comp {
-                    self.compensate_failed_request(&mut txn.policies, &u, prev_active_mb);
-                }
-                return Err(err);
-            }
-        }
+        let (new_sl, preempted_uuids) =
+            self.execute_evict_and_resume_requester(&u, &pol, want_mb, prev_active_mb)?;
 
-        let (new_sl, preempted_uuids) = match self.backend.resume(&u, Some(want_mb)) {
-            Ok(sl) => (sl, Vec::new()),
-            Err(err) if err.code != "ENOSPC" => {
-                self.compensate_failed_request(&mut txn.policies, &u, prev_active_mb);
-                return Err(err);
-            }
-            Err(_) => self.preempt_and_resume(
-                &mut txn.policies,
-                &u,
-                &req_name,
-                req_prio,
-                want_mb,
-                prev_active_mb,
-            )?,
-        };
-
-        let guest_ok = {
-            let now = (self.clock)();
-            let pol = txn
-                .policies
-                .get_mut(&u)
-                .ok_or_else(|| CoordError::new("ENOENT", format!("mdev {u} is not registered")))?;
-            let ok = self.resume_guest(pol, want_mb);
-            pol.last_active_s = now;
-            if ok {
-                pol.preempted_want_mb = 0;
-                pol.preempted_at_s = 0;
-            } else {
-                pol.preempted_want_mb = want_mb;
-                pol.preempted_at_s = now;
-            }
-            ok
-        };
-        let auto_resumed = self.try_resume_preempted(&mut txn.policies);
-        txn.commit()?;
+        let (guest_ok, auto_resumed) = self.finish_request_resume_unlocked(&u, pol, want_mb)?;
         let action = if prev_active_mb.is_some() {
             "resized"
         } else {
             "resumed"
         };
-        Ok(format!(
-            "{{\"ok\":true,\"action\":{},\"guest_resumed\":{},\"slice\":{},\"preempted\":{},\"auto_resumed\":{}}}",
-            json_str(action),
+        Ok(Self::format_request_vram_resp(
+            action,
             guest_ok,
-            new_sl.to_json(),
-            json_str_array(&preempted_uuids),
-            json_str_array(&auto_resumed),
+            &new_sl,
+            &preempted_uuids,
+            &auto_resumed,
+            guest_redact,
         ))
     }
 
@@ -1249,26 +1698,85 @@ impl<B: MdevBackend> Coordinator<B> {
     /// # Errors
     /// Returns `CoordError` if `uuid` is unregistered or eviction fails.
     pub fn release_vram(&self, uuid: &str) -> Result<String, CoordError> {
+        self.release_vram_inner(uuid, false, None)
+    }
+
+    fn release_vram_inner(
+        &self,
+        uuid: &str,
+        guest_redact: bool,
+        expected_cid: Option<u32>,
+    ) -> Result<String, CoordError> {
         let u = normalize_uuid(uuid)?;
-        let mut txn = self.begin_txn(true)?;
-        let mut cur = self.backend.get_slice(&u)?;
-        {
+        let u_lock = self.uuid_lock(&u)?;
+        let _ug = u_lock
+            .lock()
+            .map_err(|_| CoordError::new("EIO", "per-UUID mutex poisoned"))?;
+        let _uf = self.acquire_uuid_file_lock(&u, true)?;
+
+        let pol = {
+            let txn = self.begin_txn(false)?;
             let pol = txn
                 .policies
-                .get_mut(&u)
+                .get(&u)
+                .cloned()
                 .ok_or_else(|| CoordError::new("ENOENT", format!("mdev {u} is not registered")))?;
-            if cur.state == "active" {
-                cur = self.graceful_evict(pol, cur.size_mb, false, false)?;
+            if let Some(cid) = expected_cid {
+                if pol.guest_cid != Some(cid) {
+                    return Err(CoordError::new("EACCES", "guest CID binding changed"));
+                }
             }
-            pol.preempted_want_mb = 0;
-            pol.preempted_at_s = 0;
+            pol
+        };
+        let mut cur = self.backend.get_slice(&u)?;
+        if cur.state == "active" {
+            // P1-10: Persist conservative recovery state before invoking pause hook.
+            let prev_want = pol.preempted_want_mb;
+            let prev_at = pol.preempted_at_s;
+            let prev_resumed = pol.guest_resumed;
+            self.set_waiter_intent(&u, cur.size_mb.min(pol.max_vram_mb), (self.clock)(), false)?;
+            let (ev_res, guest_resumed, pause_outcome) =
+                self.graceful_evict_unlocked(&pol, cur.size_mb, false, false);
+            match ev_res {
+                Ok(evicted) => {
+                    self.set_waiter_intent(&u, 0, 0, false)?;
+                    cur = evicted;
+                }
+                Err(err) => {
+                    let comp = match self.backend.get_slice(&u) {
+                        Ok(post) if post.state == "evicted" => {
+                            self.set_waiter_intent(&u, 0, 0, false)
+                        }
+                        Ok(post) if post.state == "active" => {
+                            if pause_outcome == HookOutcome::NotStarted {
+                                self.set_waiter_intent(&u, prev_want, prev_at, prev_resumed)
+                            } else if guest_resumed {
+                                self.set_waiter_intent(&u, prev_want, prev_at, true)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        _ => Ok(()),
+                    };
+                    return Err(Self::merge_comp_err(err, comp));
+                }
+            }
+        } else {
+            self.set_waiter_intent(&u, 0, 0, pol.guest_resumed)?;
         }
-        let auto_resumed = self.try_resume_preempted(&mut txn.policies);
-        txn.commit()?;
+        let auto_resumed = self.try_resume_preempted_unlocked()?;
+        let slice_json = if guest_redact {
+            cur.to_guest_json()
+        } else {
+            cur.to_json()
+        };
+        let auto_json = if guest_redact {
+            String::from("[]")
+        } else {
+            json_str_array(&auto_resumed)
+        };
         Ok(format!(
-            "{{\"ok\":true,\"slice\":{},\"auto_resumed\":{}}}",
-            cur.to_json(),
-            json_str_array(&auto_resumed),
+            "{{\"ok\":true,\"slice\":{slice_json},\"auto_resumed\":{auto_json}}}"
         ))
     }
 
@@ -1277,31 +1785,69 @@ impl<B: MdevBackend> Coordinator<B> {
     /// # Errors
     /// Returns `CoordError("EIO", ...)` if the state file is corrupt.
     pub fn sweep_idle(&self) -> Result<String, CoordError> {
-        let mut txn = self.begin_txn(true)?;
-        let now = (self.clock)();
-        let uuids: Vec<String> = txn.policies.keys().cloned().collect();
+        let uuids: Vec<String> = {
+            let txn = self.begin_txn(false)?;
+            txn.policies.keys().cloned().collect()
+        };
         let mut evicted = Vec::new();
         for u in uuids {
-            let should_check = txn
-                .policies
-                .get(&u)
-                .is_some_and(|p| p.idle_timeout_s > 0 && now.saturating_sub(p.last_active_s) >= p.idle_timeout_s);
-            if !should_check {
+            let Ok(u_lock) = self.uuid_lock(&u) else {
+                continue;
+            };
+            let Ok(_ug) = u_lock.try_lock() else {
+                continue;
+            };
+            let Ok(uf_opt) = self.acquire_uuid_file_lock(&u, false) else {
+                continue;
+            };
+            if self.state_file.is_some() && uf_opt.is_none() {
                 continue;
             }
+            let _uf = uf_opt;
+            let pol_opt = {
+                let txn = self.begin_txn(false)?;
+                let now = (self.clock)();
+                txn.policies.get(&u).and_then(|p| {
+                    (p.idle_timeout_s > 0 && now.saturating_sub(p.last_active_s) >= p.idle_timeout_s)
+                        .then(|| p.clone())
+                })
+            };
+            let Some(pol) = pol_opt else {
+                continue;
+            };
             let Ok(cur) = self.backend.get_slice(&u) else {
                 continue;
             };
             if cur.state == "active" {
-                if let Some(pol) = txn.policies.get_mut(&u) {
-                    if self.graceful_evict(pol, cur.size_mb, true, true).is_ok() {
-                        evicted.push(u);
+                // P1-10: Persist conservative recovery state before invoking pause hook.
+                let prev_want = pol.preempted_want_mb;
+                let prev_at = pol.preempted_at_s;
+                let prev_resumed = pol.guest_resumed;
+                self.set_waiter_intent(&u, cur.size_mb.min(pol.max_vram_mb), (self.clock)(), false)?;
+                let (ev_res, guest_resumed, pause_outcome) =
+                    self.graceful_evict_unlocked(&pol, cur.size_mb, true, true);
+                if ev_res.is_ok() {
+                    self.set_waiter_intent(&u, 0, 0, false)?;
+                    evicted.push(u);
+                } else {
+                    match self.backend.get_slice(&u) {
+                        Ok(post) if post.state == "evicted" => {
+                            self.set_waiter_intent(&u, 0, 0, false)?;
+                            evicted.push(u);
+                        }
+                        Ok(post) if post.state == "active" => {
+                            if pause_outcome == HookOutcome::NotStarted {
+                                self.set_waiter_intent(&u, prev_want, prev_at, prev_resumed)?;
+                            } else if guest_resumed {
+                                self.set_waiter_intent(&u, prev_want, prev_at, true)?;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        let auto_resumed = self.try_resume_preempted(&mut txn.policies);
-        txn.commit()?;
+        let auto_resumed = self.try_resume_preempted_unlocked()?;
         Ok(format!(
             "{{\"ok\":true,\"evicted\":{},\"auto_resumed\":{}}}",
             json_str_array(&evicted),
@@ -1314,6 +1860,15 @@ impl<B: MdevBackend> Coordinator<B> {
     /// # Errors
     /// Returns `CoordError("EIO", ...)` if the state file is corrupt.
     pub fn status(&self, only_uuid: Option<&str>) -> Result<String, CoordError> {
+        self.status_inner(only_uuid, false, None)
+    }
+
+    fn status_inner(
+        &self,
+        only_uuid: Option<&str>,
+        guest_redact: bool,
+        expected_cid: Option<u32>,
+    ) -> Result<String, CoordError> {
         let txn = self.begin_txn(false)?;
         let now = (self.clock)();
         let mut items: Vec<&VmPolicy> = txn
@@ -1321,6 +1876,11 @@ impl<B: MdevBackend> Coordinator<B> {
             .values()
             .filter(|p| only_uuid.is_none_or(|u| p.uuid == u))
             .collect();
+        if let Some(cid) = expected_cid {
+            if items.first().is_none_or(|p| p.guest_cid != Some(cid)) {
+                return Err(CoordError::new("EACCES", "guest CID binding changed"));
+            }
+        }
         items.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.uuid.cmp(&b.uuid)));
 
         let mut out = String::from("{\"ok\":true,\"vms\":[");
@@ -1329,6 +1889,7 @@ impl<B: MdevBackend> Coordinator<B> {
                 out.push(',');
             }
             let slice_json = match self.backend.get_slice(&pol.uuid) {
+                Ok(sl) if guest_redact => sl.to_guest_json(),
                 Ok(sl) => sl.to_json(),
                 Err(e) => format!("{{\"state\":{}}}", json_str(&format!("error:{}", e.code))),
             };
@@ -1358,10 +1919,24 @@ impl<B: MdevBackend> Coordinator<B> {
         Ok(out)
     }
 
+    /// Dispatch a single guest JSON-line RPC message, resolving `peer_cid` fresh per request.
+    #[must_use]
+    pub fn handle_rpc_for_cid(&self, line: &str, peer_cid: u32) -> String {
+        let uuid = match self.resolve_cid_uuid(peer_cid) {
+            Ok(Some(u)) => u,
+            Ok(None) => return CoordError::new("EACCES", "unregistered guest CID").to_json(),
+            Err(err) => return err.to_json(),
+        };
+        match self.handle_rpc_inner(line, false, Some(&uuid), Some(peer_cid)) {
+            Ok(resp) => resp,
+            Err(err) => err.to_json(),
+        }
+    }
+
     /// Dispatch a single JSON-line RPC message over admin Unix socket or guest `AF_VSOCK`.
     #[must_use]
     pub fn handle_rpc(&self, line: &str, is_admin: bool, bound_uuid: Option<&str>) -> String {
-        match self.handle_rpc_inner(line, is_admin, bound_uuid) {
+        match self.handle_rpc_inner(line, is_admin, bound_uuid, None) {
             Ok(resp) => resp,
             Err(err) => err.to_json(),
         }
@@ -1372,6 +1947,7 @@ impl<B: MdevBackend> Coordinator<B> {
         line: &str,
         is_admin: bool,
         bound_uuid: Option<&str>,
+        expected_cid: Option<u32>,
     ) -> Result<String, CoordError> {
         let msg = parse_flat_object(line)?;
         let op = match msg.get("op") {
@@ -1390,7 +1966,7 @@ impl<B: MdevBackend> Coordinator<B> {
                 ));
             }
             if op == "status" {
-                return self.status(Some(cid_uuid));
+                return self.status_inner(Some(cid_uuid), true, expected_cid);
             }
             let req_uuid = match msg.get("uuid") {
                 Some(JsonVal::Str(s)) => normalize_uuid(s)?,
@@ -1404,9 +1980,14 @@ impl<B: MdevBackend> Coordinator<B> {
                 ));
             }
             return match op {
-                "request_vram" => self.request_vram(cid_uuid, extract_size_mb(&msg, "size_mb")?),
-                "release_vram" => self.release_vram(cid_uuid),
-                _ => self.heartbeat(cid_uuid),
+                "request_vram" => self.request_vram_inner(
+                    cid_uuid,
+                    extract_size_mb(&msg, "size_mb")?,
+                    true,
+                    expected_cid,
+                ),
+                "release_vram" => self.release_vram_inner(cid_uuid, true, expected_cid),
+                _ => self.heartbeat_checked(cid_uuid, expected_cid),
             };
         }
 
@@ -1966,5 +2547,119 @@ mod tests {
         assert!(c.register(p2).is_ok());
         let sw2 = c.sweep_idle();
         assert!(sw2.as_ref().is_ok_and(|s| s.contains(U1)));
+    }
+
+    #[test]
+    fn coord_cid_redaction_permissions_and_nonblocking_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("vgpu-coord-hardening-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state_path = dir.join("coord.state");
+        let backend = FakeBackend::new(16_384);
+        backend.add_mdev(U1, 8192, true);
+        backend.add_mdev(U2, 8192, true);
+        backend.add_mdev(U3, 8192, false);
+
+        let hook_entered = Arc::new(AtomicBool::new(false));
+        let hook_release = Arc::new(AtomicBool::new(false));
+        let he = Arc::clone(&hook_entered);
+        let hr = Arc::clone(&hook_release);
+        let coord_res = Coordinator::with_hooks(
+            backend,
+            Some(Box::new(move |pol, act, _| {
+                if pol.uuid == U1 && act == HookAction::Pause {
+                    he.store(true, Ordering::Release);
+                    while !hr.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                true
+            })),
+            Box::new(|| 1000),
+            Some(state_path.clone()),
+        );
+        assert!(coord_res.is_ok());
+        let Ok(coord) = coord_res else {
+            return;
+        };
+        let mut p1 = reg_params(U1, "low", 10, 8192);
+        p1.guest_cid = Some(10);
+        let mut p2 = reg_params(U2, "med", 20, 8192);
+        p2.guest_cid = Some(11);
+        let mut p3 = reg_params(U3, "high", 50, 8192);
+        p3.guest_cid = Some(12);
+        p3.preemptible = false;
+        assert!(coord.register(p1).is_ok());
+        assert!(coord.register(p2).is_ok());
+        assert!(coord.register(p3).is_ok());
+
+        // F-5: state file and lock file created with mode 0600 inside mode 0700 dir.
+        let mut lock_os = state_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        assert_eq!(fs::metadata(&state_path).ok().map(|m| m.permissions().mode() & 0o777), Some(0o600));
+        assert_eq!(fs::metadata(&lock_path).ok().map(|m| m.permissions().mode() & 0o777), Some(0o600));
+        assert_eq!(fs::metadata(&dir).ok().map(|m| m.permissions().mode() & 0o777), Some(0o700));
+
+        // F-2: unregistered CID rejected; handle_rpc_for_cid resolves live per request.
+        assert!(coord.handle_rpc_for_cid("{\"op\":\"status\"}", 99).contains("\"code\":\"EACCES\""));
+
+        // F-4: guest status/request_vram/release_vram redact base/vm_id/bar1_slot & cross-tenant UUIDs.
+        let st_g = coord.handle_rpc_for_cid("{\"op\":\"status\"}", 10);
+        assert!(st_g.contains("\"ok\":true"));
+        assert!(!st_g.contains("\"base\":"));
+        assert!(!st_g.contains("\"vm_id\":"));
+        assert!(!st_g.contains("\"bar1_slot\":"));
+        assert!(!st_g.contains(U2));
+
+        // F-3 / P2-6: slow pause hook on U1 during U3 preemption does NOT block unrelated U2
+        // heartbeat (verified via bounded channel recv while U1's hook remains blocked).
+        let coord_arc = Arc::new(coord);
+        let c_bg = Arc::clone(&coord_arc);
+        let bg = thread::spawn(move || c_bg.handle_rpc_for_cid("{\"op\":\"request_vram\",\"size_mb\":8192}", 12));
+        let mut wait_n = 0u32;
+        while !hook_entered.load(Ordering::Acquire) && wait_n < 100 {
+            thread::sleep(Duration::from_millis(5));
+            wait_n = wait_n.saturating_add(1);
+        }
+        assert!(hook_entered.load(Ordering::Acquire));
+        let (tx_hb, rx_hb) = std::sync::mpsc::channel();
+        let c_hb = Arc::clone(&coord_arc);
+        let hb_thread = thread::spawn(move || {
+            let _ = tx_hb.send(c_hb.handle_rpc_for_cid("{\"op\":\"heartbeat\"}", 11));
+        });
+        let hb_u2 = rx_hb.recv_timeout(Duration::from_millis(500)).ok().unwrap_or_default();
+        assert!(hb_u2.contains("\"ok\":true"), "U2 heartbeat blocked by U1 hook: {hb_u2}");
+        let _ = hb_thread.join();
+        hook_release.store(true, Ordering::Release);
+        let req_res = bg.join().ok().unwrap_or_default();
+        assert!(req_res.contains("\"ok\":true"));
+        assert!(!req_res.contains(U1));
+        assert!(!req_res.contains("\"base\":"));
+        assert!(!req_res.contains("\"vm_id\":"));
+        assert!(!req_res.contains("\"bar1_slot\":"));
+
+        // F-5: O_NOFOLLOW rejects symlink at lock path.
+        let _ = fs::remove_file(&lock_path);
+        let target = dir.join("victim");
+        let _ = fs::write(&target, "x");
+        if std::os::unix::fs::symlink(&target, &lock_path).is_ok() {
+            assert_eq!(coord_arc.heartbeat(U2).err().map(|e| e.code), Some("EIO"));
+        }
+
+        // F-6: SysfsBackend rejects path-traversal UUIDs.
+        let sys_b = sysfs::SysfsBackend::new(PathBuf::from("/tmp"));
+        assert_eq!(sys_b.get_slice("../etc/passwd").err().map(|e| e.code), Some("EINVAL"));
+
+        // F-7 / P2-5: long literal 2/3/4-byte UTF-8 mixed with escapes parses cleanly.
+        let mut long_json = String::from("{\"op\":\"");
+        for _ in 0..1024 {
+            long_json.push_str("é中😀\\u0041");
+        }
+        long_json.push_str("\"}");
+        assert!(parse_flat_object(&long_json).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

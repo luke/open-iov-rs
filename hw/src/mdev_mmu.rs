@@ -1454,6 +1454,7 @@ pub struct VasPtNodeInfo {
     pub has_sys_desc: bool,
     pub gcopy_valid: bool,
     pub hash_valid: bool,
+    pub split_state: u8,
     pub last_hash: u64,
     pub reserved_slot: i32,
     pub reserved_slot_host_owned: bool,
@@ -1483,6 +1484,7 @@ pub trait VasMirrorOps {
         hash_valid: bool,
         clear_child_dirty: bool,
         barrier: bool,
+        split_state: u8,
     );
     /// Pin guest 4 KiB GPA -> `Some((host_dma, in_2m_contig_run))`.
     fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)>;
@@ -1741,6 +1743,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                             !sml_pin_fail,
                             false,
                             true,
+                            0,
                         );
                     }
                     h_sml = F::encode_sys_pde4k(g_sml, snode.host_dma);
@@ -1890,6 +1893,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                 native_sml_ok && !split_pin_fail,
                                 false,
                                 true,
+                                0,
                             );
                         }
                         h_big = 0;
@@ -1911,10 +1915,10 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                     }
                     let mut big_done = false;
                     if !b_sys && bnode.gcopy_valid && !bnode.dirty && bnode.hash_valid {
-                        if (bnode.last_hash & 1u64) != 0 {
+                        if bnode.split_state == 1 {
                             h_big = F::encode_sys_pde_big(g_big, bnode.host_dma);
                             big_done = true;
-                        } else {
+                        } else if bnode.split_state == 2 {
                             let sk = u64::try_from(i)
                                 .ok()
                                 .and_then(|v| v.checked_mul(16))
@@ -1939,15 +1943,13 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                             return None;
                         }
                         let b_mixed = vas_table_hash_u64s(scratch.hash_key, &scratch.g_big);
-                        let b_tag_nosplit = b_mixed | 1u64;
-                        let b_tag_split = b_mixed & !1u64;
-                        if bnode.hash_valid && bnode.last_hash == b_tag_nosplit {
+                        if bnode.hash_valid && bnode.last_hash == b_mixed && bnode.split_state == 1 {
                             h_big = F::encode_sys_pde_big(g_big, bnode.host_dma);
                         } else {
                             let mut any_split = false;
                             let mut reuse_split = false;
                             let mut big_pin_fail = false;
-                            if bnode.hash_valid && bnode.last_hash == b_tag_split {
+                            if bnode.hash_valid && bnode.last_hash == b_mixed && bnode.split_state == 2 {
                                 any_split = true;
                                 reuse_split = true;
                             } else {
@@ -1990,24 +1992,32 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                     b_sys,
                                     false,
                                     true,
-                                    b_tag_nosplit,
+                                    b_mixed,
                                     !big_pin_fail,
                                     false,
                                     true,
+                                    1,
                                 );
                                 h_big = F::encode_sys_pde_big(g_big, bnode.host_dma);
                             } else {
                                 if !reuse_split {
+                                    // A-4: Clear stale bnode entries before publishing split state.
+                                    let mut zj: usize = 0;
+                                    while zj < 32 {
+                                        ops.pt_write_host(bnode.hdl, zj, 0);
+                                        zj = zj.saturating_add(1);
+                                    }
                                     ops.pt_finish(
                                         bnode.hdl,
                                         node.hdl,
                                         b_sys,
                                         false,
                                         true,
-                                        b_tag_split,
+                                        b_mixed,
                                         !big_pin_fail,
                                         false,
                                         false,
+                                        2,
                                     );
                                 }
                                 let sk = u64::try_from(i)
@@ -2022,7 +2032,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                     scratch.hash_key[0],
                                     scratch.hash_key[1],
                                     0x6464_0001u64,
-                                    &[b_tag_split, native_sml_hash],
+                                    &[b_mixed, native_sml_hash],
                                 );
                                 if !(native_sml_ok
                                     && snode.hash_valid
@@ -2152,6 +2162,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                         native_sml_ok && !synth_pin_fail,
                                         false,
                                         true,
+                                        0,
                                     );
                                 }
                                 h_big = 0;
@@ -2163,10 +2174,11 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
             }
         }
 
-        if slot_dirty {
-            ops.pt_write_host(node.hdl, idx_big, h_big);
-            ops.pt_write_host(node.hdl, idx_sml, h_sml);
-        }
+        // A-4: Always write PD0 dual-entry on evaluated slots so split/nosplit
+        // transitions (big <-> synth small) can never be skipped by slot_dirty.
+        let _ = slot_dirty;
+        ops.pt_write_host(node.hdl, idx_big, h_big);
+        ops.pt_write_host(node.hdl, idx_sml, h_sml);
         i = i.saturating_add(1);
     }
 
@@ -2180,6 +2192,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         !pd0_pin_fail,
         true,
         false,
+        0,
     );
     Some((node.host_dma, pd0_sys || node_has_sys_desc))
 }
@@ -2302,6 +2315,7 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
         true,
         true,
         false,
+        0,
     );
     Some((node.host_dma, pd1_sys || node_has_sys_desc))
 }
@@ -2368,6 +2382,7 @@ fn mirror_pd2<F: GmmuFmt, O: VasMirrorOps>(
         true,
         true,
         false,
+        0,
     );
     Some((node.host_dma, pd2_sys || node_has_sys_desc))
 }
@@ -2435,6 +2450,7 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
         true,
         true,
         false,
+        0,
     );
     Some((node.host_dma, pd3_sys || node_has_sys_desc))
 }
@@ -2495,6 +2511,7 @@ where
         false,
         true,
         true,
+        0,
     );
     res.ok = true;
     res.pd3_dma = root_node.host_dma;
@@ -2748,6 +2765,7 @@ mod tests {
         hash_valid: bool,
         reserved_slot: i32,
         reserved_slot_host_owned: bool,
+        split_state: u8,
         last_hash: u64,
     }
 
@@ -2784,6 +2802,7 @@ mod tests {
                     hash_valid: false,
                     reserved_slot: -1,
                     reserved_slot_host_owned: false,
+                    split_state: 0,
                     last_hash: 0,
                 });
                 self.nodes.insert(key, i);
@@ -2800,6 +2819,7 @@ mod tests {
                 hash_valid: n.hash_valid,
                 reserved_slot: n.reserved_slot,
                 reserved_slot_host_owned: n.reserved_slot_host_owned,
+                split_state: n.split_state,
                 last_hash: n.last_hash,
             })
         }
@@ -2835,11 +2855,13 @@ mod tests {
             hash_valid: bool,
             clear_child_dirty: bool,
             _barrier: bool,
+            split_state: u8,
         ) {
             let ni = (hdl as usize).saturating_sub(1);
             if set_hash {
                 self.pool[ni].last_hash = new_hash;
                 self.pool[ni].hash_valid = hash_valid;
+                self.pool[ni].split_state = split_state;
             }
             if clear_child_dirty {
                 // Intentionally overwrite just like C mdev_vas_finish_cb to prove Rust
@@ -3807,8 +3829,9 @@ mod tests {
                 hv: bool,
                 ccd: bool,
                 bar: bool,
+                ss: u8,
             ) {
-                self.inner.pt_finish(hdl, ph, sys, hsd, sh, nh, hv, ccd, bar);
+                self.inner.pt_finish(hdl, ph, sys, hsd, sh, nh, hv, ccd, bar, ss);
             }
             fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)> {
                 self.pin_calls += 1;
@@ -3916,8 +3939,9 @@ mod tests {
                 hv: bool,
                 ccd: bool,
                 bar: bool,
+                ss: u8,
             ) {
-                self.inner.pt_finish(hdl, ph, sys, hsd, sh, nh, hv, ccd, bar);
+                self.inner.pt_finish(hdl, ph, sys, hsd, sh, nh, hv, ccd, bar, ss);
             }
             fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)> {
                 self.pin_calls += 1;
@@ -3972,13 +3996,14 @@ mod tests {
         assert!(ops.pin_calls > 0 && ops.write_calls > 0);
 
         // Pass 2: unchanged SYS hierarchy + previously split 2 MiB leaf must incur
-        // 0 pin_gpa calls and only the 2 root PD4 writes (0 writes in PD3/PD2/PD1/PD0/synth).
+        // 0 pin_gpa calls and only the 2 root PD4 writes + 2 PD0 slot writes
+        // (A-4 removes the slot_dirty skip so split/nosplit transitions never go stale).
         ops.pin_calls = 0;
         ops.write_calls = 0;
         let r2 = vas_mirror_pd4_v3(&mut ops, sl, pd4_pa, true, &g_pd4, &[], &mut scratch);
         assert!(r2.ok);
         assert_eq!(ops.pin_calls, 0, "split 2 MiB leaf must not re-pin when PD0 is unchanged");
-        assert_eq!(ops.write_calls, 2, "unchanged PD3/PD2/PD1/PD0 must skip redundant host writes");
+        assert_eq!(ops.write_calls, 4, "unchanged PD3/PD2/PD1 must skip redundant host writes (PD0 slot rewritten per A-4)");
     }
 
     #[test]

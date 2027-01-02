@@ -617,6 +617,8 @@ impl GuestBar0Model {
             REG_PMC_BOOT_42 => Some(self.guest_id.bar0_pmc_boot_42),
             REG_VBIOS_SCRATCH_0E => Some(self.vbios_scratch_0e),
             REG_PBUS_BAR0_WINDOW | REG_GB202_BAR0_WINDOW => Some(self.bar0_window),
+            // A-5: Never pass through physical PBUS BAR0 window/debug aliases.
+            0x0000_1704 | 0x0000_1714 => Some(0),
 
             REG_PTIMER_TIME_0 | REG_VF_TIME_0 | REG_PGC6_SCI_SEC_TIMER_TIME_0 => {
                 // Real NVIDIA PTIMER hardware has 32 ns resolution (low 5 bits == 0,
@@ -1452,5 +1454,12 @@ mod tests {
             m.mmio_write32(REG_MMU_INVALIDATE, 0x8000_0001),
             GuestTrapAction::MmuInvalidate
         );
+    }
+
+    #[test]
+    fn bar0_window_regs_1704_1714_shadowed_zero() {
+        let m = GuestBar0Model::new(4u64 << 30);
+        assert_eq!(m.mmio_read32_opt(0x0000_1704, 0), Some(0));
+        assert_eq!(m.mmio_read32_opt(0x0000_1714, 0), Some(0));
     }
 }

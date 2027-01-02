@@ -270,29 +270,31 @@ pub fn decode_ga102_leaf(entry: u64) -> (r: Ga102LeafTarget)
 }
 
 /// Encode a host `SYS_COH` (`AP=2, VOL=1`) 4 KiB-aligned PDE pointing to `child_dma`.
+/// Strips all reserved guest bits (`[63:52]` and `[7:4]`).
 /// Replaces C `mdev_encode_sys_pde4k`.
 pub fn encode_sys_pde4k(guest_pde: u64, child_dma: u64) -> (r: u64)
     ensures
         (r & 1u64) == 0u64,
         ((r >> 1u64) & 3u64) == 2u64,
         (r & 8u64) != 0u64,
+        (r >> 52u64) == 0u64,
+        ((r >> 4u64) & 0xfu64) == 0u64,
         ((child_dma & 0xfffu64) == 0u64 && (child_dma >> 56u64) == 0u64)
             ==> ((((r >> 8u64) & 0x0fff_ffff_ffffu64) << 12u64) == child_dma),
 {
-    let out = (guest_pde & 0xfff0_0000_0000_00f8u64)
-        | 0x8u64
-        | 0x4u64
-        | ((child_dma >> 4) & 0x000f_ffff_ffff_ff00u64);
+    let _ = guest_pde;
+    let out = 0x8u64 | 0x4u64 | ((child_dma >> 4) & 0x000f_ffff_ffff_ff00u64);
     proof {
         assert(
             ({
-                let o: u64 = (guest_pde & 0xfff0_0000_0000_00f8u64)
-                    | 0x8u64
+                let o: u64 = 0x8u64
                     | 0x4u64
                     | ((child_dma >> 4u64) & 0x000f_ffff_ffff_ff00u64);
                 (o & 1u64) == 0u64
                     && ((o >> 1u64) & 3u64) == 2u64
                     && (o & 8u64) != 0u64
+                    && (o >> 52u64) == 0u64
+                    && ((o >> 4u64) & 0xfu64) == 0u64
                     && (((child_dma & 0xfffu64) == 0u64 && (child_dma >> 56u64) == 0u64)
                         ==> ((((o >> 8u64) & 0x0fff_ffff_ffffu64) << 12u64) == child_dma))
             })
@@ -302,29 +304,31 @@ pub fn encode_sys_pde4k(guest_pde: u64, child_dma: u64) -> (r: u64)
 }
 
 /// Encode a host `SYS_COH` (`AP=2, VOL=1`) 256 B-aligned `PT_BIG` PDE pointing to `child_dma`.
+/// Strips all reserved guest bits (`[63:52]` and guest `[7:4]`; `[7:4]` carries `child_dma[11:8]`).
 /// Replaces C `mdev_encode_sys_pde_big`.
 pub fn encode_sys_pde_big(guest_pde: u64, child_dma: u64) -> (r: u64)
     ensures
         (r & 1u64) == 0u64,
         ((r >> 1u64) & 3u64) == 2u64,
         (r & 8u64) != 0u64,
+        (r >> 52u64) == 0u64,
+        ((r >> 4u64) & 0xfu64) == ((child_dma >> 8u64) & 0xfu64),
         ((child_dma & 0xffu64) == 0u64 && (child_dma >> 56u64) == 0u64)
             ==> ((((r >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) == child_dma),
 {
-    let out = (guest_pde & 0xfff0_0000_0000_0008u64)
-        | 0x8u64
-        | 0x4u64
-        | ((child_dma >> 4) & 0x000f_ffff_ffff_fff0u64);
+    let _ = guest_pde;
+    let out = 0x8u64 | 0x4u64 | ((child_dma >> 4) & 0x000f_ffff_ffff_fff0u64);
     proof {
         assert(
             ({
-                let o: u64 = (guest_pde & 0xfff0_0000_0000_0008u64)
-                    | 0x8u64
+                let o: u64 = 0x8u64
                     | 0x4u64
                     | ((child_dma >> 4u64) & 0x000f_ffff_ffff_fff0u64);
                 (o & 1u64) == 0u64
                     && ((o >> 1u64) & 3u64) == 2u64
                     && (o & 8u64) != 0u64
+                    && (o >> 52u64) == 0u64
+                    && ((o >> 4u64) & 0xfu64) == ((child_dma >> 8u64) & 0xfu64)
                     && (((child_dma & 0xffu64) == 0u64 && (child_dma >> 56u64) == 0u64)
                         ==> ((((o >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) == child_dma))
             })
@@ -334,15 +338,18 @@ pub fn encode_sys_pde_big(guest_pde: u64, child_dma: u64) -> (r: u64)
 }
 
 /// Encode a host VRAM (`AP=1 = VID`) 4 KiB-aligned `PT_SMALL` PDE for BAR1 pool.
+/// Strips reserved guest bits (`[63:52]` and `[7:4]`), optionally preserving `VOL` (bit 3).
 pub fn encode_vram_pde4k(guest_pde: u64, preserve_guest: bool, vram_pa: u64) -> (r: u64)
     ensures
         (r & 1u64) == 0u64,
         ((r >> 1u64) & 3u64) == 1u64,
+        (r >> 52u64) == 0u64,
+        ((r >> 4u64) & 0xfu64) == 0u64,
         ((vram_pa & 0xfffu64) == 0u64 && vram_pa <= 0x00ff_ffff_ffff_f000u64)
             ==> ((((r >> 8u64) & 0x0000_0fff_ffff_ffffu64) << 12u64) == vram_pa),
 {
     let base_bits = if preserve_guest {
-        guest_pde & 0xfff0_0000_0000_00f8u64
+        guest_pde & 0x8u64
     } else {
         0u64
     };
@@ -353,35 +360,42 @@ pub fn encode_vram_pde4k(guest_pde: u64, preserve_guest: bool, vram_pa: u64) -> 
                 let o: u64 = base_bits | 0x02u64 | ((vram_pa >> 4u64) & 0x000f_ffff_ffff_ff00u64);
                 (o & 1u64) == 0u64
                     && ((o >> 1u64) & 3u64) == 1u64
+                    && (o >> 52u64) == 0u64
+                    && ((o >> 4u64) & 0xfu64) == 0u64
                     && (((vram_pa & 0xfffu64) == 0u64 && vram_pa <= 0x00ff_ffff_ffff_f000u64)
                         ==> ((((o >> 8u64) & 0x0000_0fff_ffff_ffffu64) << 12u64) == vram_pa))
             })
         ) by (bit_vector)
             requires
-                base_bits == 0u64 || base_bits == (guest_pde & 0xfff0_0000_0000_00f8u64);
+                base_bits == 0u64 || base_bits == (guest_pde & 0x8u64);
     }
     out
 }
 
 /// Encode a host VRAM (`AP=1 = VID`) 256 B-aligned `PT_BIG` PDE for BAR1 pool.
+/// Strips reserved guest bits (`[63:52]` and guest `[7:4]`; `[7:4]` carries `vram_pa[11:8]`).
 pub fn encode_vram_pde_big(guest_pde: u64, vram_pa: u64) -> (r: u64)
     ensures
         (r & 1u64) == 0u64,
         ((r >> 1u64) & 3u64) == 1u64,
+        (r >> 52u64) == 0u64,
+        ((r >> 4u64) & 0xfu64) == ((vram_pa >> 8u64) & 0xfu64),
         ((vram_pa & 0xffu64) == 0u64 && vram_pa <= 0x00ff_ffff_ffff_ff00u64)
             ==> ((((r >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) == vram_pa),
 {
-    let out = (guest_pde & 0xfff0_0000_0000_0008u64)
+    let out = (guest_pde & 0x8u64)
         | 0x02u64
         | ((vram_pa >> 4) & 0x000f_ffff_ffff_fff0u64);
     proof {
         assert(
             ({
-                let o: u64 = (guest_pde & 0xfff0_0000_0000_0008u64)
+                let o: u64 = (guest_pde & 0x8u64)
                     | 0x02u64
                     | ((vram_pa >> 4u64) & 0x000f_ffff_ffff_fff0u64);
                 (o & 1u64) == 0u64
                     && ((o >> 1u64) & 3u64) == 1u64
+                    && (o >> 52u64) == 0u64
+                    && ((o >> 4u64) & 0xfu64) == ((vram_pa >> 8u64) & 0xfu64)
                     && (((vram_pa & 0xffu64) == 0u64 && vram_pa <= 0x00ff_ffff_ffff_ff00u64)
                         ==> ((((o >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) == vram_pa))
             })

@@ -205,8 +205,8 @@ static void mdev_dispose_shadow_list_locked(struct vgpu_rs_mdev *m,
 				clear_bit(slot, m->shadow_slot_bm);
 		} else {
 			retained += sc->total_dma_bytes;
-			if (owner_ok)
-				vgpu_ce_shadow_quarantine_handoff(sc);
+			if (owner_ok && m->parent)
+				vgpu_ce_shadow_quarantine_handoff(&m->parent->shadow_quarantine, sc);
 		}
 	}
 	if (retained > m->prof_shadow_max_retained_bytes)

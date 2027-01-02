@@ -15,9 +15,9 @@
 //!   for Phase A bring-up capture.
 #![allow(missing_docs)]
 
-use crate::rpc_med::is_privileged_ctrl;
+use crate::rpc_med::{CtrlLocalAction, is_privileged_ctrl, classify_ctrl_local};
 #[cfg(verus_keep_ghost)]
-use crate::rpc_med::spec_is_privileged_ctrl;
+use crate::rpc_med::{spec_classify_ctrl_local, spec_is_privileged_ctrl};
 use vstd::prelude::*;
 
 verus! {
@@ -40,8 +40,8 @@ pub const RPC_FN_UNLOADING_GUEST_DRIVER: u32 = 47;
 pub const RPC_FN_SET_PAGE_DIRECTORY: u32 = 54;
 /// `NV_VGPU_MSG_FUNCTION_GET_GSP_STATIC_INFO` (emulated from GA102 capture).
 pub const RPC_FN_GET_GSP_STATIC_INFO: u32 = 65;
-/// `NV_VGPU_MSG_FUNCTION_GET_STATIC_INFO` (forwarded static discovery RPC).
-pub const RPC_FN_GET_STATIC_INFO: u32 = 66;
+/// `NV_VGPU_MSG_FUNCTION_RMFS_INIT` (deprecated; denied on raw guest RPC).
+pub const RPC_FN_RMFS_INIT: u32 = 66;
 /// `NV_VGPU_MSG_FUNCTION_UPDATE_BAR_PDE` (emulated ACK; BAR2 stays emulated).
 pub const RPC_FN_UPDATE_BAR_PDE: u32 = 70;
 /// `NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD` (emulated request reassembly).
@@ -54,8 +54,8 @@ pub const RPC_FN_SET_REGISTRY: u32 = 73;
 pub const RPC_FN_GSP_RM_CONTROL: u32 = 76;
 /// `NV_VGPU_MSG_FUNCTION_UNSET_PAGE_DIRECTORY` (forwarded to host mirror VAS).
 pub const RPC_FN_UNSET_PAGE_DIRECTORY: u32 = 79;
-/// `NV_VGPU_MSG_FUNCTION_GSP_INIT_POST_OBJGPU` / post-init RPC (forwarded).
-pub const RPC_FN_GSP_INIT_POST_OBJGPU: u32 = 82;
+/// `NV_VGPU_MSG_FUNCTION_GMMU_UNREGISTER_FAULT_BUFFER` (deprecated; denied on raw guest RPC).
+pub const RPC_FN_GMMU_UNREGISTER_FAULT_BUFFER: u32 = 82;
 /// `NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC` (dispatched via [`classify_alloc_class`]).
 pub const RPC_FN_GSP_RM_ALLOC: u32 = 103;
 
@@ -115,10 +115,11 @@ pub fn action_is_deny(a: Action) -> (r: bool)
 // ---------------------------------------------------------------------------
 
 /// Exact spec classification of a guest RPC function number (`Inventory B §2a/§5`
-/// plus live Linux 570.144 / Windows 572.83 mediated RPCs `fn=4, 66, 82`).
+/// plus live Linux 570.144 / Windows 572.83 mediated RPC `fn=4`).
+/// Raw `fn=66` (`RMFS_INIT`) and `fn=82` (`GMMU_UNREGISTER_FAULT_BUFFER`) are denied.
 pub open spec fn spec_classify_rpc_fn(fn_id: u32) -> Action {
     match fn_id {
-        4 | 10 | 21 | 54 | 66 | 76 | 79 | 82 | 103 => Action::Forward,
+        4 | 10 | 21 | 54 | 76 | 79 | 103 => Action::Forward,
         1 | 47 | 65 | 70 | 71 | 72 | 73 => Action::Emulate,
         _ => Action::Deny,
     }
@@ -127,10 +128,12 @@ pub open spec fn spec_classify_rpc_fn(fn_id: u32) -> Action {
 /// Exact spec classification of RM_CONTROL commands permitted on GSP-RM's
 /// `hInternalClient` (OpenRM 570.144 / Windows 572.83 boot & UVM discovery).
 /// Only `NV0000` (`0x0000xxxx`), `NV0080` (`0x0080xxxx`), and `NV2080`
-/// (`0x2080xxxx`) classes are permitted; all other classes are denied.
+/// (`0x2080xxxx`) classes that are also permitted by `spec_classify_ctrl_local`
+/// (blocking privileged, displayless, and board-wide mutating controls) pass.
 pub open spec fn spec_classify_internal_ctrl(cmd: u32) -> Action {
     let cls = cmd & 0xffff_0000u32;
     if !spec_is_privileged_ctrl(cmd)
+        && matches!(spec_classify_ctrl_local(cmd), CtrlLocalAction::Forward)
         && (cls == 0x2080_0000u32 || cls == 0x0080_0000u32 || cls == 0x0000_0000u32)
     {
         Action::Forward
@@ -157,8 +160,8 @@ pub open spec fn spec_classify_deferred_icmd(icmd: u32) -> Action {
 }
 
 /// Exact spec predicate: is guest-supplied handle `gh` a forged foreign root
-/// prefix (`0xc1a1xxxx..0xc1c0xxxx`, `0xc1d1xxxx..0xc1dfxxxx`, or unowned
-/// `host_client`)?
+/// prefix (`0xc1a1xxxx..0xc1c0xxxx`, `0xc1d1xxxx..0xc1dfxxxx`, `0xc200xxxx`,
+/// unowned `0xc1d0xxxx`, or unowned `host_client`)?
 pub open spec fn spec_is_foreign_root_handle(
     gh: u32,
     is_internal: bool,
@@ -171,16 +174,17 @@ pub open spec fn spec_is_foreign_root_handle(
         let pfx = gh & 0xffff_0000u32;
         if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1c0_0000u32)
             || (pfx >= 0xc1d1_0000u32 && pfx <= 0xc1df_0000u32)
+            || pfx == 0xc200_0000u32
         {
             true
         } else {
-            gh == host_client && !owned_in_map
+            (pfx == 0xc1d0_0000u32 || gh == host_client) && !owned_in_map
         }
     }
 }
 
-/// Exact spec GA102 per-engine hardware runlist allowlist (Astra C4):
-/// - GR channels: runlist 0 only (when unbound)
+/// Exact spec GA102 per-engine hardware runlist allowlist (Astra C4 / B-5):
+/// - GR channels: runlist 0 only (when unbound and not CE/NVDEC/NVENC)
 /// - Async CE (LCE3/4) without GR object: runlist 1 or 2
 /// - NVDEC channels: runlist 3 or 4
 /// - NVENC channels: runlist 4 or 6 (GA102 NVENC0 = 6)
@@ -194,7 +198,7 @@ pub open spec fn spec_engine_runlist_allowed(
     is_nvenc: bool,
 ) -> bool {
     if req_runlist == 0u32 {
-        !has_work_token
+        !has_work_token && !is_ce && !is_nvdec && !is_nvenc
     } else if (req_runlist == 1u32 || req_runlist == 2u32) && is_ce && !has_gr {
         true
     } else if (req_runlist == 3u32 || req_runlist == 4u32) && is_nvdec {
@@ -297,20 +301,21 @@ pub open spec fn spec_decide(mode: PolicyMode, strict_action: Action) -> Effecti
 
 /// Classify a guest RPC function number against the strict allow-list.
 ///
-/// Only `{1, 4, 10, 21, 47, 54, 65, 66, 70, 71, 72, 73, 76, 79, 82, 103}` are
-/// permitted; every other function id returns [`Action::Deny`].
+/// Only `{1, 4, 10, 21, 47, 54, 65, 70, 71, 72, 73, 76, 79, 103}` are
+/// permitted; raw `66` (`GET_STATIC_INFO`), `82` (`GSP_INIT_POST_OBJGPU`), and
+/// every other function id return [`Action::Deny`].
 pub fn classify_rpc_fn(fn_id: u32) -> (r: Action)
     ensures
         r == spec_classify_rpc_fn(fn_id),
         (r != Action::Deny) <==> (fn_id == 1 || fn_id == 4 || fn_id == 10 || fn_id == 21
-            || fn_id == 47 || fn_id == 54 || fn_id == 65 || fn_id == 66 || fn_id == 70
+            || fn_id == 47 || fn_id == 54 || fn_id == 65 || fn_id == 70
             || fn_id == 71 || fn_id == 72 || fn_id == 73 || fn_id == 76 || fn_id == 79
-            || fn_id == 82 || fn_id == 103),
+            || fn_id == 103),
 {
     match fn_id {
         RPC_FN_ALLOC_MEMORY | RPC_FN_FREE | RPC_FN_DUP_OBJECT | RPC_FN_SET_PAGE_DIRECTORY
-        | RPC_FN_GET_STATIC_INFO | RPC_FN_GSP_RM_CONTROL | RPC_FN_UNSET_PAGE_DIRECTORY
-        | RPC_FN_GSP_INIT_POST_OBJGPU | RPC_FN_GSP_RM_ALLOC => Action::Forward,
+        | RPC_FN_GSP_RM_CONTROL | RPC_FN_UNSET_PAGE_DIRECTORY
+        | RPC_FN_GSP_RM_ALLOC => Action::Forward,
         RPC_FN_SET_GUEST_SYSTEM_INFO | RPC_FN_UNLOADING_GUEST_DRIVER
         | RPC_FN_GET_GSP_STATIC_INFO | RPC_FN_UPDATE_BAR_PDE | RPC_FN_CONTINUATION_RECORD
         | RPC_FN_GSP_SET_SYSTEM_INFO | RPC_FN_SET_REGISTRY => Action::Emulate,
@@ -325,6 +330,7 @@ pub fn classify_internal_ctrl(cmd: u32) -> (r: Action)
 {
     let cls = cmd & 0xffff_0000u32;
     if !is_privileged_ctrl(cmd)
+        && matches!(classify_ctrl_local(cmd), CtrlLocalAction::Forward)
         && (cls == 0x2080_0000u32 || cls == 0x0080_0000u32 || cls == 0x0000_0000u32)
     {
         Action::Forward
@@ -366,6 +372,8 @@ pub fn is_foreign_root_handle(
             && (gh & 0xffff_0000u32) <= 0xc1c0_0000u32) ==> r,
         (!is_internal && (gh & 0xffff_0000u32) >= 0xc1d1_0000u32
             && (gh & 0xffff_0000u32) <= 0xc1df_0000u32) ==> r,
+        (!is_internal && (gh & 0xffff_0000u32) == 0xc200_0000u32) ==> r,
+        (!is_internal && (gh & 0xffff_0000u32) == 0xc1d0_0000u32 && !owned_in_map) ==> r,
         (!is_internal && gh != 0 && gh == host_client && !owned_in_map) ==> r,
 {
     if gh == 0 || is_internal {
@@ -377,14 +385,15 @@ pub fn is_foreign_root_handle(
     let pfx = gh & 0xffff_0000u32;
     if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1c0_0000u32)
         || (pfx >= 0xc1d1_0000u32 && pfx <= 0xc1df_0000u32)
+        || pfx == 0xc200_0000u32
     {
         return true;
     }
-    gh == host_client && !owned_in_map
+    (pfx == 0xc1d0_0000u32 || gh == host_client) && !owned_in_map
 }
 
 /// Check whether `req_runlist` is permitted for a channel with the given engine
-/// capabilities (Astra C4).
+/// capabilities (Astra C4 / B-5).
 #[allow(clippy::fn_params_excessive_bools)]
 pub fn engine_runlist_allowed(
     req_runlist: u32,
@@ -405,9 +414,10 @@ pub fn engine_runlist_allowed(
         ),
         req_runlist > 6u32 ==> !r,
         (req_runlist == 5u32) ==> !r,
+        (req_runlist == 0u32 && (is_ce || is_nvdec || is_nvenc)) ==> !r,
 {
     match req_runlist {
-        0u32 => !has_work_token,
+        0u32 => !has_work_token && !is_ce && !is_nvdec && !is_nvenc,
         1u32 | 2u32 => is_ce && !has_gr,
         3u32 => is_nvdec,
         4u32 => is_nvdec || is_nvenc,
@@ -559,6 +569,8 @@ pub proof fn lemma_deny_by_default_surfaces()
         spec_classify_rpc_fn(0) == Action::Deny,
         spec_classify_rpc_fn(45) == Action::Deny,
         spec_classify_rpc_fn(46) == Action::Deny,
+        spec_classify_rpc_fn(66) == Action::Deny,
+        spec_classify_rpc_fn(82) == Action::Deny,
         spec_classify_alloc_class(0x902d) == Action::Deny,
         spec_classify_alloc_class(0xa140) == Action::Deny,
         spec_classify_alloc_class(0xc797) == Action::Deny,
@@ -570,12 +582,18 @@ pub proof fn lemma_deny_by_default_surfaces()
         spec_classify_rm_control(0x402c_0105) == Action::Deny,
         spec_classify_internal_ctrl(0x2080_1803) == Action::Forward,
         spec_classify_internal_ctrl(0x2080_0122) == Action::Deny,
+        spec_classify_internal_ctrl(0x2080_d031) == Action::Deny,
+        spec_classify_internal_ctrl(0x2080_110b) == Action::Deny,
+        spec_classify_internal_ctrl(0x2080_0a4a) == Action::Deny,
         spec_classify_internal_ctrl(0xc56f_0100) == Action::Deny,
         spec_classify_deferred_icmd(0x2080_012b) == Action::Forward,
         spec_classify_deferred_icmd(0x2080_0a6c) == Action::Deny,
         spec_is_foreign_root_handle(0xc1a2_0001, false, 0xc1d0_0001, false),
         spec_is_foreign_root_handle(0xc1d0_0001, false, 0xc1d0_0001, false),
+        spec_is_foreign_root_handle(0xc1d0_0002, false, 0xc1d0_0001, false),
+        spec_is_foreign_root_handle(0xc200_0001, false, 0xc1d0_0001, false),
         !spec_is_foreign_root_handle(0xc1d0_0001, false, 0xc1d0_0001, true),
+        !spec_engine_runlist_allowed(0, false, true, false, false, false),
         !spec_engine_runlist_allowed(7, false, true, false, true, true),
         !spec_engine_runlist_allowed(1, false, true, true, false, false),
 {
@@ -583,9 +601,14 @@ pub proof fn lemma_deny_by_default_surfaces()
         (0x2080_1803u32 & 0xffff_0000u32) == 0x2080_0000u32
             && (0x2080_1803u32 >> 16u32) == 0x2080u32
             && (0x2080_0122u32 >> 16u32) == 0x2080u32
+            && (0x2080_d031u32 >> 16u32) == 0x2080u32
+            && (0x2080_110bu32 >> 16u32) == 0x2080u32
+            && (0x2080_0a4au32 >> 16u32) == 0x2080u32
             && (0xc56f_0100u32 & 0xffff_0000u32) == 0xc56f_0000u32
             && (0xc1a2_0001u32 & 0xffff_0000u32) == 0xc1a2_0000u32
             && (0xc1d0_0001u32 & 0xffff_0000u32) == 0xc1d0_0000u32
+            && (0xc1d0_0002u32 & 0xffff_0000u32) == 0xc1d0_0000u32
+            && (0xc200_0001u32 & 0xffff_0000u32) == 0xc200_0000u32
     ) by (bit_vector);
 }
 

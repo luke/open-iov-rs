@@ -80,7 +80,10 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
             ==> matches!(r, PbHeader::Invalid),
         (((hdr >> 29u32) & 7u32) == 0u32 && ((hdr >> 16u32) & 3u32) != 0u32)
             ==> matches!(r, PbHeader::SubdevMask),
-        ((hdr >> 29u32) & 7u32) == 7u32 ==> matches!(r, PbHeader::EndSegment),
+        (((hdr >> 29u32) & 7u32) == 7u32 && (hdr & 0x1fff_ffffu32) == 0u32)
+            ==> matches!(r, PbHeader::EndSegment),
+        (((hdr >> 29u32) & 7u32) == 7u32 && (hdr & 0x1fff_ffffu32) != 0u32)
+            ==> matches!(r, PbHeader::Invalid),
         match r {
             PbHeader::Immd { subch, meth, val } =>
                 subch < 8 && meth <= 0x3ffc && (meth & 3u32) == 0 && val <= 0x1fff,
@@ -106,6 +109,9 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
     let meth = (hdr & 0x0fffu32) << 2;
     let old_meth = hdr & 0x1ffcu32;
     if op == 7u32 {
+        if (hdr & 0x1fff_ffffu32) != 0u32 {
+            return PbHeader::Invalid;
+        }
         return PbHeader::EndSegment;
     }
     if op == 6u32 {
@@ -162,7 +168,10 @@ pub fn decode_pb_header_shadow(hdr: u32) -> (r: PbHeader)
         (((hdr >> 29u32) & 7u32) == 0u32 && hdr != 0u32) ==> matches!(r, PbHeader::Invalid),
         ((hdr >> 29u32) & 7u32) == 2u32 ==> matches!(r, PbHeader::Invalid),
         ((hdr >> 29u32) & 7u32) == 6u32 ==> matches!(r, PbHeader::Invalid),
-        ((hdr >> 29u32) & 7u32) == 7u32 ==> matches!(r, PbHeader::EndSegment),
+        (((hdr >> 29u32) & 7u32) == 7u32 && (hdr & 0x1fff_ffffu32) == 0u32)
+            ==> matches!(r, PbHeader::EndSegment),
+        (((hdr >> 29u32) & 7u32) == 7u32 && (hdr & 0x1fff_ffffu32) != 0u32)
+            ==> matches!(r, PbHeader::Invalid),
         match r {
             PbHeader::Immd { subch, meth, val } =>
                 subch < 8 && meth <= 0x3ffc && (meth & 3u32) == 0 && val <= 0x1fff,
@@ -192,6 +201,9 @@ pub fn decode_pb_header_shadow(hdr: u32) -> (r: PbHeader)
         return PbHeader::Invalid;
     }
     if op == 7u32 {
+        if (hdr & 0x1fff_ffffu32) != 0u32 {
+            return PbHeader::Invalid;
+        }
         return PbHeader::EndSegment;
     }
     let subch = subch_u32 as u8;

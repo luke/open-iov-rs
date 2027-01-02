@@ -403,7 +403,7 @@ pub struct VgpuVasPtInfoC {
     pub hash_valid: u32,
     pub reserved_slot: i32,
     pub reserved_slot_host_owned: u32,
-    pub pad: u32,
+    pub split_state: u32,
     pub last_hash: u64,
 }
 
@@ -431,6 +431,7 @@ pub type VgpuVasFinishFn = unsafe extern "C" fn(
     hash_valid: u32,
     clear_child_dirty: u32,
     barrier: u32,
+    split_state: u32,
 );
 pub type VgpuVasPinGpaFn = unsafe extern "C" fn(
     ctx: *mut c_void,
@@ -524,7 +525,7 @@ impl VasMirrorOps for CVasOps {
             hash_valid: 0,
             reserved_slot: -1,
             reserved_slot_host_owned: 0,
-            pad: 0,
+            split_state: 0,
             last_hash: 0,
         };
         // SAFETY: Caller guarantees `pt_acquire` and `ctx` remain valid.
@@ -549,6 +550,7 @@ impl VasMirrorOps for CVasOps {
             has_sys_desc: info.has_sys_desc != 0,
             gcopy_valid: info.gcopy_valid != 0,
             hash_valid: info.hash_valid != 0,
+            split_state: u8::try_from(info.split_state).unwrap_or(0),
             last_hash: info.last_hash,
             reserved_slot: info.reserved_slot,
             reserved_slot_host_owned: info.reserved_slot_host_owned != 0,
@@ -582,6 +584,7 @@ impl VasMirrorOps for CVasOps {
         hash_valid: bool,
         clear_child_dirty: bool,
         barrier: bool,
+        split_state: u8,
     ) {
         // SAFETY: Caller guarantees `pt_finish` and `ctx` remain valid.
         unsafe {
@@ -596,6 +599,7 @@ impl VasMirrorOps for CVasOps {
                 u32::from(hash_valid),
                 u32::from(clear_child_dirty),
                 u32::from(barrier),
+                u32::from(split_state),
             );
         }
     }

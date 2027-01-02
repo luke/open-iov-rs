@@ -2056,6 +2056,9 @@ fn prove_mdev_handle_rpc_v2_abi_and_fail_closed() {
         lookup_tsg_eng_type: None,
         alloc_tsg_has_slot: None,
         alloc_host_inst: None,
+        remap_root_client_in: Some(kani_rpc_remap),
+        alloc_chan_pre_protect_inst: None,
+        alloc_chan_rollback_inst: None,
     };
     let mut cfg = VgpuRpcVmCfgC {
         vm_id: 1,
@@ -2440,7 +2443,7 @@ unsafe extern "C" fn kani_vas_acquire(
                 hash_valid: 0,
                 reserved_slot: -1,
                 reserved_slot_host_owned: 0,
-                pad: 0,
+                split_state: 0,
                 last_hash: 0,
             },
         );
@@ -2470,6 +2473,7 @@ unsafe extern "C" fn kani_vas_finish(
     _h_valid: u32,
     _clr_cd: u32,
     _bar: u32,
+    _split_state: u32,
 ) {
 }
 unsafe extern "C" fn kani_vas_pin_gpa(

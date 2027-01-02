@@ -458,6 +458,8 @@ static int32_t kmod_queue_submit(void *ctx, const uint8_t *data, size_t len)
 	new_wp = wp + elem_count;
 	if (new_wp >= msg_count)
 		new_wp -= msg_count;
+	/* Mark write pointer publication under d->rpc_lock before releasing to FW (P1-3). */
+	d->last_rpc_wp_published = true;
 	WRITE_ONCE(cmd_hdr->write_ptr, cpu_to_le32(new_wp));
 	wmb();
 	return VGPU_OK;
@@ -1436,7 +1438,8 @@ static int vgpu_rs_host_raw_rpc_flags(struct vgpu_rs_dev *d, u32 function,
 				      const void *req, size_t req_len,
 				      u32 flags, u32 *out_rpc_result,
 				      void *out_reply, size_t out_cap,
-				      size_t *out_reply_len)
+				      size_t *out_reply_len,
+				      bool *out_wp_published)
 {
 	struct vgpu_mmio_ops mmio;
 	struct vgpu_clock_ops clk;
@@ -1445,6 +1448,8 @@ static int vgpu_rs_host_raw_rpc_flags(struct vgpu_rs_dev *d, u32 function,
 	size_t rlen = 0;
 	int32_t rc;
 
+	if (out_wp_published)
+		*out_wp_published = false;
 	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset) ||
 	    !d->rpc_tx_buf || !d->rpc_rx_buf)
 		return -ENODEV;
@@ -1455,11 +1460,14 @@ static int vgpu_rs_host_raw_rpc_flags(struct vgpu_rs_dev *d, u32 function,
 		mutex_unlock(&d->rpc_lock);
 		return -ENODEV;
 	}
+	d->last_rpc_wp_published = false;
 	rc = vgpu_rm_raw_rpc(&d->boot, &mmio, &clk, &qops,
 			     function, req, req_len, flags,
 			     d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
 			     d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
 			     &res, &rlen);
+	if (out_wp_published)
+		*out_wp_published = d->last_rpc_wp_published;
 	if (rc == VGPU_OK) {
 		if (out_rpc_result)
 			*out_rpc_result = res;
@@ -1475,6 +1483,19 @@ static int vgpu_rs_host_raw_rpc_flags(struct vgpu_rs_dev *d, u32 function,
 	return rc;
 }
 
+int vgpu_rs_host_raw_rpc_ex(struct vgpu_rs_dev *d, u32 function,
+			    const void *req, size_t req_len,
+			    u32 *out_rpc_result,
+			    void *out_reply, size_t out_cap,
+			    size_t *out_reply_len,
+			    bool *out_wp_published)
+{
+	return vgpu_rs_host_raw_rpc_flags(d, function, req, req_len, 0u,
+					  out_rpc_result, out_reply,
+					  out_cap, out_reply_len,
+					  out_wp_published);
+}
+
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,
 			 u32 *out_rpc_result,
@@ -1483,7 +1504,7 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 {
 	return vgpu_rs_host_raw_rpc_flags(d, function, req, req_len, 0u,
 					  out_rpc_result, out_reply,
-					  out_cap, out_reply_len);
+					  out_cap, out_reply_len, NULL);
 }
 
 int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
@@ -1627,7 +1648,7 @@ static int vgpu_rs_host_ctrl_rpc(struct vgpu_rs_dev *d, u32 h_client, u32 h_subd
 					(!out_reply_params || out_reply_cap == 0u)
 						? VGPU_RPC_FLAG_HEADER_ONLY_DRAIN
 						: 0u,
-					&rpc_res, rsp_buf, rsp_cap, &rlen);
+					&rpc_res, rsp_buf, rsp_cap, &rlen, NULL);
 	if (rc == VGPU_OK) {
 		if (rlen >= 16u)
 			status = get_unaligned_le32(rsp_buf + 12u);
@@ -1856,7 +1877,7 @@ static int vgpu_rs_mem_clk_offset_rpc(struct vgpu_rs_dev *d, u32 cmd,
 
 	rc = vgpu_rs_host_raw_rpc_flags(d, 76u /* RPC_FN_GSP_RM_CONTROL */,
 					req, total_len, 0u,
-					&rpc_res, rsp, rsp_cap, &rlen);
+					&rpc_res, rsp, rsp_cap, &rlen, NULL);
 	if (vgpu_rs_rpc_transport_fatal(rc)) {
 		pr_err("vgpu_rs: GSP transport failed during mem_clk_offset ctrl 0x%x (rc=%d) — aborting boot\n",
 		       cmd, rc);
@@ -4455,6 +4476,9 @@ static int __init claim_one_pf(const struct vgpu_bdf_spec *sp,
 	spin_lock_init(&d->nonstall_lock);
 	spin_lock_init(&d->pramin_lock);
 	atomic_set(&d->pf_shadow_chans, 0);
+	spin_lock_init(&d->shadow_quarantine.lock);
+	INIT_LIST_HEAD(&d->shadow_quarantine.list);
+	d->shadow_quarantine.bytes = 0;
 	spin_lock_init(&d->dma_quarantine_lock);
 	INIT_LIST_HEAD(&d->dma_quarantined_pins);
 	INIT_LIST_HEAD(&d->dma_quarantined_runs);

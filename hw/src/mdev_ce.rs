@@ -577,9 +577,42 @@ fn record_2m_miss_slots(st: &mut CeBatchState, dst_va: u64, dst_span: u64, mark_
     }
 }
 
+fn virt_dst_effective_span(
+    st: &mut CeBatchState,
+    val: u32,
+    lc: u64,
+    pitch_span: u64,
+) -> Option<u64> {
+    let dst_is_pitch = (val & (1u32 << 8)) != 0;
+    if dst_is_pitch {
+        return Some(pitch_span);
+    }
+    let (_, dst_cm) = remap_comp_multipliers(val, st.regs.remap_comp);
+    let lc_u32 = u32::try_from(lc).unwrap_or(u32::MAX);
+    let ox = st.regs.dst_origin & 0xffffu32;
+    let oy = (st.regs.dst_origin >> 16) & 0xffffu32;
+    ce_blocklinear_surface_bytes(
+        st.regs.dst_blk_size,
+        st.regs.dst_width,
+        st.regs.dst_height,
+        st.regs.dst_depth,
+        st.regs.dst_layer,
+        ox,
+        oy,
+        st.regs.line_len,
+        lc_u32,
+        dst_cm,
+    )
+}
+
 fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val: u32) -> bool {
     let dst_va = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
-    let dspan = match ce_launch_spans(
+    let lc: u64 = if (val & (1u32 << 9)) != 0 && st.regs.line_cnt > 1 {
+        u64::from(st.regs.line_cnt)
+    } else {
+        1
+    };
+    let pitch_span = match ce_launch_spans(
         val,
         st.regs.line_len,
         st.regs.line_cnt,
@@ -589,6 +622,18 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
     ) {
         Some((_, d)) => d,
         None => u64::MAX,
+    };
+    let dspan = if let Some(s) = virt_dst_effective_span(st, val, lc, pitch_span) {
+        s
+    } else {
+        if st.is_shadowed {
+            return st.fail(
+                CeFailReason::ShadowHoleBlocked,
+                dst_va,
+                u64::from(st.regs.dst_blk_size),
+            );
+        }
+        pitch_span
     };
     if dst_va != 0 && va_overlaps_shadow_hole(dst_va, dspan) {
         return st.fail(CeFailReason::ShadowHoleBlocked, dst_va, dspan);
@@ -1612,8 +1657,24 @@ fn ce_handle_one_method<O: CeScanOps>(
                     if !handle_immd_virt_launch(st, ops, val) {
                         return false;
                     }
-                } else if !handle_run_virt_launch(st, ops, dst_span) {
-                    return false;
+                } else {
+                    let virt_dst_span = if let Some(s) = virt_dst_effective_span(st, val, lc, dst_span) {
+                        s
+                    } else {
+                        if st.is_shadowed {
+                            let dst_va = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32)
+                                | u64::from(st.regs.out_lo);
+                            return st.fail(
+                                CeFailReason::ShadowHoleBlocked,
+                                dst_va,
+                                u64::from(st.regs.dst_blk_size),
+                            );
+                        }
+                        dst_span
+                    };
+                    if !handle_run_virt_launch(st, ops, virt_dst_span) {
+                        return false;
+                    }
                 }
             }
 
@@ -1724,7 +1785,22 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
         };
 
         match decoded {
-            PbHeader::EndSegment => break,
+            PbHeader::EndSegment => {
+                // B-9: Zero any unscanned tail dwords after END_PB_SEGMENT on shadowed channels.
+                if st.is_shadowed {
+                    let mut zi = i;
+                    while zi < dw {
+                        if let Some(slot) = pb.get_mut(zi) {
+                            if *slot != 0u32 {
+                                *slot = 0u32;
+                                dirty = true;
+                            }
+                        }
+                        zi = zi.saturating_add(1);
+                    }
+                }
+                break;
+            }
             PbHeader::Nop => {}
             PbHeader::SubdevMask => {
                 if st.is_shadowed {
@@ -3335,5 +3411,36 @@ mod tests {
                 assert_eq!(st_pt.dirty_pages[1], 0x0a80_2000);
             }
         }
+    }
+
+    #[test]
+    fn virt_blocklinear_span_and_end_segment_tail_hygiene() {
+        let sl = VramSlice {
+            base: 0x0200_0000,
+            size: 0x1000_0000,
+        };
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        // Pitch DST returns pitch span directly.
+        assert_eq!(virt_dst_effective_span(&mut st, 1u32 << 8, 1, 0x400), Some(0x400));
+        // Block-linear DST with width/height larger than pitch line_len computes full BL surface bytes.
+        st.regs.dst_blk_size = 0x22;
+        st.regs.dst_width = 64;
+        st.regs.dst_height = 32;
+        st.regs.dst_depth = 1;
+        st.regs.dst_layer = 0;
+        st.regs.dst_origin = 0;
+        st.regs.line_len = 64;
+        let bl = virt_dst_effective_span(&mut st, 0, 1, 64);
+        assert!(bl.is_some_and(|b| b > 64));
+
+        // Shadowed PB scanner zeroes unscanned nonzero tail dwords after EndSegment (B-9).
+        let mut ops = MockOps::default();
+        let mut pb = [0xe000_0000u32, 0xdead_beef, 0x1234_5678];
+        let mut st2 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st2.is_shadowed = true;
+        let res = ce_scan_pb_v1(&mut st2, &mut ops, &mut pb);
+        assert!(res.ok);
+        assert!(res.dirty);
+        assert_eq!(pb, [0xe000_0000, 0, 0]);
     }
 }

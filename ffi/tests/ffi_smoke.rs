@@ -1272,6 +1272,8 @@ fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
         ) -> i32 { -5 }
         extern "C" fn rpc_snap(_: *mut c_void, _: *mut u8, _: usize, _: *mut usize) -> i32 { -5 }
         extern "C" fn rpc_u32_id(_: *mut c_void, v: u32) -> u32 { v }
+        extern "C" fn rpc_pre_prot_ok(_: *mut c_void, _: u64) -> u32 { 1 }
+        extern "C" fn rpc_rollback_inst(_: *mut c_void, _: u64, _: u32) {}
         extern "C" fn rpc_u32_zero(_: *mut c_void, _: u32) -> u32 { 0 }
         extern "C" fn rpc_pin(_: *mut c_void, _: u64, _: *mut u64) -> i32 { -5 }
         extern "C" fn rpc_pin_c(_: *mut c_void, _: u64, _: u64, _: *mut u64) -> i32 { -5 }
@@ -1345,6 +1347,9 @@ fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
             lookup_tsg_eng_type: None,
             alloc_tsg_has_slot: None,
             alloc_host_inst: None,
+            remap_root_client_in: Some(rpc_u32_id),
+            alloc_chan_pre_protect_inst: None,
+            alloc_chan_rollback_inst: None,
         };
         let mut rpc_insts_buf = [0u64; 256];
         let mut tx = [0u8; 64];
@@ -1376,6 +1381,68 @@ fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
                 vgpu_mdev_handle_rpc_v2(
                     &raw const rpc_cfg,
                     &raw const rpc_ops,
+                    None,
+                    rpc_insts_buf.as_mut_ptr(),
+                    256,
+                    0,
+                    0,
+                    ptr::null(),
+                    0,
+                    tx.as_mut_ptr(),
+                    tx.len(),
+                    rsp.as_mut_ptr(),
+                    rsp.len(),
+                ),
+                VGPU_ERR_DENIED
+            );
+            // P2-3b: mismatched pre_protect/rollback callback pair MUST be rejected with VGPU_ERR_INVAL
+            // in both directions, while a matched (Some, Some) pair proceeds to profile check.
+            let mut mismatched_ops = rpc_ops;
+            mismatched_ops.alloc_chan_pre_protect_inst = Some(rpc_pre_prot_ok);
+            mismatched_ops.alloc_chan_rollback_inst = None;
+            assert_eq!(
+                vgpu_mdev_handle_rpc_v2(
+                    &raw const rpc_cfg,
+                    &raw const mismatched_ops,
+                    None,
+                    rpc_insts_buf.as_mut_ptr(),
+                    256,
+                    0,
+                    0,
+                    ptr::null(),
+                    0,
+                    tx.as_mut_ptr(),
+                    tx.len(),
+                    rsp.as_mut_ptr(),
+                    rsp.len(),
+                ),
+                VGPU_ERR_INVAL
+            );
+            mismatched_ops.alloc_chan_pre_protect_inst = None;
+            mismatched_ops.alloc_chan_rollback_inst = Some(rpc_rollback_inst);
+            assert_eq!(
+                vgpu_mdev_handle_rpc_v2(
+                    &raw const rpc_cfg,
+                    &raw const mismatched_ops,
+                    None,
+                    rpc_insts_buf.as_mut_ptr(),
+                    256,
+                    0,
+                    0,
+                    ptr::null(),
+                    0,
+                    tx.as_mut_ptr(),
+                    tx.len(),
+                    rsp.as_mut_ptr(),
+                    rsp.len(),
+                ),
+                VGPU_ERR_INVAL
+            );
+            mismatched_ops.alloc_chan_pre_protect_inst = Some(rpc_pre_prot_ok);
+            assert_eq!(
+                vgpu_mdev_handle_rpc_v2(
+                    &raw const rpc_cfg,
+                    &raw const mismatched_ops,
                     None,
                     rpc_insts_buf.as_mut_ptr(),
                     256,
